@@ -705,6 +705,7 @@ mod tests {
         let folders = vec![WatchedFolder {
             path: root.clone(),
             subfolders: true,
+            ..Default::default()
         }];
         let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
         let handle = Handle::start(
@@ -789,6 +790,7 @@ mod tests {
         let folders = vec![WatchedFolder {
             path: root.clone(),
             subfolders: true,
+            ..Default::default()
         }];
         let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
         let proxies = Arc::new(ThumbnailCache::new(Some(tmp.path().join("proxies")), 64));
@@ -829,6 +831,7 @@ mod tests {
         let folders = vec![WatchedFolder {
             path: root,
             subfolders: false,
+            ..Default::default()
         }];
         let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
         let open = Arc::new(AtomicBool::new(false));

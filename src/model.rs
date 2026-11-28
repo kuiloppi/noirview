@@ -200,6 +200,48 @@ pub struct WatchedFolder {
     pub path: PathBuf,
     #[serde(default = "yes")]
     pub subfolders: bool,
+    /// The folder's own share of the thumbnail and first-view caches (MiB):
+    /// browsing other folders never removes its entries.
+    #[serde(default = "watched_thumbnail_mb")]
+    pub thumbnail_mb: usize,
+    #[serde(default = "watched_first_view_mb")]
+    pub first_view_mb: usize,
+    /// When its share is full, the oldest entries make room; otherwise new
+    /// ones are not stored and NoirView asks.
+    #[serde(default)]
+    pub remove_oldest: bool,
+}
+fn watched_thumbnail_mb() -> usize {
+    1024
+}
+fn watched_first_view_mb() -> usize {
+    4096
+}
+impl Default for WatchedFolder {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            subfolders: true,
+            thumbnail_mb: watched_thumbnail_mb(),
+            first_view_mb: watched_first_view_mb(),
+            remove_oldest: false,
+        }
+    }
+}
+impl WatchedFolder {
+    /// The same folder and subfolder setting (budgets aside).
+    pub fn same_place(&self, other: &Self) -> bool {
+        self.path == other.path && self.subfolders == other.subfolders
+    }
+    /// Whether `path` (an image) belongs to this folder.
+    pub fn covers(&self, path: &Path) -> bool {
+        if self.subfolders {
+            path_under(path, &self.path)
+        } else {
+            path.parent()
+                .is_some_and(|p| path_under(p, &self.path) && path_under(&self.path, p))
+        }
+    }
 }
 fn yes() -> bool {
     true
@@ -367,6 +409,11 @@ pub struct Settings {
     pub proxy_keep_free_gb: u32,
     /// A notice when thumbnails, first views, keywords or images cannot be read.
     pub notify_read_failures: bool,
+    /// A removed or renamed open folder is told in a window (else a notice).
+    pub folder_gone_window: bool,
+    /// A watched folder's cache share this full (%) is told about in a
+    /// window (0: never).
+    pub cache_alert_percent: u32,
     pub diagnostic_log: bool,
     /// Draws the window's edges, a point grid and the pointer as egui sees
     /// them, with window / surface sizes; logs changes to
@@ -757,6 +804,8 @@ impl Default for Settings {
             proxy_cache_unlimited: false,
             proxy_keep_free_gb: 20,
             notify_read_failures: true,
+            folder_gone_window: true,
+            cache_alert_percent: 90,
             diagnostic_log: false,
             window_diagnostics: false,
             grid_start_mode: GridStartMode::Selection,
@@ -875,6 +924,25 @@ pub fn path_under(path: &Path, root: &Path) -> bool {
     }
 }
 impl Settings {
+    /// Watched folders' own shares of the thumbnail cache (`first_views`:
+    /// of the first-view cache).
+    pub fn cache_pools(&self, first_views: bool) -> Vec<crate::thumbnail_cache::Pool> {
+        self.watched_folders
+            .iter()
+            .map(|w| {
+                crate::thumbnail_cache::Pool::new(
+                    &w.path,
+                    w.subfolders,
+                    if first_views {
+                        w.first_view_mb
+                    } else {
+                        w.thumbnail_mb
+                    },
+                    w.remove_oldest,
+                )
+            })
+            .collect()
+    }
     /// The first-view cache's budget (MiB) in Aggressive loading.
     pub fn proxy_budget_mb(&self) -> usize {
         if self.proxy_cache_unlimited {
@@ -898,14 +966,7 @@ impl Settings {
             && self.loading_mode == LoadingMode::Aggressive
             && (self.first_views_everywhere
                 || (self.first_views_watched
-                    && self.watched_folders.iter().any(|w| {
-                        if w.subfolders {
-                            path_under(path, &w.path)
-                        } else {
-                            path.parent()
-                                .is_some_and(|p| path_under(p, &w.path) && path_under(&w.path, p))
-                        }
-                    }))
+                    && self.watched_folders.iter().any(|w| w.covers(path)))
                 || (self.first_views_favorites
                     && self
                         .favorite_folders
@@ -2040,6 +2101,7 @@ mod tests {
         s.watched_folders.push(WatchedFolder {
             path: "/watched".into(),
             subfolders: true,
+            ..Default::default()
         });
         let values = s.profile_values();
         assert_eq!(values.get("fit"), Some(&serde_json::json!(false)));
@@ -3011,10 +3073,12 @@ mod tests {
             WatchedFolder {
                 path: watched.clone(),
                 subfolders: true,
+                ..Default::default()
             },
             WatchedFolder {
                 path: flat.clone(),
                 subfolders: false,
+                ..Default::default()
             },
         ];
         s.favorite_folders = vec![FavoriteFolder {

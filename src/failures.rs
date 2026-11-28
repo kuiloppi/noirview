@@ -2,7 +2,7 @@
 //! Performance: thumbnails, first views, keywords and full images, from the
 //! viewer, the background pass and the folder watcher.
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -45,12 +45,15 @@ pub struct Failure {
 #[derive(Default)]
 struct Log {
     recent: VecDeque<Failure>,
+    /// Each image is counted once per kind, however often it fails.
+    seen: Option<HashSet<(usize, PathBuf)>>,
     counts: [u64; 4],
 }
 /// The newest failures kept for the list.
 const RECENT: usize = 100;
 static LOG: Mutex<Log> = Mutex::new(Log {
     recent: VecDeque::new(),
+    seen: None,
     counts: [0; 4],
 });
 /// Changes with every recorded failure (read without the lock).
@@ -58,7 +61,13 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 pub fn record(what: What, path: &Path, reason: impl std::fmt::Display) {
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    log.counts[what.index()] += 1;
+    if log
+        .seen
+        .get_or_insert_with(HashSet::new)
+        .insert((what.index(), path.to_path_buf()))
+    {
+        log.counts[what.index()] += 1;
+    }
     // The same image failing again replaces its older entry.
     log.recent.retain(|f| !(f.what == what && f.path == path));
     log.recent.push_front(Failure {
@@ -111,7 +120,8 @@ mod tests {
         record(What::Keywords, b, "unreadable XMP");
         assert!(serial() >= before + 3);
         let (counts, recent) = snapshot();
-        assert!(counts[1] >= old[1] + 2 && counts[3] > old[3]);
+        // The same image failing again is counted once.
+        assert!(counts[1] > old[1] && counts[3] > old[3]);
         let ours: Vec<_> = recent
             .iter()
             .filter(|f| f.path.starts_with("failures-test"))

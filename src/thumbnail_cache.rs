@@ -9,7 +9,7 @@ use image::{
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Cursor,
     path::{Path, PathBuf},
@@ -104,6 +104,61 @@ pub struct Stats {
     pub skipped: u64,
     pub errors: u64,
 }
+/// A watched folder's own share of a cache: browsing other folders never
+/// removes its entries, and without `remove_oldest` nothing is removed from
+/// it at all (new entries wait for room and NoirView asks).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pool {
+    /// Stored with its entries (`pool_name`).
+    pub name: String,
+    pub root: PathBuf,
+    pub subfolders: bool,
+    /// Bytes.
+    pub budget: usize,
+    pub remove_oldest: bool,
+}
+impl Pool {
+    pub fn new(root: &Path, subfolders: bool, budget_mb: usize, remove_oldest: bool) -> Self {
+        Self {
+            name: pool_name(root),
+            root: root.to_path_buf(),
+            subfolders,
+            budget: budget_bytes(budget_mb),
+            remove_oldest,
+        }
+    }
+    fn covers(&self, path: &Path) -> bool {
+        use crate::model::path_under;
+        if self.subfolders {
+            path_under(path, &self.root)
+        } else {
+            path.parent()
+                .is_some_and(|p| path_under(p, &self.root) && path_under(&self.root, p))
+        }
+    }
+}
+/// A folder's path as stored with its cache entries (case-insensitive on
+/// Windows).
+pub fn pool_name(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        let text = text.replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        text.trim_end_matches('\\').to_lowercase()
+    } else {
+        text.trim_end_matches('/').to_string()
+    }
+}
+/// A watched folder's share at its limit, or the disk low on space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alert {
+    /// The watched folder (`None`: the disk).
+    pub folder: Option<PathBuf>,
+    pub percent: u32,
+    pub budget: u64,
+}
+/// The disk's entry in `Core::alerted`.
+const DISK_ALERT: &str = "\0disk";
 struct Core {
     root: Option<PathBuf>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -123,6 +178,21 @@ struct Core {
     /// Writes stop while the cache's disk has less free space than this.
     keep_free: AtomicU64,
     space: Mutex<Option<(Instant, Option<u64>)>>,
+    /// Watched folders' shares; their bytes and entries by pool name ('' for
+    /// all other folders), known once the writer has opened the database.
+    pools: Mutex<Vec<Pool>>,
+    pools_changed: AtomicBool,
+    usage: Mutex<HashMap<String, (u64, u64)>>,
+    /// Entries already moved into their folder's share this session.
+    claimed: Mutex<HashSet<Vec<u8>>>,
+    /// Shares at least this full (%) are told about once (0: never).
+    alert_percent: AtomicU64,
+    alerted: Mutex<HashSet<String>>,
+    alerts: Mutex<Vec<Alert>>,
+    /// New entries not stored because their share was full.
+    refused: AtomicU64,
+    /// Shares that refused an entry (until their budget or usage changes).
+    refusing: Mutex<HashSet<String>>,
 }
 impl Core {
     /// Free space on the cache's disk (checked at most every `SPACE_CHECK`).
@@ -141,6 +211,59 @@ impl Core {
     fn space_ok(&self) -> bool {
         let keep = self.keep_free.load(Ordering::Relaxed);
         keep == 0 || self.free_space().is_none_or(|free| free >= keep)
+    }
+    /// The most specific watched folder's share that holds `path`.
+    fn pool_of(&self, path: &Path) -> Option<Pool> {
+        self.pools
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.covers(path))
+            .max_by_key(|p| p.root.as_os_str().len())
+            .cloned()
+    }
+    fn usage_of(&self, name: &str) -> (u64, u64) {
+        self.usage
+            .lock()
+            .unwrap()
+            .get(name)
+            .copied()
+            .unwrap_or_default()
+    }
+    /// Tells once when a share without `remove_oldest` passes the alert level
+    /// (again only after it went 5 points below it).
+    fn check_alert(&self, pool: &Pool, bytes: u64) {
+        let level = self.alert_percent.load(Ordering::Relaxed);
+        if level == 0 || pool.remove_oldest || pool.budget == 0 {
+            return;
+        }
+        let percent = (bytes.saturating_mul(100) / pool.budget as u64).min(999);
+        let mut alerted = self.alerted.lock().unwrap();
+        if percent >= level {
+            if alerted.insert(pool.name.clone()) {
+                self.alerts.lock().unwrap().push(Alert {
+                    folder: Some(pool.root.clone()),
+                    percent: percent as u32,
+                    budget: pool.budget as u64,
+                });
+                (self.wake)();
+            }
+        } else if percent + 5 < level {
+            alerted.remove(&pool.name);
+        }
+    }
+    fn check_disk(&self, ok: bool) {
+        let mut alerted = self.alerted.lock().unwrap();
+        if ok {
+            alerted.remove(DISK_ALERT);
+        } else if alerted.insert(DISK_ALERT.into()) {
+            self.alerts.lock().unwrap().push(Alert {
+                folder: None,
+                percent: 100,
+                budget: self.keep_free.load(Ordering::Relaxed),
+            });
+            (self.wake)();
+        }
     }
 }
 fn budget_bytes(mb: usize) -> usize {
@@ -202,6 +325,8 @@ enum Command {
     Wake,
     Prune,
     Touch(Vec<u8>),
+    /// Move an entry into a watched folder's share.
+    Claim(Vec<u8>, String),
     Clear(Sender<Result<(), String>>),
     Flush(Sender<()>),
     #[cfg(test)]
@@ -239,6 +364,15 @@ impl ThumbnailCache {
             errors: AtomicU64::new(0),
             keep_free: AtomicU64::new(0),
             space: Mutex::new(None),
+            pools: Mutex::new(Vec::new()),
+            pools_changed: AtomicBool::new(false),
+            usage: Mutex::new(HashMap::new()),
+            claimed: Mutex::new(HashSet::new()),
+            alert_percent: AtomicU64::new(0),
+            alerted: Mutex::new(HashSet::new()),
+            alerts: Mutex::new(Vec::new()),
+            refused: AtomicU64::new(0),
+            refusing: Mutex::new(HashSet::new()),
         });
         let mut worker_handle = None;
         let tx = if core.root.is_some() {
@@ -260,6 +394,9 @@ impl ThumbnailCache {
                     match command {
                         Some(Command::Wake) | None => {}
                         Some(Command::Prune) => {}
+                        Some(Command::Claim(key, pool)) => {
+                            let _ = worker.claim(&mut connection, &key, &pool);
+                        }
                         Some(Command::Touch(key)) => {
                             if let Ok(c) = worker.writer(&mut connection) {
                                 let used = SystemTime::now()
@@ -377,11 +514,95 @@ impl ThumbnailCache {
     pub fn space_ok(&self) -> bool {
         self.core.space_ok()
     }
-    /// Room for a background pass: below 90 % of the budget, so it never
-    /// evicts its own earlier entries, and enough free disk space.
+    /// Room for a background pass among the other folders: below 90 % of
+    /// the budget, so it never evicts its own earlier entries, and enough
+    /// free disk space.
     pub fn has_room(&self) -> bool {
         let budget = self.budget();
-        budget > 0 && self.stats().bytes < budget / 10 * 9 && self.space_ok()
+        budget > 0 && self.general_usage().0 < budget / 10 * 9 && self.space_ok()
+    }
+    /// `has_room` for the image at `path`: in a watched folder its own share
+    /// (full only when it removes nothing).
+    pub fn has_room_for(&self, path: &Path) -> bool {
+        match self.core.pool_of(path) {
+            Some(pool) => {
+                self.budget() > 0
+                    && self.space_ok()
+                    && (pool.remove_oldest
+                        || (self.core.usage_of(&pool.name).0 < pool.budget as u64
+                            && !self.core.refusing.lock().unwrap().contains(&pool.name)))
+            }
+            None => self.has_room(),
+        }
+    }
+    /// The watched folders' shares (replaces the earlier list).
+    pub fn set_pools(&self, pools: Vec<Pool>) {
+        let mut current = self.core.pools.lock().unwrap();
+        if *current == pools {
+            return;
+        }
+        let moved = current.len() != pools.len()
+            || current
+                .iter()
+                .zip(&pools)
+                .any(|(a, b)| a.name != b.name || a.subfolders != b.subfolders);
+        *current = pools;
+        drop(current);
+        if moved {
+            self.core.claimed.lock().unwrap().clear();
+        }
+        self.core.pools_changed.store(true, Ordering::Relaxed);
+        self.core.needs_prune.store(true, Ordering::Relaxed);
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(Command::Prune);
+        }
+    }
+    /// Shares at least this full (%) are told about once (0: never).
+    pub fn set_alert_percent(&self, percent: u32) {
+        self.core
+            .alert_percent
+            .store(u64::from(percent), Ordering::Relaxed);
+    }
+    pub fn take_alerts(&self) -> Vec<Alert> {
+        std::mem::take(&mut *self.core.alerts.lock().unwrap())
+    }
+    /// Bytes and entries in a watched folder's share.
+    pub fn pool_usage(&self, root: &Path) -> (u64, u64) {
+        self.core.usage_of(&pool_name(root))
+    }
+    /// Bytes and entries of all other folders (the whole cache until the
+    /// shares are known).
+    pub fn general_usage(&self) -> (u64, u64) {
+        let usage = self.core.usage.lock().unwrap();
+        match usage.get("") {
+            Some(u) => *u,
+            None if usage.is_empty() => {
+                let s = self.stats();
+                (s.bytes, s.entries)
+            }
+            None => (0, 0),
+        }
+    }
+    /// New entries not stored because their watched folder's share was full.
+    pub fn refused(&self) -> u64 {
+        self.core.refused.load(Ordering::Relaxed)
+    }
+    /// Moves an existing entry into its watched folder's share (once a
+    /// session per entry).
+    pub fn claim(&self, token: &Token) {
+        let (Some(tx), Some(pool)) = (&self.tx, self.core.pool_of(&token.source)) else {
+            return;
+        };
+        if !self.core.claimed.lock().unwrap().insert(token.key.clone()) {
+            return;
+        }
+        if tx
+            .try_send(Command::Claim(token.key.clone(), pool.name))
+            .is_err()
+        {
+            // Asked again next time.
+            self.core.claimed.lock().unwrap().remove(&token.key);
+        }
     }
     /// The source image's size stored with a current entry, without decoding it.
     pub fn source_size(&self, token: &Token) -> Option<[u32; 2]> {
@@ -511,7 +732,9 @@ impl ThumbnailCache {
         if self.core.budget.load(Ordering::Relaxed) == 0 {
             return;
         }
-        if !self.core.space_ok() {
+        let space = self.core.space_ok();
+        self.core.check_disk(space);
+        if !space {
             self.core.skipped.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -705,11 +928,21 @@ impl Core {
             c.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=8388608;
                 CREATE TABLE IF NOT EXISTS thumbnails(key BLOB PRIMARY KEY, png BLOB NOT NULL, size INTEGER NOT NULL, source_width INTEGER NOT NULL, source_height INTEGER NOT NULL, used INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS thumbnail_lru ON thumbnails(used); CREATE INDEX IF NOT EXISTS thumbnail_sizes ON thumbnails(size); PRAGMA user_version=1;")?;
-            let (bytes, entries): (u64, u64) = c.query_row(
-                "SELECT COALESCE(SUM(size),0),COUNT(*) FROM thumbnails",
+            // Watched folders' shares: a column older versions leave as ''.
+            let has_pool: bool = c.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='pool'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get::<_, i64>(0).map(|n| n > 0),
             )?;
+            if !has_pool {
+                c.execute_batch(
+                    "ALTER TABLE thumbnails ADD COLUMN pool TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS thumbnail_pool ON thumbnails(pool, used);",
+            )?;
+            let (bytes, entries) = self.reload_usage(&c)?;
             self.bytes.store(bytes, Ordering::Relaxed);
             self.entries.store(entries, Ordering::Relaxed);
             self.needs_prune.store(true, Ordering::Relaxed);
@@ -746,30 +979,140 @@ impl Core {
             }
             Payload::Encoded { blob, .. } => blob,
         };
-        let budget = self.budget.load(Ordering::Relaxed);
+        let general = self.budget.load(Ordering::Relaxed);
+        let pool = self.pool_of(&token.source);
+        let (name, budget, evict) = match &pool {
+            Some(p) => (p.name.clone(), p.budget, p.remove_oldest),
+            None => (String::new(), general, true),
+        };
         if png.len() > budget.min(MAX_BLOB) && budget > 0 {
             // Too large to keep: reported instead of vanishing silently.
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
-        if budget == 0
+        if general == 0
+            || budget == 0
             || token.epoch != self.epoch.load(Ordering::Relaxed)
             || Stamp::read(&token.source).as_ref() != Some(&token.stamp)
         {
             return Ok(());
         }
         let c = self.writer(connection)?;
+        if !evict {
+            // A full share without `remove_oldest` keeps what it has.
+            let (used, _) = self.usage_of(&name);
+            if used + png.len() as u64 > budget as u64 {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                self.refusing.lock().unwrap().insert(name.clone());
+                if let Some(pool) = &pool {
+                    self.check_alert(pool, budget as u64 + 1);
+                }
+                return Ok(());
+            }
+        }
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT pool FROM thumbnails WHERE key=?1",
+                params![token.key],
+                |r| r.get(0),
+            )
+            .optional()?;
         let used = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
             .as_micros()
             .min(i64::MAX as u128) as i64;
-        tx.execute("INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used) VALUES(?1,?2,?3,?4,?5,MAX(?6,COALESCE((SELECT MAX(used) FROM thumbnails),0)+1))",params![token.key,png,png.len() as i64,dimensions[0],dimensions[1],used])?;
-        let (bytes, entries) = trim(&tx, budget)?;
+        tx.execute("INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used,pool) VALUES(?1,?2,?3,?4,?5,MAX(?6,COALESCE((SELECT MAX(used) FROM thumbnails),0)+1),?7)",params![token.key,png,png.len() as i64,dimensions[0],dimensions[1],used,name])?;
+        let shares = if evict {
+            trim(&tx, budget, &name)?
+        } else {
+            pool_totals(&tx, &name)?
+        };
+        let old = previous
+            .filter(|old| *old != name)
+            .map(|old| pool_totals(&tx, &old).map(|t| (old, t)))
+            .transpose()?;
+        let (bytes, entries) = totals(&tx)?;
         tx.commit()?;
+        {
+            let mut usage = self.usage.lock().unwrap();
+            usage.insert(name, shares);
+            if let Some((old, t)) = old {
+                usage.insert(old, t);
+            }
+        }
         self.bytes.store(bytes, Ordering::Relaxed);
         self.entries.store(entries, Ordering::Relaxed);
         self.writes.fetch_add(1, Ordering::Relaxed);
+        if let Some(pool) = &pool {
+            self.check_alert(pool, shares.0);
+        }
+        Ok(())
+    }
+    /// Bytes and entries of every share, and of the whole cache.
+    fn reload_usage(&self, c: &Connection) -> Result<(u64, u64)> {
+        let mut statement = c.prepare(
+            "SELECT pool, COALESCE(SUM(size),0), COUNT(*) FROM thumbnails GROUP BY pool",
+        )?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut usage = HashMap::new();
+        let (mut bytes, mut entries) = (0, 0);
+        for row in rows {
+            let (pool, b, e) = row?;
+            usage.insert(pool, (b.max(0) as u64, e.max(0) as u64));
+            bytes += b.max(0) as u64;
+            entries += e.max(0) as u64;
+        }
+        *self.usage.lock().unwrap() = usage;
+        Ok((bytes, entries))
+    }
+    /// Moves an existing entry into a watched folder's share.
+    fn claim(&self, connection: &mut Option<Connection>, key: &[u8], pool: &str) -> Result<()> {
+        let c = self.writer(connection)?;
+        let row: Option<(String, i64)> = c
+            .query_row(
+                "SELECT pool, size FROM thumbnails WHERE key=?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((old, size)) = row.filter(|(old, _)| old != pool) else {
+            return Ok(());
+        };
+        c.execute(
+            "UPDATE thumbnails SET pool=?2 WHERE key=?1",
+            params![key, pool],
+        )?;
+        let size = size.max(0) as u64;
+        let bytes = {
+            let mut usage = self.usage.lock().unwrap();
+            let from = usage.entry(old).or_default();
+            from.0 = from.0.saturating_sub(size);
+            from.1 = from.1.saturating_sub(1);
+            let to = usage.entry(pool.to_string()).or_default();
+            to.0 += size;
+            to.1 += 1;
+            to.0
+        };
+        let share = self
+            .pools
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.name == pool)
+            .cloned();
+        if let Some(share) = share {
+            if share.remove_oldest && bytes > share.budget as u64 {
+                self.needs_prune.store(true, Ordering::Relaxed);
+            }
+            self.check_alert(&share, bytes);
+        }
         Ok(())
     }
     fn prune(&self, connection: &mut Option<Connection>) -> Result<()> {
@@ -777,12 +1120,35 @@ impl Core {
         if budget == 0 {
             return Ok(());
         }
+        let pools = self.pools.lock().unwrap().clone();
         let c = self.writer(connection)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (bytes, entries) = trim(&tx, budget)?;
+        if self.pools_changed.swap(false, Ordering::Relaxed) {
+            // A folder no longer watched gives its entries to the others.
+            let names: Vec<String> = {
+                let mut statement = tx.prepare("SELECT DISTINCT pool FROM thumbnails")?;
+                let rows = statement.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for name in names {
+                if !name.is_empty() && !pools.iter().any(|p| p.name == name) {
+                    tx.execute("UPDATE thumbnails SET pool='' WHERE pool=?1", params![name])?;
+                }
+            }
+        }
+        trim(&tx, budget, "")?;
+        for pool in pools.iter().filter(|p| p.remove_oldest) {
+            trim(&tx, pool.budget, &pool.name)?;
+        }
+        let (bytes, entries) = self.reload_usage(&tx)?;
         tx.commit()?;
         self.bytes.store(bytes, Ordering::Relaxed);
         self.entries.store(entries, Ordering::Relaxed);
+        // New budgets: a share that refused may have room again.
+        self.refusing.lock().unwrap().clear();
+        for pool in &pools {
+            self.check_alert(pool, self.usage_of(&pool.name).0);
+        }
         c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
@@ -801,6 +1167,7 @@ impl Core {
                     Ok(()) => {
                         self.bytes.store(0, Ordering::Relaxed);
                         self.entries.store(0, Ordering::Relaxed);
+                        self.usage.lock().unwrap().clear();
                         return Ok(());
                     }
                     Err(rusqlite::Error::SqliteFailure(e, _))
@@ -822,6 +1189,7 @@ impl Core {
         }
         self.bytes.store(0, Ordering::Relaxed);
         self.entries.store(0, Ordering::Relaxed);
+        self.usage.lock().unwrap().clear();
         Ok(())
     }
 }
@@ -831,18 +1199,36 @@ fn busy(error: &anyhow::Error) -> bool {
             if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
     })
 }
-fn trim(c: &Connection, budget: usize) -> Result<(u64, u64)> {
-    let (mut bytes, mut entries): (i64, i64) = c.query_row(
+fn totals(c: &Connection) -> Result<(u64, u64)> {
+    let (bytes, entries): (i64, i64) = c.query_row(
         "SELECT COALESCE(SUM(size),0),COUNT(*) FROM thumbnails",
         [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((bytes.max(0) as u64, entries.max(0) as u64))
+}
+fn pool_totals(c: &Connection, pool: &str) -> Result<(u64, u64)> {
+    let (bytes, entries): (i64, i64) = c.query_row(
+        "SELECT COALESCE(SUM(size),0),COUNT(*) FROM thumbnails WHERE pool=?1",
+        params![pool],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((bytes.max(0) as u64, entries.max(0) as u64))
+}
+/// Removes the least recently used entries of one share (`pool`; '' for all
+/// other folders) down to `budget`; returns that share's bytes and entries.
+fn trim(c: &Connection, budget: usize, pool: &str) -> Result<(u64, u64)> {
+    let (mut bytes, mut entries): (i64, i64) = c.query_row(
+        "SELECT COALESCE(SUM(size),0),COUNT(*) FROM thumbnails WHERE pool=?1",
+        params![pool],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     // Large budgets hold more entries (first views of big folders).
     let max_entries = MAX_ENTRIES.max((budget / (64 * 1024)).min(i64::MAX as usize) as i64);
     while bytes > budget.min(i64::MAX as usize) as i64 || entries > max_entries {
         let (key, size): (Vec<u8>, i64) = c.query_row(
-            "SELECT key,size FROM thumbnails ORDER BY used,key LIMIT 1",
-            [],
+            "SELECT key,size FROM thumbnails WHERE pool=?1 ORDER BY used,key LIMIT 1",
+            params![pool],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         c.execute("DELETE FROM thumbnails WHERE key=?1", [key])?;
@@ -1197,6 +1583,113 @@ mod tests {
         cache.store(old, &pixels(), [80, 120]);
         cache.flush();
         assert_eq!(cache.stats().writes, 1);
+    }
+    #[test]
+    fn watched_folders_keep_their_own_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&watched).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let w: Vec<PathBuf> = (0..4).map(|i| source(&watched, &format!("w{i}"))).collect();
+        let o: Vec<PathBuf> = (0..4).map(|i| source(&other, &format!("o{i}"))).collect();
+        let cache = ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64);
+        let store = |path: &Path| {
+            cache.store(
+                cache.token(path, Kind::Thumbnail).unwrap(),
+                &pixels(),
+                [80, 120],
+            );
+            cache.flush();
+        };
+        let has = |path: &Path| cache.contains(&cache.token(path, Kind::Thumbnail).unwrap());
+        // One entry's size decides the budgets.
+        store(&o[0]);
+        let size = cache.stats().bytes as usize;
+        let share = |remove_oldest| Pool {
+            name: pool_name(&watched),
+            root: watched.clone(),
+            subfolders: true,
+            budget: size * 2 + size / 2,
+            remove_oldest,
+        };
+        cache.set_pools(vec![share(false)]);
+        cache.set_alert_percent(90);
+        cache.core.budget.store(size * 2, Ordering::Relaxed);
+        store(&w[0]);
+        store(&w[1]);
+        assert_eq!(cache.pool_usage(&watched), (size as u64 * 2, 2));
+        // Browsing other folders removes their oldest, never the watched ones.
+        for path in &o[1..] {
+            store(path);
+        }
+        assert!(has(&w[0]) && has(&w[1]));
+        assert!(!has(&o[0]) && !has(&o[1]));
+        assert_eq!(cache.general_usage().1, 2);
+        // A full share without removal keeps what it has and asks.
+        assert!(cache.has_room_for(&w[2]));
+        store(&w[2]);
+        assert!(!has(&w[2]));
+        assert!(!cache.has_room_for(&w[3]));
+        assert_eq!(cache.refused(), 1);
+        let alerts = cache.take_alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].folder.as_deref(), Some(watched.as_path()));
+        store(&w[3]);
+        assert!(cache.take_alerts().is_empty(), "told once");
+        // With removal the oldest of the share make room.
+        cache.set_pools(vec![share(true)]);
+        cache.flush();
+        store(&w[2]);
+        assert!(has(&w[2]) && !has(&w[0]));
+        // No longer watched: its entries join the others (and their budget).
+        cache.set_pools(Vec::new());
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched), (0, 0));
+        assert!(cache.general_usage().1 <= 2);
+    }
+    #[test]
+    fn an_entry_made_before_watching_moves_into_the_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        fs::create_dir_all(&watched).unwrap();
+        let path = source(&watched, "a");
+        let cache = ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64);
+        let token = cache.token(&path, Kind::Thumbnail).unwrap();
+        cache.store(
+            cache.token(&path, Kind::Thumbnail).unwrap(),
+            &pixels(),
+            [80, 120],
+        );
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched).1, 0);
+        cache.set_pools(vec![Pool::new(&watched, true, 64, false)]);
+        cache.flush();
+        cache.claim(&token);
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched).1, 1);
+        assert_eq!(cache.general_usage().1, 0);
+    }
+    #[test]
+    fn a_cache_from_an_older_version_gets_the_share_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("thumbnails");
+        fs::create_dir_all(&root).unwrap();
+        {
+            let c = Connection::open(root.join(DATABASE)).unwrap();
+            c.execute_batch("CREATE TABLE thumbnails(key BLOB PRIMARY KEY, png BLOB NOT NULL, size INTEGER NOT NULL, source_width INTEGER NOT NULL, source_height INTEGER NOT NULL, used INTEGER NOT NULL); PRAGMA user_version=1;").unwrap();
+        }
+        let path = source(dir.path(), "a");
+        let cache = ThumbnailCache::new(Some(root), 64);
+        let token = cache.token(&path, Kind::Thumbnail).unwrap();
+        cache.store(
+            cache.token(&path, Kind::Thumbnail).unwrap(),
+            &pixels(),
+            [80, 120],
+        );
+        cache.flush();
+        assert!(cache.contains(&token));
+        assert_eq!(cache.general_usage().1, 1);
     }
     #[test]
     fn large_budgets_are_kept_and_low_disk_space_stops_writes() {

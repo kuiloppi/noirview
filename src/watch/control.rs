@@ -333,6 +333,7 @@ pub fn headless(args: &[String]) -> i32 {
         config.cache_root.clone(),
         config.settings.thumbnail_cache_mb,
     ));
+    cache.set_pools(config.settings.cache_pools(false));
     // First views of new images too, when they are prepared for all images.
     let proxies = (config.settings.first_views_for_all
         && config.settings.loading_mode == crate::model::LoadingMode::Aggressive)
@@ -341,6 +342,7 @@ pub fn headless(args: &[String]) -> i32 {
         .map(|root| {
             let proxies = ThumbnailCache::new(Some(root), config.settings.proxy_budget_mb());
             proxies.keep_free(config.settings.proxy_keep_free());
+            proxies.set_pools(config.settings.cache_pools(true));
             Arc::new(proxies)
         });
     let stop_dir = dir.clone();

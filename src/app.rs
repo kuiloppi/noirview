@@ -213,6 +213,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
     ],
     &[
         "recursive",
+        "folder_gone_window",
         "remember_favorite_places",
         "favorite_style",
         "watch_folders",
@@ -237,6 +238,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "proxy_cache_unlimited",
         "proxy_keep_free_gb",
         "notify_read_failures",
+        "cache_alert_percent",
         "prefetch_ahead",
         "prefetch_behind",
         "thumbnail_cache_mb",
@@ -274,6 +276,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
     ],
 ];
 const SETTINGS_FOLDERS: usize = 5;
+const SETTINGS_PERFORMANCE: usize = 6;
 const SETTINGS_PROFILES: usize = 9;
 /// The profile choice for no profile in use.
 const NO_PROFILE: &str = "None";
@@ -492,6 +495,14 @@ enum Dialog {
     Error(String),
     /// A report to read (title, text).
     Report(&'static str, String),
+    /// A watched folder's cache share is (nearly) full, or the cache's disk
+    /// is low on space (`folder` None); `first_views`: the first-view cache.
+    CacheFull {
+        folder: Option<PathBuf>,
+        first_views: bool,
+        percent: u32,
+        budget: u64,
+    },
 }
 /// What the marked images' Move grid replaced (restored on leaving it).
 struct MoveGridSaved {
@@ -2157,6 +2168,7 @@ pub struct Viewer {
     failure_serial: u64,
     failure_counts: [u64; 4],
     failure_notice_at: Option<Instant>,
+    cache_alerts: std::collections::VecDeque<(crate::thumbnail_cache::Alert, bool)>,
     /// Cache folder setting this session's thumbnail cache was opened with.
     cache_dir_in_use: PathBuf,
     /// Grid Normal mode: a click opens the image instead of selecting it.
@@ -2438,6 +2450,7 @@ impl Viewer {
             failure_serial: 0,
             failure_counts: [0; 4],
             failure_notice_at: None,
+            cache_alerts: std::collections::VecDeque::new(),
             cache_dir_in_use: PathBuf::new(),
             grid_normal: false,
             tag_mode_paused: false,
@@ -2850,10 +2863,17 @@ impl Viewer {
                     self.move_selection.clear();
                     self.rebuild();
                     self.changed();
-                    self.dialog = Some(Dialog::Error(format!(
-                        "The open folder was removed or renamed:\n{}\n\nIts images are no longer shown. Open another folder to continue.",
-                        path.display()
-                    )));
+                    if self.lib.settings.folder_gone_window {
+                        self.dialog = Some(Dialog::Error(format!(
+                            "The open folder was removed or renamed:\n{}\n\nIts images are no longer shown. Open another folder to continue.",
+                            path.display()
+                        )));
+                    } else {
+                        self.notify(format!(
+                            "The open folder was removed or renamed: {}",
+                            path.display()
+                        ));
+                    }
                 }
                 Update::Error(message) => {
                     self.loading = false;
@@ -3300,6 +3320,7 @@ impl Viewer {
                         s.watched_folders.push(crate::model::WatchedFolder {
                             path,
                             subfolders: true,
+                            ..Default::default()
                         });
                         self.changed();
                     }
@@ -10703,6 +10724,11 @@ impl Viewer {
                     &mut s.recursive,
                     "Include subfolders when opening a folder",
                 );
+                h.check(
+                    ui,
+                    &mut s.folder_gone_window,
+                    "Say in a window when the open folder is removed or renamed (off: a short notice)",
+                );
                 if self.settings_scroll.take() == Some("favorites") {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
@@ -10854,6 +10880,10 @@ impl Viewer {
                 );
                 h.note(ui, "With Settings → Performance → \"Prepare first views for all images in the background\" (Aggressive loading, in every folder or in watched folders) the watcher also prepares first views of the images in these folders, new images included.");
                 let mut remove = None;
+                let (thumbs, proxies) = (
+                    self.images.disk_cache.clone(),
+                    self.images.proxy_cache.clone(),
+                );
                 for (i, folder) in s.watched_folders.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(folder.path.display().to_string()).truncate());
@@ -10862,9 +10892,50 @@ impl Viewer {
                             remove = Some(i);
                         }
                     });
+                    // Its own cache shares: browsing elsewhere never empties them.
+                    ui.indent(("watched_share", i), |ui| {
+                        let mib = |bytes: u64| bytes >> 20;
+                        let used = thumbs.pool_usage(&folder.path);
+                        h.number(
+                            ui,
+                            &mut folder.thumbnail_mb,
+                            " MiB",
+                            &format!(
+                                "Thumbnails of this folder (uses {} MiB, {} images)",
+                                mib(used.0),
+                                used.1
+                            ),
+                        );
+                        let used = proxies.pool_usage(&folder.path);
+                        h.number(
+                            ui,
+                            &mut folder.first_view_mb,
+                            " MiB",
+                            &format!(
+                                "First views of this folder (uses {} MiB, {} images)",
+                                mib(used.0),
+                                used.1
+                            ),
+                        );
+                        h.check(
+                            ui,
+                            &mut folder.remove_oldest,
+                            "Remove oldest when full (otherwise new ones wait and NoirView asks)",
+                        );
+                    });
                 }
                 if let Some(i) = remove {
                     s.watched_folders.remove(i);
+                }
+                let refused = thumbs.refused() + proxies.refused();
+                if refused > 0 {
+                    h.note(
+                        ui,
+                        RichText::new(format!(
+                            "{refused} thumbnails or first views were not saved since NoirView started: a watched folder's share was full."
+                        ))
+                        .color(RED),
+                    );
                 }
                 ui.horizontal(|ui| {
                     if h.button(ui, "Add folder…", false, true, false) {
@@ -11164,12 +11235,15 @@ impl Viewer {
                             )
                         })
                         .unwrap_or_default();
+                    let general = cache.general_usage();
                     h.note(
                         ui,
                         format!(
-                            "First-view cache: {} MiB in {} first views ({limit}){free}",
+                            "First-view cache: {} MiB in {} first views · other than watched folders {} MiB ({limit}) · watched folders {} MiB (their own shares){free}",
                             proxies.bytes / (1024 * 1024),
                             proxies.entries,
+                            general.0 >> 20,
+                            proxies.bytes.saturating_sub(general.0) >> 20,
                         ),
                     );
                     if let Some(root) = cache.root() {
@@ -11203,6 +11277,12 @@ impl Viewer {
                 h.slider(ui, &mut s.prefetch_ahead, 0..=32, "Prefetch ahead");
                 h.slider(ui, &mut s.prefetch_behind, 0..=32, "Prefetch behind");
                 h.note(ui, "Maximum images in and against the browsing direction. Memory limits may reduce these counts. Zero disables that side.");
+                h.slider(
+                    ui,
+                    &mut s.cache_alert_percent,
+                    0..=100,
+                    "Ask when a watched folder's cache share is this full (%; 0: never)",
+                );
                 h.section(ui, "Unreadable images");
                 h.check(
                     ui,
@@ -12150,6 +12230,47 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     close = true;
                 }
             }
+            Dialog::CacheFull { folder, first_views, percent, budget } => {
+                let cache = if first_views { "first-view" } else { "thumbnail" };
+                match &folder {
+                    Some(folder) => {
+                        ui.heading(format!("A watched folder's {cache} cache is {percent} % full"));
+                        ui.label(folder.display().to_string());
+                        ui.label(format!(
+                            "Its share is {} MiB. Nothing is removed from it, so new {} of this folder are not saved once it is full. Raise its share, or turn on \"Remove oldest when full\" for the folder (Settings → Folders & tags → Watched folders).",
+                            budget >> 20,
+                            if first_views { "first views" } else { "thumbnails" },
+                        ));
+                    }
+                    None => {
+                        ui.heading("The cache's disk is low on space");
+                        ui.label(format!(
+                            "Less than {} GiB is free on the disk of the {cache} cache, so nothing more is saved to it. Free some space, or lower \"Keep at least this much free space\" (Settings → Performance).",
+                            budget >> 30
+                        ));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if self.hover.button(ui, "OK", false, true, false) {
+                        close = true;
+                    }
+                    if self.hover.button(ui, "Open settings", false, true, false) {
+                        self.settings = true;
+                        self.settings_tab = if folder.is_some() { SETTINGS_FOLDERS } else { SETTINGS_PERFORMANCE };
+                        close = true;
+                    }
+                    if let Some(folder) = &folder {
+                        if self.hover.button(ui, "Raise its share by half", false, true, false) {
+                            if let Some(w) = self.lib.settings.watched_folders.iter_mut().find(|w| &w.path == folder) {
+                                let mb = if first_views { &mut w.first_view_mb } else { &mut w.thumbnail_mb };
+                                *mb = (*mb + *mb / 2).max(*mb + 256);
+                            }
+                            self.changed();
+                            close = true;
+                        }
+                    }
+                });
+            }
             Dialog::Error(message)=>{ui.heading("Action needs attention");egui::ScrollArea::vertical().max_height(300.).show(ui,|ui|{ui.colored_label(RED,message);});if self.hover.button(ui,"Close",false,true,false){close=true;}},
         }});
             if close {
@@ -12535,7 +12656,12 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             .as_ref()
             .is_some_and(|h| h.first_views != first_view_key && first_view_key.is_some());
         let current = self.watch.handle.as_ref().is_some_and(|h| {
-            h.folders == config.folders
+            // Budgets change without a restart (the caches follow them).
+            h.folders.len() == config.folders.len()
+                && h.folders
+                    .iter()
+                    .zip(&config.folders)
+                    .all(|(a, b)| a.same_place(b))
                 && h.pace == config.settings.watch_pace
                 && h.journal == journal
                 && h.first_views == first_view_key
@@ -12985,8 +13111,30 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             ));
         }
     }
+    /// Full watched-folder shares and a low disk, asked one at a time.
+    fn cache_alerts(&mut self) {
+        for (cache, first_views) in [
+            (self.images.disk_cache.clone(), false),
+            (self.images.proxy_cache.clone(), true),
+        ] {
+            for alert in cache.take_alerts() {
+                self.cache_alerts.push_back((alert, first_views));
+            }
+        }
+        if self.dialog.is_none() {
+            if let Some((alert, first_views)) = self.cache_alerts.pop_front() {
+                self.dialog = Some(Dialog::CacheFull {
+                    folder: alert.folder,
+                    first_views,
+                    percent: alert.percent,
+                    budget: alert.budget,
+                });
+            }
+        }
+    }
     fn image_demand(&mut self, ctx: &egui::Context) -> HashSet<crate::imaging::Key> {
         self.failure_notice();
+        self.cache_alerts();
         self.sync_history_limit();
         self.memory_check();
         self.images

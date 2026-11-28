@@ -458,6 +458,7 @@ mod tests {
         WatchedFolder {
             path: path.into(),
             subfolders,
+            ..Default::default()
         }
     }
     fn complete(state: &StateDb, root: &WatchedFolder, changes: &[Change]) {

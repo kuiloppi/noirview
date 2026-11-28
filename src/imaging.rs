@@ -173,6 +173,7 @@ pub fn generate_cached(
     if let Some(p) = proxies.filter(|_| settings.first_views_for(path)) {
         if let Some(t) = p.token(path, Kind::Proxy) {
             first_view = if p.contains(&t) {
+                p.claim(&t);
                 FirstView::Present
             } else if cache
                 .source_size(&token)
@@ -180,7 +181,7 @@ pub fn generate_cached(
             {
                 // Known from its thumbnail: small enough to need none.
                 FirstView::Small
-            } else if !p.has_room() {
+            } else if !p.has_room_for(path) {
                 FirstView::Missing
             } else {
                 proxy = Some((p.clone(), t));
@@ -223,7 +224,13 @@ pub fn generate_cached(
                 }
             }
             Err(e) => {
-                crate::failures::record(crate::failures::What::FirstView, path, format!("{e:#}"));
+                // An image that cannot be decoded has no thumbnail either.
+                let what = if cache.contains(&token) {
+                    crate::failures::What::FirstView
+                } else {
+                    crate::failures::What::Thumbnail
+                };
+                crate::failures::record(what, path, format!("{e:#}"));
                 Step {
                     outcome: Outcome::Failed,
                     first_view,
@@ -236,10 +243,11 @@ pub fn generate_cached(
         first_view,
     };
     if cache.contains(&token) {
+        cache.claim(&token);
         return step(Outcome::Cached);
     }
     // Leave headroom so a pass never evicts its own earlier tiles.
-    if !cache.has_room() {
+    if !cache.has_room_for(path) {
         return step(Outcome::Full);
     }
     let request = Request {
@@ -481,6 +489,10 @@ impl Images {
                 0
             });
         self.proxy_cache.keep_free(s.proxy_keep_free());
+        self.disk_cache.set_pools(s.cache_pools(false));
+        self.proxy_cache.set_pools(s.cache_pools(true));
+        self.disk_cache.set_alert_percent(s.cache_alert_percent);
+        self.proxy_cache.set_alert_percent(s.cache_alert_percent);
         let processing = Processing {
             upscale: s.upscale,
             factor: s.upscale_factor,

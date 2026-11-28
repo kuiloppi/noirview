@@ -378,6 +378,7 @@ mod tests {
         let a = WatchedFolder {
             path: "D:\\P".into(),
             subfolders: true,
+            ..Default::default()
         };
         let b = WatchedFolder {
             subfolders: false,
@@ -395,6 +396,7 @@ mod tests {
         let folder = WatchedFolder {
             path: PathBuf::from(r"Q:\Photos"),
             subfolders: true,
+            ..Default::default()
         };
         let fake = Fake::default();
         {
