@@ -495,6 +495,8 @@ enum Dialog {
     Error(String),
     /// A report to read (title, text).
     Report(&'static str, String),
+    /// Images that could not be read (`failures`), newest first.
+    Failures,
     /// A watched folder's cache share is (nearly) full, or the cache's disk
     /// is low on space (`folder` None); `first_views`: the first-view cache.
     CacheFull {
@@ -1065,6 +1067,17 @@ fn title_line(ui: &mut egui::Ui, title: Option<String>, width: f32, raise: f32) 
     }
 }
 
+/// "120 KiB", "38 MiB", "12.4 GiB".
+fn byte_size(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    if bytes < MIB {
+        format!("{} KiB", bytes.div_ceil(1024))
+    } else if bytes < 10 << 30 {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+    }
+}
 /// "45 s", "12 min 4 s", "1 h 5 min".
 fn spoken_duration(d: Duration) -> String {
     let secs = d.as_secs();
@@ -2186,6 +2199,8 @@ pub struct Viewer {
     grid_tiles: Vec<(Rect, PathBuf)>,
     /// Selection feedback: the large centred toast.
     big_toast: Option<(String, Instant)>,
+    /// An important notice in the middle of the window (a removed folder).
+    center_notice: Option<(String, Instant)>,
     /// Hover preview: candidate tile with its rest start, open preview, and the
     /// time the pointer entered the top closing strip.
     hover_candidate: Option<(PathBuf, Instant)>,
@@ -2460,6 +2475,7 @@ impl Viewer {
             gesture_track: None,
             grid_tiles: Vec::new(),
             big_toast: None,
+            center_notice: None,
             hover_candidate: None,
             preview: None,
             preview_close: None,
@@ -2869,10 +2885,14 @@ impl Viewer {
                             path.display()
                         )));
                     } else {
-                        self.notify(format!(
-                            "The open folder was removed or renamed: {}",
-                            path.display()
+                        self.center_notice = Some((
+                            format!(
+                                "The open folder was removed or renamed:\n{}",
+                                path.display()
+                            ),
+                            Instant::now(),
                         ));
+                        self.tx.ctx.request_repaint();
                     }
                 }
                 Update::Error(message) => {
@@ -5473,6 +5493,33 @@ impl Viewer {
         }
     }
     /// Large centred message for Select all / Clear / Restore selection.
+    /// How long the centred notice stays.
+    const CENTER_NOTICE: Duration = Duration::from_secs(5);
+    fn draw_center_notice(&mut self, ctx: &egui::Context) {
+        let Some((message, started)) = &self.center_notice else {
+            return;
+        };
+        let left = Self::CENTER_NOTICE.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            self.center_notice = None;
+            return;
+        }
+        let width = (ctx.screen_rect().width() - 80.).clamp(200., 760.);
+        egui::Area::new(Id::new("center_notice"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .corner_radius(16.)
+                    .inner_margin(24.)
+                    .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        ui.label(RichText::new(message).size(20.).color(Color32::WHITE));
+                    });
+            });
+        ctx.request_repaint_after(left.min(Duration::from_millis(250)));
+    }
     fn draw_big_toast(&mut self, ctx: &egui::Context) {
         if let Some((message, started)) = &self.big_toast {
             let left = Duration::from_millis(1600).saturating_sub(started.elapsed());
@@ -9487,6 +9534,7 @@ impl Viewer {
                 "check_index" => self.check_index(),
                 "usn_install" | "usn_remove" | "usn_test" => self.usn_action(action),
                 "usn_refresh" => self.usn_refresh(),
+                "show_failures" => self.dialog = Some(Dialog::Failures),
                 "clear_failures" => {
                     crate::failures::clear();
                     self.failure_counts = [0; 4];
@@ -10894,15 +10942,14 @@ impl Viewer {
                     });
                     // Its own cache shares: browsing elsewhere never empties them.
                     ui.indent(("watched_share", i), |ui| {
-                        let mib = |bytes: u64| bytes >> 20;
                         let used = thumbs.pool_usage(&folder.path);
                         h.number(
                             ui,
                             &mut folder.thumbnail_mb,
                             " MiB",
                             &format!(
-                                "Thumbnails of this folder (uses {} MiB, {} images)",
-                                mib(used.0),
+                                "Thumbnails of this folder (uses {}, {} images)",
+                                byte_size(used.0),
                                 used.1
                             ),
                         );
@@ -10912,8 +10959,8 @@ impl Viewer {
                             &mut folder.first_view_mb,
                             " MiB",
                             &format!(
-                                "First views of this folder (uses {} MiB, {} images)",
-                                mib(used.0),
+                                "First views of this folder (uses {}, {} images)",
+                                byte_size(used.0),
                                 used.1
                             ),
                         );
@@ -11301,7 +11348,8 @@ impl Viewer {
                         ))
                         .color(RED),
                     );
-                    for failure in recent.iter().take(12) {
+                    // The newest few here; all of them in their own window.
+                    for failure in recent.iter().take(3) {
                         h.note(
                             ui,
                             RichText::new(format!(
@@ -11314,12 +11362,20 @@ impl Viewer {
                             .color(MUTED),
                         );
                     }
-                    if recent.len() > 12 {
-                        h.note(ui, format!("… and {} more", recent.len() - 12));
-                    }
-                    if h.button(ui, "Clear the list", false, true, false) {
-                        actions.push("clear_failures");
-                    }
+                    ui.horizontal(|ui| {
+                        if h.button(
+                            ui,
+                            format!("Show all ({})…", recent.len()),
+                            false,
+                            true,
+                            false,
+                        ) {
+                            actions.push("show_failures");
+                        }
+                        if h.button(ui, "Clear the list", false, true, false) {
+                            actions.push("clear_failures");
+                        }
+                    });
                 }
                 h.section(ui, "Thumbnail cache");
                 h.number(
@@ -12268,6 +12324,37 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                             self.changed();
                             close = true;
                         }
+                    }
+                });
+            }
+            Dialog::Failures => {
+                let (counts, recent) = crate::failures::snapshot();
+                ui.heading("Unreadable images");
+                ui.label(format!(
+                    "Since NoirView started: {}",
+                    if recent.is_empty() { "nothing".to_string() } else { crate::failures::describe(counts) }
+                ));
+                egui::ScrollArea::vertical().max_height(420.).auto_shrink([false, true]).show(ui, |ui| {
+                    for failure in &recent {
+                        ui.label(RichText::new(failure.path.display().to_string()).strong());
+                        ui.label(RichText::new(format!("{}: {}", failure.what.label(), failure.reason)).small().color(MUTED));
+                        ui.add_space(4.);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if self.hover.button(ui, "Copy the list", false, !recent.is_empty(), false) {
+                        let text: String = recent
+                            .iter()
+                            .map(|f| format!("{}\t{}\t{}\n", f.path.display(), f.what.label(), f.reason))
+                            .collect();
+                        ui.ctx().copy_text(text);
+                    }
+                    if self.hover.button(ui, "Clear the list", false, !recent.is_empty(), false) {
+                        crate::failures::clear();
+                        self.failure_counts = [0; 4];
+                    }
+                    if self.hover.button(ui, "Close", false, true, false) {
+                        close = true;
                     }
                 });
             }
@@ -13690,6 +13777,7 @@ impl eframe::App for Viewer {
             self.toast = None;
         }
         self.draw_big_toast(ctx);
+        self.draw_center_notice(ctx);
         self.draw_round_message(ctx);
         if let Some((message, _)) = self.toast.as_ref().filter(|_| !self.image_only()) {
             egui::Area::new(Id::new("toast"))

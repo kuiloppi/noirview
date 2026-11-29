@@ -149,6 +149,15 @@ impl Status {
     }
 }
 
+/// Marks a folder checked once since cache shares (`Engine::run`).
+fn share_key(folder: &WatchedFolder) -> String {
+    format!(
+        "share:{}:{}",
+        if folder.subfolders { '+' } else { '-' },
+        folder.path.display()
+    )
+}
+
 /// What the engine needs, independent of where it runs.
 pub struct Setup {
     pub folders: Vec<WatchedFolder>,
@@ -479,6 +488,17 @@ impl Engine {
     pub fn run(mut self) {
         let deep = self.deep_due();
         self.catch_up_with(None, deep, true);
+        // Folders not checked since watched folders got their own cache
+        // shares: every file once, so their earlier entries move in.
+        for (root, folder) in self.setup.folders.clone().iter().enumerate() {
+            let key = share_key(folder);
+            if self.state.fact(&key).is_none() {
+                if !deep {
+                    self.catch_up(Some(root), true);
+                }
+                let _ = self.state.set_fact(&key, "1");
+            }
+        }
         loop {
             if self.stopping() {
                 break;
