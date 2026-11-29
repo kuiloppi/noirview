@@ -254,8 +254,13 @@ fn relevant(event: &notify::Event) -> bool {
     ) {
         return true;
     }
-    // Directory and rename events can change the file list. Ignore our SQLite,
-    // backup and temporary-file writes when only unrelated files are involved.
+    // Created, removed and renamed entries can change the file list (a folder
+    // moved in may have a dot in its name). Ignore our own SQLite, backup,
+    // log and staging files when only those are involved.
+    let structural = !matches!(
+        event.kind,
+        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+    );
     event.paths.is_empty()
         || event.paths.iter().any(|p| {
             model::supported(p)
@@ -263,7 +268,31 @@ fn relevant(event: &notify::Event) -> bool {
                     .and_then(|s| s.to_str())
                     .is_some_and(|s| s.eq_ignore_ascii_case("xmp"))
                 || p.extension().is_none()
+                || p.is_dir()
+                || (structural && !own_file(p))
         })
+}
+/// Files NoirView itself writes next to images or in its data folder.
+fn own_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.starts_with(".tmp")
+        || [
+            ".sqlite3",
+            ".sqlite3-wal",
+            ".sqlite3-shm",
+            ".sqlite3-journal",
+            ".json",
+            ".log",
+            ".tmp",
+            ".bak",
+            ".lock",
+        ]
+        .iter()
+        .any(|end| name.ends_with(end))
 }
 #[allow(clippy::too_many_arguments)]
 fn run(
@@ -738,11 +767,7 @@ fn index_one(
         }
         // The listing matches the stored fingerprint: unchanged, no system call.
         // (The stored value is always one read from the file itself.)
-        if !force
-            && listed.is_some_and(|l| {
-                l.reusable() && cached.get(&key).is_some_and(|row| row.stamp == *l)
-            })
-        {
+        if !force && keyword_index::listed_current(listed, cached.get(&key)) {
             progress.cached += 1;
             return Ok(None);
         }
@@ -754,17 +779,13 @@ fn index_one(
         progress.read += 1;
         // Keyword reads step aside briefly while visible grid tiles wait.
         crate::disk::yield_to_grid(Duration::from_millis(200));
-        let tags = read(path)?;
-        if !current()
-            || revisions.snapshot(path) != (revision, generation)
-            || Fingerprint::capture(path)? != before
-        {
+        let Some(row) = keyword_index::read_verified(path, before, &mut *read)? else {
+            return Ok(None);
+        };
+        if !current() || revisions.snapshot(path) != (revision, generation) {
             return Ok(None);
         }
-        let row = CachedKeywords {
-            stamp: before,
-            tags: tags.clone(),
-        };
+        let tags = row.tags.clone();
         cached.insert(key.clone(), row.clone());
         writes.push((key, row));
         Ok(Some(tags))
@@ -1728,6 +1749,55 @@ mod tests {
         fs::rename(folder.join(".tmpABC123"), folder.join("c.bmp")).unwrap();
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(scans(), 0, "no folder listing for image changes");
+    }
+    #[test]
+    fn a_folder_of_images_moved_in_joins_the_list() {
+        let outer = tempfile::tempdir().unwrap();
+        let folder = outer.path().join("open");
+        let elsewhere = outer.path().join("elsewhere").join("1");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(folder.join("a.bmp"), []).unwrap();
+        fs::write(elsewhere.join("x.bmp"), []).unwrap();
+        fs::write(elsewhere.join("y.bmp"), []).unwrap();
+        let mut loader = FolderLoader::new(|| {});
+        loader.start(folder.clone(), true, None, false);
+        while !matches!(
+            loader.rx.recv_timeout(Duration::from_secs(8)).unwrap(),
+            Update::Complete(_)
+        ) {}
+        fs::rename(&elsewhere, folder.join("1")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "the moved folder's images never arrived"
+            );
+            if let Ok(Update::Files(files)) = loader.rx.recv_timeout(Duration::from_secs(8)) {
+                if files.paths.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_folder_with_a_dot_in_its_name_moved_in_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let moved = dir.path().join("Holiday.2024");
+        fs::create_dir_all(&moved).unwrap();
+        // Windows reports a folder moved in from elsewhere as an added entry.
+        let event = notify::Event::new(EventKind::Create(notify::event::CreateKind::Any))
+            .add_path(moved.clone());
+        assert!(relevant(&event));
+        let ours = notify::Event::new(EventKind::Create(notify::event::CreateKind::Any))
+            .add_path(dir.path().join("catalog.sqlite3-wal"));
+        assert!(!relevant(&ours));
+        // Writing into an unrelated file changes no list.
+        let data = notify::Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Any,
+        )))
+        .add_path(dir.path().join("notes.txt"));
+        assert!(!relevant(&data));
     }
     #[test]
     fn a_changed_image_set_records_members_and_other_files_ask_for_a_listing() {

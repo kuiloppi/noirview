@@ -43,6 +43,8 @@ impl JournalClient for PipeJournal {
 
 /// Changes read per request.
 const BATCH: usize = 50_000;
+/// How often the journal is read for live changes.
+const LIVE_POLL: Duration = Duration::from_secs(2);
 /// While idle, the position follows the journal this far behind.
 const LAG: Duration = Duration::from_secs(60);
 
@@ -69,6 +71,15 @@ pub struct HybridSource {
     last_idle: Option<Instant>,
     lag: Duration,
     pub warnings: Vec<String>,
+    /// Folders watched live from the journal: volume, journal and position.
+    /// Their file events come from the journal (the folder events still
+    /// report overflows).
+    live: HashMap<usize, (String, u64, i64)>,
+    /// Journal changes waiting to settle: folder, gone, last seen.
+    live_files: HashMap<PathBuf, (usize, bool, Instant)>,
+    live_polled: Option<Instant>,
+    live_poll: Duration,
+    settle: Duration,
 }
 
 impl HybridSource {
@@ -92,6 +103,19 @@ impl HybridSource {
             last_idle: None,
             lag,
             warnings,
+            live: HashMap::new(),
+            live_files: HashMap::new(),
+            live_polled: None,
+            live_poll: if cfg!(test) {
+                Duration::from_millis(20)
+            } else {
+                LIVE_POLL
+            },
+            settle: if cfg!(test) {
+                Duration::from_millis(40)
+            } else {
+                super::source::SETTLE
+            },
         }
     }
     /// The folder's position: a newer one reached in this session, else the
@@ -116,28 +140,32 @@ impl HybridSource {
     ) -> Result<CatchUp> {
         let journal = volume.and_then(|v| self.client.journal(v).ok());
         let stats = self.directory.catch_up(root, folder, deep, state, out)?;
-        if let Some(j) = journal {
+        if let (Some(j), Some(volume)) = (journal, volume) {
             self.pending
                 .insert(position_key(folder), (j.journal_id, j.next_usn));
+            // Live from here on (changes during the listing are read again).
+            self.live
+                .insert(root, (volume.to_string(), j.journal_id, j.next_usn));
         }
         Ok(stats)
     }
-    fn by_journal(
-        &mut self,
-        root: usize,
+    /// The folder's image changes in the journal since `from`: the new
+    /// position, the images (and whether each is gone), and whether folders
+    /// changed. `None`: the journal was recreated or wrapped.
+    #[allow(clippy::type_complexity)]
+    fn read_since(
+        &self,
         folder: &WatchedFolder,
         volume: &str,
-        (journal_id, from): (u64, i64),
-        state: &StateDb,
-        out: &mut Vec<Change>,
-    ) -> Result<Option<CatchUp>> {
-        let started = Instant::now();
+        journal_id: u64,
+        from: i64,
+    ) -> Result<Option<(i64, Vec<(PathBuf, bool)>, bool)>> {
         // The service answers with full long names (`C:\Users\runneradmin`,
         // not `RUNNER~1`): compare in that form, ignoring case.
         let base = canonical(&folder.path);
         let base_lower = base.to_lowercase();
         let mut position = from;
-        let mut changed = 0;
+        let mut images = vec![];
         let mut folders_changed = false;
         loop {
             let response = self.client.read(&Request::Read {
@@ -176,17 +204,37 @@ impl HybridSource {
                 if !model::supported(&image) {
                     continue;
                 }
-                changed += 1;
-                out.push(if change.removed && !image.exists() {
-                    Change::Removed { root, path: image }
-                } else {
-                    Change::File { root, path: image }
-                });
+                images.push((image, change.removed));
             }
             position = next;
             if !more {
                 break;
             }
+        }
+        Ok(Some((position, images, folders_changed)))
+    }
+    fn by_journal(
+        &mut self,
+        root: usize,
+        folder: &WatchedFolder,
+        volume: &str,
+        (journal_id, from): (u64, i64),
+        state: &StateDb,
+        out: &mut Vec<Change>,
+    ) -> Result<Option<CatchUp>> {
+        let started = Instant::now();
+        let Some((position, images, folders_changed)) =
+            self.read_since(folder, volume, journal_id, from)?
+        else {
+            return Ok(None);
+        };
+        let changed = images.len();
+        for (image, removed) in images {
+            out.push(if removed && !image.exists() {
+                Change::Removed { root, path: image }
+            } else {
+                Change::File { root, path: image }
+            });
         }
         // New, renamed or removed folders: the folder-time check lists
         // exactly those (it skips everything unchanged).
@@ -195,6 +243,8 @@ impl HybridSource {
         }
         self.pending
             .insert(position_key(folder), (journal_id, position));
+        self.live
+            .insert(root, (volume.to_string(), journal_id, position));
         Ok(Some(CatchUp {
             deep: false,
             folders: 0,
@@ -202,6 +252,63 @@ impl HybridSource {
             ms: started.elapsed().as_millis() as u64,
             journal: 1,
         }))
+    }
+    /// Live changes from the journal (polled every `live_poll`), handed over
+    /// once they have settled like the folder events. A folder that cannot
+    /// be read this way goes back to the folder events.
+    fn poll_live(&mut self, out: &mut Vec<Change>) {
+        if self
+            .live_polled
+            .is_some_and(|t| t.elapsed() < self.live_poll)
+        {
+            return;
+        }
+        self.live_polled = Some(Instant::now());
+        for (root, (volume, journal_id, from)) in self.live.clone() {
+            let Some(folder) = self.folders.get(root).cloned() else {
+                continue;
+            };
+            match self.read_since(&folder, &volume, journal_id, from) {
+                Ok(Some((next, images, folders_changed))) => {
+                    self.live.insert(root, (volume, journal_id, next));
+                    let now = Instant::now();
+                    for (image, removed) in images {
+                        self.live_files.insert(image, (root, removed, now));
+                    }
+                    if folders_changed {
+                        out.push(Change::Rescan { root });
+                    }
+                }
+                Ok(None) => {
+                    // Recreated or wrapped: the catch-up starts it again.
+                    self.live.remove(&root);
+                    out.push(Change::Rescan { root });
+                }
+                Err(e) => {
+                    self.live.remove(&root);
+                    let warning = format!(
+                        "Live changes from the change journal unavailable ({e:#}); file events are used"
+                    );
+                    if !self.warnings.contains(&warning) {
+                        self.warnings.push(warning);
+                    }
+                }
+            }
+        }
+        let settled: Vec<PathBuf> = self
+            .live_files
+            .iter()
+            .filter(|(_, (_, _, at))| at.elapsed() >= self.settle)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in settled {
+            let (root, removed, _) = self.live_files.remove(&path).unwrap();
+            out.push(if removed && !path.exists() {
+                Change::Removed { root, path }
+            } else {
+                Change::File { root, path }
+            });
+        }
     }
 }
 
@@ -262,9 +369,26 @@ impl ChangeSource for HybridSource {
         }
     }
     fn take_live(&mut self) -> Vec<Change> {
-        self.directory.take_live()
+        let mut out = self.directory.take_live();
+        if !self.live.is_empty() {
+            // Folders read live from the journal: their file events come
+            // from it (rescans after lost events stay).
+            out.retain(|change| match change {
+                Change::File { root, .. } | Change::Removed { root, .. } => {
+                    !self.live.contains_key(root)
+                }
+                _ => true,
+            });
+        }
+        self.poll_live(&mut out);
+        out
     }
     fn wait(&self, timeout: Duration) {
+        let timeout = if self.live.is_empty() && self.live_files.is_empty() {
+            timeout
+        } else {
+            timeout.min(self.live_poll)
+        };
         self.directory.wait(timeout)
     }
     fn daily_deep(&self, folder: &WatchedFolder, state: &StateDb) -> bool {
@@ -387,6 +511,72 @@ mod tests {
         assert_ne!(position_key(&a), position_key(&b));
     }
 
+    #[test]
+    fn live_changes_come_from_the_journal_once_settled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = StateDb::open(&tmp.path().join("state.sqlite3")).unwrap();
+        let folder = WatchedFolder {
+            path: PathBuf::from(r"Q:\Photos"),
+            subfolders: true,
+            ..Default::default()
+        };
+        let fake = Fake::default();
+        {
+            let mut s = fake.inner.lock().unwrap();
+            s.id = 7;
+            s.next = 1000;
+        }
+        let mut source = HybridSource::with(
+            std::slice::from_ref(&folder),
+            DirectorySource::new(&[]),
+            Box::new(fake.clone()),
+            Duration::from_millis(30),
+        );
+        state.set_fact(&position_key(&folder), "7:900").unwrap();
+        source
+            .catch_up(0, &folder, false, &state, &mut vec![])
+            .unwrap();
+        // A new image after the catch-up: polled live, handed over settled.
+        {
+            let mut s = fake.inner.lock().unwrap();
+            s.next = 1100;
+            s.changes = vec![UsnChange {
+                path: r"Q:\Photos\live.jpg".into(),
+                reasons: 0x100,
+                dir: false,
+                removed: false,
+            }];
+        }
+        let want = Change::File {
+            root: 0,
+            path: PathBuf::from(r"Q:\Photos\live.jpg"),
+        };
+        let mut first = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let started = Instant::now();
+        loop {
+            assert!(Instant::now() < deadline, "live change never handed over");
+            let live = source.take_live();
+            if live.contains(&want) {
+                first.get_or_insert(started.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            first.unwrap() >= Duration::from_millis(40),
+            "handed over before settling"
+        );
+        // The service stops: a warning, and the folder events take over.
+        fake.inner.lock().unwrap().down = true;
+        std::thread::sleep(Duration::from_millis(30));
+        source.take_live();
+        assert!(source
+            .warnings()
+            .iter()
+            .any(|w| w.contains("Live changes from the change journal unavailable")));
+        assert!(source.live.is_empty());
+    }
     /// The journal logic on a drive-letter path, with the folder listing
     /// replaced by the fake's answers (works on every platform).
     #[test]

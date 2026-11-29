@@ -65,6 +65,28 @@ pub struct CachedKeywords {
     pub stamp: Fingerprint,
     pub tags: BTreeSet<String>,
 }
+/// The image check shared by the viewer and the folder watcher: a stored row
+/// is current for a file whose directory listing shows the state it was read
+/// at (no system call).
+pub fn listed_current(listed: Option<&Fingerprint>, row: Option<&CachedKeywords>) -> bool {
+    listed.is_some_and(|l| l.reusable() && row.is_some_and(|r| r.stamp == *l))
+}
+/// Reads a file's keywords and returns its row when the file did not change
+/// during the read (`before` taken just before it).
+pub fn read_verified(
+    path: &Path,
+    before: Fingerprint,
+    read: impl FnOnce(&Path) -> Result<BTreeSet<String>>,
+) -> Result<Option<CachedKeywords>> {
+    let tags = read(path)?;
+    if Fingerprint::capture(path)? != before {
+        return Ok(None);
+    }
+    Ok(Some(CachedKeywords {
+        stamp: before,
+        tags,
+    }))
+}
 pub fn key(path: &Path) -> Vec<u8> {
     path.as_os_str().as_encoded_bytes().to_vec()
 }

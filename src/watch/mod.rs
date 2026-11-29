@@ -86,6 +86,9 @@ pub struct Status {
     pub thumbnails: u64,
     pub keywords: u64,
     pub first_views: u64,
+    /// Images whose keywords the folder listing showed current (no check of
+    /// their own).
+    pub current_from_listing: u64,
     /// New or changed files reported live by the change source.
     pub noticed: u64,
     /// First views wanted but not made (no room in their cache).
@@ -193,6 +196,8 @@ pub struct Engine {
     check_now: Arc<AtomicBool>,
     live: VecDeque<(usize, PathBuf)>,
     queued: HashSet<PathBuf>,
+    /// Listed images whose keywords are current (from `next`).
+    listed_current: HashSet<PathBuf>,
     folders: VecDeque<FolderWork>,
     writes: Vec<Vec<(Vec<u8>, CachedKeywords)>>,
     last_flush: Instant,
@@ -241,6 +246,7 @@ impl Engine {
             check_now,
             live: VecDeque::new(),
             queued: HashSet::new(),
+            listed_current: HashSet::new(),
             folders: VecDeque::new(),
             writes: vec![vec![]; roots],
             last_flush: Instant::now(),
@@ -327,6 +333,8 @@ impl Engine {
                 }
             }
             Change::File { root, path } => {
+                // Changed since its folder was listed.
+                self.listed_current.remove(&path);
                 if self.queued.insert(path.clone()) {
                     self.live.push_back((root, path));
                 }
@@ -356,19 +364,26 @@ impl Engine {
         let mut worked = false;
         let mut failed = false;
         if let Some(index) = &self.index {
+            // The folder's listing already showed it current: no system call.
+            let listed = self.listed_current.remove(path);
             let result = (|| -> Result<bool> {
+                if listed {
+                    return Ok(false);
+                }
                 let stamp = Fingerprint::capture(path)?;
                 // A current row from any scope (the viewer's own, too) will do.
                 if stamp.reusable() && index.get_any(path, &stamp)?.is_some() {
                     return Ok(false);
                 }
-                let tags = crate::metadata::read(path)?;
-                if Fingerprint::capture(path)? != stamp {
-                    return Ok(true);
+                if let Some(row) = keyword_index::read_verified(path, stamp, crate::metadata::read)?
+                {
+                    self.writes[root].push((keyword_index::key(path), row));
                 }
-                self.writes[root].push((keyword_index::key(path), CachedKeywords { stamp, tags }));
                 Ok(true)
             })();
+            if listed {
+                self.update(|s| s.current_from_listing += 1);
+            }
             match result {
                 Ok(read) => {
                     worked |= read;
@@ -457,11 +472,28 @@ impl Engine {
         }
         loop {
             let work = self.folders.front_mut()?;
-            let files = work.files.get_or_insert_with(|| {
-                source::list(&work.dir)
-                    .map(|(files, _)| files.into())
-                    .unwrap_or_default()
-            });
+            if work.files.is_none() {
+                // One listing with file states and one catalog load for the
+                // folder: images whose keywords are current skip their own
+                // checks (thumbnails are still asked one by one).
+                let files = match (&self.index, crate::model::scan(&work.dir, false)) {
+                    (Some(index), Ok(scanned)) => {
+                        let rows = index.load(&work.dir, false).unwrap_or_default();
+                        for path in &scanned.paths {
+                            let row = rows.get(&keyword_index::key(path));
+                            if keyword_index::listed_current(scanned.listed.get(path), row) {
+                                self.listed_current.insert(path.clone());
+                            }
+                        }
+                        scanned.paths
+                    }
+                    _ => source::list(&work.dir)
+                        .map(|(files, _)| files)
+                        .unwrap_or_default(),
+                };
+                work.files = Some(files.into());
+            }
+            let files = work.files.as_mut().unwrap();
             if let Some(path) = files.pop_front() {
                 return Some((work.root, path));
             }
@@ -786,12 +818,14 @@ mod tests {
             s.state == "watching" && s.thumbnails == 1
         });
         assert_eq!(s.last_check.unwrap().changed, 1);
-        // Check now lists everything but makes nothing that exists.
+        // Check now lists everything but makes nothing that exists; the
+        // listing shows every keyword row current (no check of their own).
         handle.check_now();
         let s = wait_for(&handle.status, "full check", |s| {
             s.last_check.is_some_and(|c| c.deep) && s.state == "watching"
         });
         assert_eq!((s.thumbnails, s.keywords), (1, 1));
+        assert!(s.current_from_listing >= 5, "{s:?}");
         handle.stop();
     }
 
