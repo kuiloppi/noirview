@@ -20,10 +20,10 @@ impl Gesture {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Gesture::LeftToRight => "Left > right",
-            Gesture::RightToLeft => "Right > left",
-            Gesture::UpToDown => "Up > down",
-            Gesture::DownToUp => "Down > up",
+            Gesture::LeftToRight => "Left to right",
+            Gesture::RightToLeft => "Right to left",
+            Gesture::UpToDown => "Up to down",
+            Gesture::DownToUp => "Down to up",
         }
     }
     /// One straight movement (`dx`, `dy` in points, y grows downward) of at

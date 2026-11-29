@@ -79,6 +79,8 @@ pub enum Update {
     Error(String),
     /// The open folder was removed or renamed (moved to the Recycle Bin, too).
     FolderGone(PathBuf),
+    /// A line for the diagnostic log (why the folder was listed or read again).
+    Diagnostic(String),
 }
 #[derive(Default)]
 struct RevisionState {
@@ -418,6 +420,13 @@ fn run(
             // Notifications are collected even inside a blocked reader. Reconcile
             // here between reads; new/dirty paths take priority over the initial pass.
             let incoming = changes.take();
+            if let Some(reason) = &incoming.reason {
+                send(Update::Diagnostic(format!(
+                    "{reason} ({} changed, {} appeared or left)",
+                    incoming.dirty.len(),
+                    incoming.members.len()
+                )));
+            }
             if let Some(warning) = incoming.warning {
                 if !send(Update::Warning(warning)) {
                     return;

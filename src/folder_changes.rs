@@ -29,6 +29,8 @@ pub(super) struct Changes {
     pub rescan: bool,
     pub refresh_all: bool,
     pub warning: Option<String>,
+    /// Why the folder is listed or read again (the diagnostic log).
+    pub reason: Option<String>,
     since: Option<Instant>,
 }
 impl Changes {
@@ -82,6 +84,7 @@ impl ChangeInbox {
         match event {
             Err(error) => {
                 pending.warning = Some(format!("Folder watcher: {error}"));
+                pending.reason = Some(format!("read all again: watcher error {error}"));
                 pending.rescan = true;
                 pending.refresh_all = true;
             }
@@ -90,6 +93,9 @@ impl ChangeInbox {
                     || event.paths.is_empty()
                     || matches!(event.kind, EventKind::Any)
                 {
+                    pending.reason.get_or_insert_with(|| {
+                        format!("read all again: {:?} {:?}", event.kind, event.paths)
+                    });
                     pending.rescan = true;
                     pending.refresh_all = true;
                 }
@@ -122,6 +128,9 @@ impl ChangeInbox {
                         None
                     } else {
                         if structural {
+                            pending.reason.get_or_insert_with(|| {
+                                format!("list again: {:?} {}", event.kind, path.display())
+                            });
                             pending.rescan = true;
                         }
                         None
@@ -136,6 +145,12 @@ impl ChangeInbox {
                         || pending.members.len() > MAX_PATHS
                         || pixels.paths.len() > MAX_PATHS
                     {
+                        pending.reason = Some(format!(
+                            "read all again: more than {MAX_PATHS} changed paths (dirty {}, members {}, pixels {})",
+                            pending.dirty.len(),
+                            pending.members.len(),
+                            pixels.paths.len()
+                        ));
                         pending.rescan = true;
                         pending.refresh_all = true;
                     }

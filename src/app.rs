@@ -2866,6 +2866,7 @@ impl Viewer {
                     }
                 }
                 Update::Warning(message) => self.notify(message),
+                Update::Diagnostic(message) => self.log_line(&format!("folder: {message}")),
                 Update::FolderGone(path) => {
                     // Nothing left to show: the list empties, the reason is said once.
                     self.loading = false;
