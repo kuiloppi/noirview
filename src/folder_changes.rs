@@ -13,10 +13,19 @@ use std::{
     time::{Duration, Instant},
 };
 const MAX_PATHS: usize = 4096;
+/// `tempfile`'s staging files (".tmpXXXXXX"), as keyword saves write them.
+fn is_temporary(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(".tmp"))
+}
 const SETTLE: Duration = Duration::from_millis(120);
 #[derive(Default)]
 pub(super) struct Changes {
     pub dirty: HashSet<PathBuf>,
+    /// Images that may have appeared or disappeared (created, removed,
+    /// renamed): handled one by one, without listing the folder again.
+    pub members: HashSet<PathBuf>,
     pub rescan: bool,
     pub refresh_all: bool,
     pub warning: Option<String>,
@@ -24,7 +33,11 @@ pub(super) struct Changes {
 }
 impl Changes {
     fn any(&self) -> bool {
-        self.rescan || self.refresh_all || !self.dirty.is_empty() || self.warning.is_some()
+        self.rescan
+            || self.refresh_all
+            || !self.dirty.is_empty()
+            || !self.members.is_empty()
+            || self.warning.is_some()
     }
 }
 #[derive(Default)]
@@ -80,19 +93,22 @@ impl ChangeInbox {
                     pending.rescan = true;
                     pending.refresh_all = true;
                 }
-                if !matches!(
+                // A created, removed or renamed image changes the list by
+                // itself; folders and other files are listed again.
+                let structural = !matches!(
                     event.kind,
                     EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
-                ) {
-                    pending.rescan = true;
-                }
+                );
                 for path in event.paths {
                     if pending.refresh_all {
                         break;
                     }
-                    let image = if model::supported(&path) {
+                    let image = if model::supported(&path) && !path.is_dir() {
                         if !pixels.all {
                             pixels.paths.insert(path.clone());
+                        }
+                        if structural {
+                            pending.members.insert(path.clone());
                         }
                         Some(path)
                     } else if path
@@ -101,8 +117,13 @@ impl ChangeInbox {
                     {
                         let image = path.with_extension("");
                         model::supported(&image).then_some(image)
+                    } else if is_temporary(&path) {
+                        // A keyword save's staging file (renamed over the image).
+                        None
                     } else {
-                        pending.rescan = true;
+                        if structural {
+                            pending.rescan = true;
+                        }
                         None
                     };
                     if let Some(path) = image {
@@ -111,12 +132,16 @@ impl ChangeInbox {
                             pending.dirty.insert(path);
                         }
                     }
-                    if pending.dirty.len() > MAX_PATHS || pixels.paths.len() > MAX_PATHS {
+                    if pending.dirty.len() > MAX_PATHS
+                        || pending.members.len() > MAX_PATHS
+                        || pixels.paths.len() > MAX_PATHS
+                    {
                         pending.rescan = true;
                         pending.refresh_all = true;
                     }
                     if pending.refresh_all {
                         pending.dirty.clear();
+                        pending.members.clear();
                         pixels.paths.clear();
                         pixels.all = true;
                     }
@@ -125,6 +150,7 @@ impl ChangeInbox {
         }
         if pending.refresh_all {
             pending.dirty.clear();
+            pending.members.clear();
             pixels.paths.clear();
             pixels.all = true;
             self.revisions.reconcile();

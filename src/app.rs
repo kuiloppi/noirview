@@ -403,7 +403,7 @@ impl ViewTimer {
 /// The notice after a graphics choice did not start last time.
 fn backend_failed_notice(failed: &str) -> String {
     if failed.contains("OpenGL") {
-        format!("{failed} did not start; NoirView now uses Vulkan / DirectX 12. Choose OpenGL in Settings → Display to try it again.")
+        format!("{failed} did not start; NoirView now uses Vulkan / DirectX 12. Choose OpenGL in Settings > Display to try it again.")
     } else {
         format!(
             "The graphics backend \"{failed}\" did not start; NoirView uses the automatic choice."
@@ -5851,7 +5851,7 @@ impl Viewer {
             })
         };
         let sizes = format!(
-            "egui screen {:.1} × {:.1} pt (→ {} px) ppp {:.4} native {}\n\
+            "egui screen {:.1} × {:.1} pt (> {} px) ppp {:.4} native {}\n\
              winit at paint: inner {} outer {} scale {:.4} paint ppp {:.4}\n\
              surface {} · resized events {} (last {}) · resyncs {} · scale events {} ({:.4})\n\
              Windows client {} · window {} · DPI {}\n\
@@ -5882,7 +5882,7 @@ impl Viewer {
             .map_or("-".into(), |c| format!("{:.1}, {:.1} px", c[0], c[1]));
         let pointer_text = pointer.map_or("-".into(), |p| {
             format!(
-                "{:.1}, {:.1} pt (→ {:.1}, {:.1} px)",
+                "{:.1}, {:.1} pt (> {:.1}, {:.1} px)",
                 p.x,
                 p.y,
                 p.x * ppp,
@@ -5890,7 +5890,7 @@ impl Viewer {
             )
         });
         let text = format!(
-            "NoirView window diagnostics — Settings → Advanced → Window size diagnostics turns this off\n\
+            "NoirView window diagnostics — Settings > Advanced > Window size diagnostics turns this off\n\
              {sizes}\npointer {pointer_text} · winit cursor {cursor} · frame {}",
             d.frames
         );
@@ -5908,7 +5908,7 @@ impl Viewer {
         }
         for c in clicks {
             self.window_line(&format!(
-                "click {:.1}, {:.1} pt (→ {:.1}, {:.1} px) winit cursor {cursor}",
+                "click {:.1}, {:.1} pt (> {:.1}, {:.1} px) winit cursor {cursor}",
                 c.x,
                 c.y,
                 c.x * ppp,
@@ -7665,7 +7665,7 @@ impl Viewer {
         if let Some(p) = self.images.pregen_progress() {
             if p.full {
                 ui.label(RichText::new("· thumbnail cache full").color(MUTED))
-                    .on_hover_text("Increase Settings → Performance → Thumbnail disk cache to cache the whole folder");
+                    .on_hover_text("Increase Settings > Performance > Thumbnail disk cache to cache the whole folder");
             } else if p.done < p.total {
                 // Progress advances in the background; refresh it gently.
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
@@ -9903,7 +9903,7 @@ impl Viewer {
                         "Previews prepared ahead while fast",
                     );
                 });
-                h.note(ui, "Previews come from the thumbnail and first-view caches; the full image is read once browsing pauses, so a hard disk is not kept busy with images you pass. A shorter pause sharpens sooner but may start reads you then skip. Sharp previews need first views (Performance → First views).");
+                h.note(ui, "Previews come from the thumbnail and first-view caches; the full image is read once browsing pauses, so a hard disk is not kept busy with images you pass. A shorter pause sharpens sooner but may start reads you then skip. Sharp previews need first views (Performance > First views).");
                 h.check(
                     ui,
                     &mut s.keep_previous_image,
@@ -10926,7 +10926,7 @@ impl Viewer {
                     &mut s.watch_folders,
                     "Keep thumbnails and keywords of these folders up to date",
                 );
-                h.note(ui, "With Settings → Performance → \"Prepare first views for all images in the background\" (Aggressive loading, in every folder or in watched folders) the watcher also prepares first views of the images in these folders, new images included.");
+                h.note(ui, "With Settings > Performance > \"Prepare first views for all images in the background\" (Aggressive loading, in every folder or in watched folders) the watcher also prepares first views of the images in these folders, new images included.");
                 let mut remove = None;
                 let (thumbs, proxies) = (
                     self.images.disk_cache.clone(),
@@ -11318,7 +11318,7 @@ impl Viewer {
                         h.note(ui, format!("Last opened image: {summary}"));
                     }
                     if !s.jpeg_preview {
-                        h.note(ui, RichText::new("First views are not shown: Settings → Display → \"Show a quick preview while the image loads\" is off.").color(RED));
+                        h.note(ui, RichText::new("First views are not shown: Settings > Display > \"Show a quick preview while the image loads\" is off.").color(RED));
                     }
                 }
                 h.slider(ui, &mut s.prefetch_ahead, 0..=32, "Prefetch ahead");
@@ -11340,23 +11340,25 @@ impl Viewer {
                 if counts.iter().sum::<u64>() == 0 {
                     h.note(ui, "Nothing unreadable since NoirView started.");
                 } else {
+                    let files = crate::failures::by_file(&recent);
                     h.note(
                         ui,
                         RichText::new(format!(
-                            "Could not be read since NoirView started: {}",
+                            "{} image(s) could not be read since NoirView started ({})",
+                            files.len(),
                             crate::failures::describe(counts)
                         ))
                         .color(RED),
                     );
                     // The newest few here; all of them in their own window.
-                    for failure in recent.iter().take(3) {
+                    for file in files.iter().take(3) {
                         h.note(
                             ui,
                             RichText::new(format!(
                                 "{} · {}: {}",
-                                failure.path.display(),
-                                failure.what.label(),
-                                failure.reason
+                                file.path.display(),
+                                file.kinds(),
+                                file.reason
                             ))
                             .small()
                             .color(MUTED),
@@ -11365,7 +11367,7 @@ impl Viewer {
                     ui.horizontal(|ui| {
                         if h.button(
                             ui,
-                            format!("Show all ({})…", recent.len()),
+                            format!("Show all ({} images)…", files.len()),
                             false,
                             true,
                             false,
@@ -11567,7 +11569,7 @@ impl Viewer {
                     }
                 });
                 h.note(ui, RichText::new(format!("In use: {}. Automatic is OpenGL on Windows (Vulkan / DirectX 12 if OpenGL does not start). If a backend does not start, the next start uses the automatic choice.", self.gpu)).color(MUTED));
-                h.note(ui, RichText::new("Vulkan with NVIDIA: if a strip stays at the window's bottom and right after resizing and clicks land above, set NVIDIA Control Panel → Manage 3D settings → Vulkan/OpenGL present method → Prefer native, or use OpenGL.").color(MUTED));
+                h.note(ui, RichText::new("Vulkan with NVIDIA: if a strip stays at the window's bottom and right after resizing and clicks land above, set NVIDIA Control Panel > Manage 3D settings > Vulkan/OpenGL present method > Prefer native, or use OpenGL.").color(MUTED));
                 h.check(
                     ui,
                     &mut s.remember_window,
@@ -12293,7 +12295,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         ui.heading(format!("A watched folder's {cache} cache is {percent} % full"));
                         ui.label(folder.display().to_string());
                         ui.label(format!(
-                            "Its share is {} MiB. Nothing is removed from it, so new {} of this folder are not saved once it is full. Raise its share, or turn on \"Remove oldest when full\" for the folder (Settings → Folders & tags → Watched folders).",
+                            "Its share is {} MiB. Nothing is removed from it, so new {} of this folder are not saved once it is full. Raise its share, or turn on \"Remove oldest when full\" for the folder (Settings > Folders & tags > Watched folders).",
                             budget >> 20,
                             if first_views { "first views" } else { "thumbnails" },
                         ));
@@ -12301,7 +12303,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     None => {
                         ui.heading("The cache's disk is low on space");
                         ui.label(format!(
-                            "Less than {} GiB is free on the disk of the {cache} cache, so nothing more is saved to it. Free some space, or lower \"Keep at least this much free space\" (Settings → Performance).",
+                            "Less than {} GiB is free on the disk of the {cache} cache, so nothing more is saved to it. Free some space, or lower \"Keep at least this much free space\" (Settings > Performance).",
                             budget >> 30
                         ));
                     }
@@ -12334,18 +12336,19 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     "Since NoirView started: {}",
                     if recent.is_empty() { "nothing".to_string() } else { crate::failures::describe(counts) }
                 ));
+                let files = crate::failures::by_file(&recent);
                 egui::ScrollArea::vertical().max_height(420.).auto_shrink([false, true]).show(ui, |ui| {
-                    for failure in &recent {
-                        ui.label(RichText::new(failure.path.display().to_string()).strong());
-                        ui.label(RichText::new(format!("{}: {}", failure.what.label(), failure.reason)).small().color(MUTED));
+                    for file in &files {
+                        ui.label(RichText::new(file.path.display().to_string()).strong());
+                        ui.label(RichText::new(format!("{}: {}", file.kinds(), file.reason)).small().color(MUTED));
                         ui.add_space(4.);
                     }
                 });
                 ui.horizontal(|ui| {
                     if self.hover.button(ui, "Copy the list", false, !recent.is_empty(), false) {
-                        let text: String = recent
+                        let text: String = files
                             .iter()
-                            .map(|f| format!("{}\t{}\t{}\n", f.path.display(), f.what.label(), f.reason))
+                            .map(|f| format!("{}\t{}\t{}\n", f.path.display(), f.kinds(), f.reason))
                             .collect();
                         ui.ctx().copy_text(text);
                     }
@@ -13193,7 +13196,7 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
         if self.lib.settings.notify_read_failures && new.iter().sum::<u64>() > 0 {
             self.failure_notice_at = Some(Instant::now());
             self.notify(format!(
-                "Could not read {}. Details: Settings → Performance → Unreadable images.",
+                "Could not read {}. Details: Settings > Performance > Unreadable images.",
                 crate::failures::describe(new)
             ));
         }
@@ -16534,7 +16537,7 @@ mod tests {
         }
         assert!(
             (bar().width() - wide.width()).abs() < 0.5,
-            "{wide:?} → {:?}",
+            "{wide:?} > {:?}",
             bar()
         );
         assert!(!v.grid_overflow);
@@ -16608,7 +16611,7 @@ mod tests {
         let one = v.controls_rect.unwrap();
         assert!(
             (one.width() - wide.width()).abs() < 0.5,
-            "{wide:?} → {one:?}"
+            "{wide:?} > {one:?}"
         );
         // Narrow: open the overflow; it stays low (rows of controls), starts
         // at the controls' left edge and ends above them.

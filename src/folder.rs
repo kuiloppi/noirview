@@ -226,6 +226,10 @@ impl Drop for FolderLoader {
     }
 }
 
+/// Whole-tree listings after the first, by folder (tests: changes handled
+/// one by one).
+#[cfg(test)]
+pub(crate) static TREE_SCANS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
 /// How often an idle folder pass checks that the folder still exists.
 const FOLDER_CHECK: Duration = Duration::from_secs(2);
 fn relevant(event: &notify::Event) -> bool {
@@ -432,7 +436,46 @@ fn run(
             // files have none yet); a lost-event refresh opens every file.
             let refresh_all = incoming.refresh_all;
             let changed: HashSet<PathBuf> = incoming.dirty.iter().cloned().collect();
+            // Images that appeared or disappeared, one by one: no listing.
+            if !incoming.rescan && !incoming.members.is_empty() {
+                let mut removed = HashSet::new();
+                let mut added = false;
+                for path in &incoming.members {
+                    let in_scope = path.starts_with(&folder)
+                        && (recursive || path.parent() == Some(folder.as_path()));
+                    let present = in_scope
+                        && model::supported(path)
+                        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+                    if present && known.insert(path.clone()) {
+                        files.push(path.clone());
+                        work.schedule(path.clone(), true, true);
+                        added = true;
+                    } else if !present && known.remove(path) {
+                        cached.remove(&keyword_index::key(path));
+                        if let Some(db) = &index {
+                            let _ = db.remove(&folder, recursive, path);
+                        }
+                        removed.insert(path.clone());
+                    }
+                }
+                if !removed.is_empty() {
+                    files.retain(|p| !removed.contains(p));
+                }
+                if (added || !removed.is_empty()) && !send(Update::Files(FileSnapshot::new(&files)))
+                {
+                    return;
+                }
+            }
             if incoming.rescan {
+                #[cfg(test)]
+                {
+                    *TREE_SCANS
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(HashMap::new)
+                        .entry(folder.clone())
+                        .or_default() += 1;
+                }
                 match model::scan(&folder, recursive) {
                     Ok(scanned) => {
                         if let Some(note) = skip_change(&mut skipped, &scanned) {
@@ -1631,6 +1674,72 @@ mod tests {
         .add_path(metadata::sidecar(&path))));
         assert!(changes.take().dirty.contains(&path));
         assert!(changes.take_pixels().is_none());
+    }
+    #[test]
+    fn images_added_removed_and_renamed_change_the_list_without_listing_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        fs::write(folder.join("a.bmp"), []).unwrap();
+        let mut loader = FolderLoader::new(|| {});
+        loader.start(folder.clone(), false, None, false);
+        while !matches!(
+            loader.rx.recv_timeout(Duration::from_secs(8)).unwrap(),
+            Update::Complete(_)
+        ) {}
+        let scans = || {
+            TREE_SCANS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&folder).copied())
+                .unwrap_or(0)
+        };
+        let list = |want: &[&str]| {
+            let want: Vec<PathBuf> = want.iter().map(|n| folder.join(n)).collect();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                assert!(Instant::now() < deadline, "list never became {want:?}");
+                if let Ok(Update::Files(files)) = loader.rx.recv_timeout(Duration::from_secs(8)) {
+                    let mut got = files.paths.clone();
+                    got.sort();
+                    if got == want {
+                        return;
+                    }
+                }
+            }
+        };
+        fs::write(folder.join("b.bmp"), []).unwrap();
+        list(&["a.bmp", "b.bmp"]);
+        fs::rename(folder.join("b.bmp"), folder.join("c.bmp")).unwrap();
+        list(&["a.bmp", "c.bmp"]);
+        fs::remove_file(folder.join("a.bmp")).unwrap();
+        list(&["c.bmp"]);
+        // A keyword save stages a temporary file and renames it over the image.
+        fs::write(folder.join(".tmpABC123"), []).unwrap();
+        fs::rename(folder.join(".tmpABC123"), folder.join("c.bmp")).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(scans(), 0, "no folder listing for image changes");
+    }
+    #[test]
+    fn a_changed_image_set_records_members_and_other_files_ask_for_a_listing() {
+        let changes = ChangeInbox::new(Revisions::default(), Arc::new(|| {}));
+        let image = PathBuf::from("/photos/new.png");
+        changes.record(Ok(notify::Event::new(EventKind::Create(
+            notify::event::CreateKind::File,
+        ))
+        .add_path(image.clone())));
+        let taken = changes.take();
+        assert!(!taken.rescan && taken.members.contains(&image));
+        changes.record(Ok(notify::Event::new(EventKind::Create(
+            notify::event::CreateKind::Folder,
+        ))
+        .add_path(PathBuf::from("/photos/sub"))));
+        assert!(changes.take().rescan);
+        changes.record(Ok(notify::Event::new(EventKind::Create(
+            notify::event::CreateKind::File,
+        ))
+        .add_path(PathBuf::from("/photos/.tmpXYZ"))));
+        assert!(!changes.take().rescan);
     }
     #[test]
     fn live_watcher_refreshes_sidecar_keywords() {

@@ -73,10 +73,61 @@ pub fn record(what: What, path: &Path, reason: impl std::fmt::Display) {
     log.recent.push_front(Failure {
         what,
         path: path.to_path_buf(),
-        reason: reason.to_string(),
+        reason: clean_reason(&reason.to_string()),
     });
     log.recent.truncate(RECENT);
     SERIAL.fetch_add(1, Ordering::Relaxed);
+}
+/// One line, each part once: decoders repeat their cause after a newline
+/// ("Format error …: I/O errors X\n: I/O errors X").
+fn clean_reason(text: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in text
+        .lines()
+        .flat_map(|line| line.split(": "))
+        .map(|p| p.trim().trim_start_matches(':').trim())
+        .filter(|p| !p.is_empty())
+    {
+        if !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    parts.join(": ")
+}
+/// One image's failures: what could not be read, the newest reason.
+#[derive(Clone, Debug)]
+pub struct FileFailures {
+    pub path: PathBuf,
+    pub what: Vec<What>,
+    pub reason: String,
+}
+impl FileFailures {
+    pub fn kinds(&self) -> String {
+        self.what
+            .iter()
+            .map(|w| w.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+/// The newest failures grouped by image, newest image first.
+pub fn by_file(recent: &[Failure]) -> Vec<FileFailures> {
+    let mut files: Vec<FileFailures> = Vec::new();
+    for failure in recent {
+        match files.iter_mut().find(|f| f.path == failure.path) {
+            Some(file) => {
+                if !file.what.contains(&failure.what) {
+                    file.what.push(failure.what);
+                }
+            }
+            None => files.push(FileFailures {
+                path: failure.path.clone(),
+                what: vec![failure.what],
+                reason: failure.reason.clone(),
+            }),
+        }
+    }
+    files
 }
 pub fn serial() -> u64 {
     SERIAL.load(Ordering::Relaxed)
@@ -132,5 +183,12 @@ mod tests {
             "still bad"
         );
         assert_eq!(describe([0, 2, 0, 1]), "2 thumbnails, 1 keywords");
+        let files = by_file(&recent);
+        let a_file = files.iter().find(|f| f.path == a).unwrap();
+        assert_eq!(a_file.what, vec![What::Thumbnail]);
+        assert_eq!(
+            clean_reason("Format error decoding Jpeg: I/O errors Not enough bytes\n: I/O errors Not enough bytes\n"),
+            "Format error decoding Jpeg: I/O errors Not enough bytes"
+        );
     }
 }
