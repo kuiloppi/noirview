@@ -183,8 +183,10 @@ struct Core {
     pools: Mutex<Vec<Pool>>,
     pools_changed: AtomicBool,
     usage: Mutex<HashMap<String, (u64, u64)>>,
-    /// Entries already moved into their folder's share this session.
+    /// Entries already moved into their folder's share this session, and
+    /// those waiting for the writer (key, share).
     claimed: Mutex<HashSet<Vec<u8>>>,
+    claims: Mutex<Vec<(Vec<u8>, String)>>,
     /// Shares at least this full (%) are told about once (0: never).
     alert_percent: AtomicU64,
     alerted: Mutex<HashSet<String>>,
@@ -325,8 +327,6 @@ enum Command {
     Wake,
     Prune,
     Touch(Vec<u8>),
-    /// Move an entry into a watched folder's share.
-    Claim(Vec<u8>, String),
     Clear(Sender<Result<(), String>>),
     Flush(Sender<()>),
     #[cfg(test)]
@@ -368,6 +368,7 @@ impl ThumbnailCache {
             pools_changed: AtomicBool::new(false),
             usage: Mutex::new(HashMap::new()),
             claimed: Mutex::new(HashSet::new()),
+            claims: Mutex::new(Vec::new()),
             alert_percent: AtomicU64::new(0),
             alerted: Mutex::new(HashSet::new()),
             alerts: Mutex::new(Vec::new()),
@@ -385,7 +386,12 @@ impl ThumbnailCache {
                 loop {
                     let command = match rx.try_recv() {
                         Ok(command) => Some(command),
-                        Err(_) if !worker.pending.lock().unwrap().jobs.is_empty() => None,
+                        Err(_)
+                            if !worker.pending.lock().unwrap().jobs.is_empty()
+                                || !worker.claims.lock().unwrap().is_empty() =>
+                        {
+                            None
+                        }
                         Err(_) => match rx.recv() {
                             Ok(command) => Some(command),
                             Err(_) => break,
@@ -394,9 +400,6 @@ impl ThumbnailCache {
                     match command {
                         Some(Command::Wake) | None => {}
                         Some(Command::Prune) => {}
-                        Some(Command::Claim(key, pool)) => {
-                            let _ = worker.claim(&mut connection, &key, &pool);
-                        }
                         Some(Command::Touch(key)) => {
                             if let Ok(c) = worker.writer(&mut connection) {
                                 let used = SystemTime::now()
@@ -422,6 +425,21 @@ impl ThumbnailCache {
                         Some(Command::Pause(entered, release)) => {
                             let _ = entered.send(());
                             let _ = release.recv_timeout(Duration::from_secs(10));
+                        }
+                    }
+                    // Entries moving into their watched folder's share, in one go.
+                    let claims = std::mem::take(&mut *worker.claims.lock().unwrap());
+                    if !claims.is_empty() {
+                        if let Err(error) = worker.claim_all(&mut connection, &claims) {
+                            if busy(&error) {
+                                // Tried again on the next turn.
+                                worker.claims.lock().unwrap().extend(claims);
+                            } else {
+                                let mut claimed = worker.claimed.lock().unwrap();
+                                for (key, _) in &claims {
+                                    claimed.remove(key);
+                                }
+                            }
                         }
                     }
                     let job = {
@@ -596,13 +614,14 @@ impl ThumbnailCache {
         if !self.core.claimed.lock().unwrap().insert(token.key.clone()) {
             return;
         }
-        if tx
-            .try_send(Command::Claim(token.key.clone(), pool.name))
-            .is_err()
-        {
-            // Asked again next time.
-            self.core.claimed.lock().unwrap().remove(&token.key);
-        }
+        // Queued for the writer (never dropped); a full control channel
+        // already wakes it.
+        self.core
+            .claims
+            .lock()
+            .unwrap()
+            .push((token.key.clone(), pool.name));
+        let _ = tx.try_send(Command::Wake);
     }
     /// The source image's size stored with a current entry, without decoding it.
     pub fn source_size(&self, token: &Token) -> Option<[u32; 2]> {
@@ -1073,8 +1092,30 @@ impl Core {
         Ok((bytes, entries))
     }
     /// Moves an existing entry into a watched folder's share.
-    fn claim(&self, connection: &mut Option<Connection>, key: &[u8], pool: &str) -> Result<()> {
+    /// Moves existing entries into their watched folders' shares (one
+    /// transaction).
+    fn claim_all(
+        &self,
+        connection: &mut Option<Connection>,
+        claims: &[(Vec<u8>, String)],
+    ) -> Result<()> {
         let c = self.writer(connection)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut moved = Vec::new();
+        for (key, pool) in claims {
+            if let Some(m) = Self::claim_one(&tx, key, pool)? {
+                moved.push(m);
+            }
+        }
+        tx.commit()?;
+        for (old, pool, size) in moved {
+            self.moved(old, &pool, size);
+        }
+        Ok(())
+    }
+    /// `(old share, new share, size)` when the entry moved.
+    #[allow(clippy::type_complexity)]
+    fn claim_one(c: &Connection, key: &[u8], pool: &str) -> Result<Option<(String, String, u64)>> {
         let row: Option<(String, i64)> = c
             .query_row(
                 "SELECT pool, size FROM thumbnails WHERE key=?1",
@@ -1083,13 +1124,16 @@ impl Core {
             )
             .optional()?;
         let Some((old, size)) = row.filter(|(old, _)| old != pool) else {
-            return Ok(());
+            return Ok(None);
         };
         c.execute(
             "UPDATE thumbnails SET pool=?2 WHERE key=?1",
             params![key, pool],
         )?;
-        let size = size.max(0) as u64;
+        Ok(Some((old, pool.to_string(), size.max(0) as u64)))
+    }
+    /// Usage and alerts after an entry moved into `pool`.
+    fn moved(&self, old: String, pool: &str, size: u64) {
         let bytes = {
             let mut usage = self.usage.lock().unwrap();
             let from = usage.entry(old).or_default();
@@ -1113,7 +1157,6 @@ impl Core {
             }
             self.check_alert(&share, bytes);
         }
-        Ok(())
     }
     fn prune(&self, connection: &mut Option<Connection>) -> Result<()> {
         let budget = self.budget.load(Ordering::Relaxed);
@@ -1668,6 +1711,33 @@ mod tests {
         cache.claim(&token);
         cache.flush();
         assert_eq!(cache.pool_usage(&watched).1, 1);
+        assert_eq!(cache.general_usage().1, 0);
+    }
+    #[test]
+    fn many_earlier_entries_all_move_into_the_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        fs::create_dir_all(&watched).unwrap();
+        let cache = ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64);
+        let paths: Vec<PathBuf> = (0..50)
+            .map(|i| source(&watched, &format!("p{i}")))
+            .collect();
+        for path in &paths {
+            cache.store(
+                cache.token(path, Kind::Thumbnail).unwrap(),
+                &pixels(),
+                [80, 120],
+            );
+        }
+        cache.flush();
+        cache.set_pools(vec![Pool::new(&watched, true, 64, false)]);
+        cache.flush();
+        // Asked in a burst, as a full check does: none may be dropped.
+        for path in &paths {
+            cache.claim(&cache.token(path, Kind::Thumbnail).unwrap());
+        }
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched).1, 50);
         assert_eq!(cache.general_usage().1, 0);
     }
     #[test]
