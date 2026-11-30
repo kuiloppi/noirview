@@ -198,6 +198,8 @@ pub struct Engine {
     queued: HashSet<PathBuf>,
     /// Listed images whose keywords are current (from `next`).
     listed_current: HashSet<PathBuf>,
+    /// Source warnings already shown in the status.
+    warned: usize,
     folders: VecDeque<FolderWork>,
     writes: Vec<Vec<(Vec<u8>, CachedKeywords)>>,
     last_flush: Instant,
@@ -247,6 +249,7 @@ impl Engine {
             live: VecDeque::new(),
             queued: HashSet::new(),
             listed_current: HashSet::new(),
+            warned: 0,
             folders: VecDeque::new(),
             writes: vec![vec![]; roots],
             last_flush: Instant::now(),
@@ -386,6 +389,7 @@ impl Engine {
             }
             match result {
                 Ok(read) => {
+                    crate::failures::resolved(path, crate::failures::What::Keywords);
                     worked |= read;
                     if read {
                         self.update(|s| s.keywords += 1);
@@ -409,6 +413,15 @@ impl Engine {
             path,
             &self.setup.settings,
         );
+        if matches!(step.outcome, Outcome::Generated | Outcome::Cached) {
+            crate::failures::resolved(path, crate::failures::What::Thumbnail);
+        }
+        if matches!(
+            step.first_view,
+            crate::pregen::FirstView::Made | crate::pregen::FirstView::Present
+        ) {
+            crate::failures::resolved(path, crate::failures::What::FirstView);
+        }
         match step.outcome {
             Outcome::Generated => {
                 worked = true;
@@ -540,6 +553,19 @@ impl Engine {
                     self.update(|s| s.noticed += 1);
                 }
                 self.accept(change);
+            }
+            // Warnings from live watching (e.g. the journal became unreadable)
+            // show at once, not only after the next change check.
+            let warnings = self.source.warnings();
+            if warnings.len() != self.warned {
+                self.warned = warnings.len();
+                self.update(|s| {
+                    for w in warnings {
+                        if !s.warnings.contains(&w) {
+                            s.warnings.push(w);
+                        }
+                    }
+                });
             }
             if self.check_now.swap(false, Ordering::Relaxed) {
                 self.catch_up(None, true);

@@ -43,6 +43,10 @@ impl JournalClient for PipeJournal {
 
 /// Changes read per request.
 const BATCH: usize = 50_000;
+/// `USN_REASON_CLOSE`: the file's handle was closed (its writing ended).
+const REASON_CLOSE: u32 = 0x8000_0000;
+/// A file still open after this long is handed over anyway.
+const OPEN_WAIT: Duration = Duration::from_secs(120);
 /// How often the journal is read for live changes.
 const LIVE_POLL: Duration = Duration::from_secs(2);
 /// While idle, the position follows the journal this far behind.
@@ -75,8 +79,11 @@ pub struct HybridSource {
     /// Their file events come from the journal (the folder events still
     /// report overflows).
     live: HashMap<usize, (String, u64, i64)>,
-    /// Journal changes waiting to settle: folder, gone, last seen.
-    live_files: HashMap<PathBuf, (usize, bool, Instant)>,
+    /// Journal changes waiting to settle: folder, gone, closed after writing,
+    /// last seen, first seen.
+    #[allow(clippy::type_complexity)]
+    live_files: HashMap<PathBuf, (usize, bool, bool, Instant, Instant)>,
+    open_wait: Duration,
     live_polled: Option<Instant>,
     live_poll: Duration,
     settle: Duration,
@@ -115,6 +122,11 @@ impl HybridSource {
                 Duration::from_millis(40)
             } else {
                 super::source::SETTLE
+            },
+            open_wait: if cfg!(test) {
+                Duration::from_millis(400)
+            } else {
+                OPEN_WAIT
             },
         }
     }
@@ -159,7 +171,7 @@ impl HybridSource {
         volume: &str,
         journal_id: u64,
         from: i64,
-    ) -> Result<Option<(i64, Vec<(PathBuf, bool)>, bool)>> {
+    ) -> Result<Option<(i64, Vec<(PathBuf, bool, bool)>, bool)>> {
         // The service answers with full long names (`C:\Users\runneradmin`,
         // not `RUNNER~1`): compare in that form, ignoring case.
         let base = canonical(&folder.path);
@@ -204,7 +216,7 @@ impl HybridSource {
                 if !model::supported(&image) {
                     continue;
                 }
-                images.push((image, change.removed));
+                images.push((image, change.removed, change.reasons & REASON_CLOSE != 0));
             }
             position = next;
             if !more {
@@ -229,7 +241,7 @@ impl HybridSource {
             return Ok(None);
         };
         let changed = images.len();
-        for (image, removed) in images {
+        for (image, removed, _) in images {
             out.push(if removed && !image.exists() {
                 Change::Removed { root, path: image }
             } else {
@@ -272,8 +284,13 @@ impl HybridSource {
                 Ok(Some((next, images, folders_changed))) => {
                     self.live.insert(root, (volume, journal_id, next));
                     let now = Instant::now();
-                    for (image, removed) in images {
-                        self.live_files.insert(image, (root, removed, now));
+                    for (image, removed, closed) in images {
+                        let first = self
+                            .live_files
+                            .get(&image)
+                            .map_or(now, |&(_, _, _, _, first)| first);
+                        self.live_files
+                            .insert(image, (root, removed, closed, now, first));
                     }
                     if folders_changed {
                         out.push(Change::Rescan { root });
@@ -295,14 +312,20 @@ impl HybridSource {
                 }
             }
         }
+        // The journal writes a file's record when the writing starts and when
+        // it is closed, nothing in between: a long copy waits for its close
+        // (at most `OPEN_WAIT`).
         let settled: Vec<PathBuf> = self
             .live_files
             .iter()
-            .filter(|(_, (_, _, at))| at.elapsed() >= self.settle)
+            .filter(|(_, (_, removed, closed, at, first))| {
+                at.elapsed() >= self.settle
+                    && (*closed || *removed || first.elapsed() >= self.open_wait)
+            })
             .map(|(path, _)| path.clone())
             .collect();
         for path in settled {
-            let (root, removed, _) = self.live_files.remove(&path).unwrap();
+            let (root, removed, ..) = self.live_files.remove(&path).unwrap();
             out.push(if removed && !path.exists() {
                 Change::Removed { root, path }
             } else {
@@ -540,12 +563,21 @@ mod tests {
         {
             let mut s = fake.inner.lock().unwrap();
             s.next = 1100;
-            s.changes = vec![UsnChange {
-                path: r"Q:\Photos\live.jpg".into(),
-                reasons: 0x100,
-                dir: false,
-                removed: false,
-            }];
+            s.changes = vec![
+                UsnChange {
+                    path: r"Q:\Photos\live.jpg".into(),
+                    reasons: 0x100 | REASON_CLOSE,
+                    dir: false,
+                    removed: false,
+                },
+                // Still being written: waits for its close.
+                UsnChange {
+                    path: r"Q:\Photos\copying.jpg".into(),
+                    reasons: 0x100,
+                    dir: false,
+                    removed: false,
+                },
+            ];
         }
         let want = Change::File {
             root: 0,
@@ -567,6 +599,27 @@ mod tests {
             first.unwrap() >= Duration::from_millis(40),
             "handed over before settling"
         );
+        let copying = Change::File {
+            root: 0,
+            path: PathBuf::from(r"Q:\Photos\copying.jpg"),
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!source.take_live().contains(&copying), "an open file waits");
+        // Its close arrives: handed over once settled.
+        fake.inner.lock().unwrap().changes = vec![UsnChange {
+            path: r"Q:\Photos\copying.jpg".into(),
+            reasons: REASON_CLOSE,
+            dir: false,
+            removed: false,
+        }];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "closed file never handed over");
+            if source.take_live().contains(&copying) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // The service stops: a warning, and the folder events take over.
         fake.inner.lock().unwrap().down = true;
         std::thread::sleep(Duration::from_millis(30));

@@ -129,6 +129,21 @@ pub fn by_file(recent: &[Failure]) -> Vec<FileFailures> {
     }
     files
 }
+/// The image was read after all (e.g. a copy that was still being written):
+/// its failure of this kind leaves the list and the counts.
+pub fn resolved(path: &Path, what: What) {
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let known = log
+        .seen
+        .as_mut()
+        .is_some_and(|seen| seen.remove(&(what.index(), path.to_path_buf())));
+    if !known {
+        return;
+    }
+    log.counts[what.index()] = log.counts[what.index()].saturating_sub(1);
+    log.recent.retain(|f| !(f.what == what && f.path == path));
+    SERIAL.fetch_add(1, Ordering::Relaxed);
+}
 pub fn serial() -> u64 {
     SERIAL.load(Ordering::Relaxed)
 }
@@ -183,6 +198,10 @@ mod tests {
             "still bad"
         );
         assert_eq!(describe([0, 2, 0, 1]), "2 thumbnails, 1 keywords");
+        // Read after all: it leaves the list.
+        resolved(b, What::Keywords);
+        let (_, recent) = snapshot();
+        assert!(!recent.iter().any(|f| f.path == b));
         let files = by_file(&recent);
         let a_file = files.iter().find(|f| f.path == a).unwrap();
         assert_eq!(a_file.what, vec![What::Thumbnail]);

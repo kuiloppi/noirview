@@ -786,6 +786,7 @@ fn index_one(
             return Ok(None);
         }
         let tags = row.tags.clone();
+        crate::failures::resolved(path, crate::failures::What::Keywords);
         cached.insert(key.clone(), row.clone());
         writes.push((key, row));
         Ok(Some(tags))

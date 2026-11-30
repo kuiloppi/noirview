@@ -645,6 +645,18 @@ impl Images {
                 }
                 match loaded.prepared {
                     Ok(prepared) => {
+                        // Read after all (an earlier failure leaves the list).
+                        let key = &loaded.request.key;
+                        if !key.preview {
+                            crate::failures::resolved(
+                                &key.path,
+                                if key.thumb {
+                                    crate::failures::What::Thumbnail
+                                } else {
+                                    crate::failures::What::Image
+                                },
+                            );
+                        }
                         let bytes = prepared.color.pixels.len() * 4;
                         let filter = if s.upscale == Upscale::Nearest {
                             egui::TextureOptions::NEAREST
