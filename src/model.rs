@@ -564,6 +564,9 @@ pub struct Settings {
     /// Grid pages wrap around: before the first page comes the last one and
     /// after the last the first (In order pages).
     pub grid_page_wrap: bool,
+    /// The grid's position bar (In order pages), from this many pages up.
+    pub grid_position_bar: bool,
+    pub grid_position_bar_pages: usize,
     /// The grid's hover preview closes once the pointer has moved this far
     /// from where it opened (0 = off).
     pub preview_close_move_px: f32,
@@ -781,6 +784,8 @@ impl Default for Settings {
             remember_favorite_places: false,
             favorite_places: BTreeMap::new(),
             grid_page_wrap: false,
+            grid_position_bar: false,
+            grid_position_bar_pages: 10,
             preview_close_move_px: 0.,
             grid_viewer_browse: false,
             grid_caption_range: true,

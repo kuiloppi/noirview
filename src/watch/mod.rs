@@ -305,6 +305,17 @@ impl Engine {
                 .state
                 .set_fact("last_deep", &source::now_secs().to_string());
         }
+        if deep {
+            // Entries of images removed while nothing watched.
+            for (i, folder) in self.setup.folders.iter().enumerate() {
+                if only.is_none_or(|o| o == i) {
+                    self.setup.cache.sweep(&folder.path);
+                    if let Some(proxies) = &self.setup.proxies {
+                        proxies.sweep(&folder.path);
+                    }
+                }
+            }
+        }
         warnings.extend(self.source.warnings());
         self.update(|s| {
             s.last_check = Some(total);
@@ -346,6 +357,11 @@ impl Engine {
                 if let Some(index) = &self.index {
                     let folder = &self.setup.folders[root];
                     let _ = index.remove(&folder.path, folder.subfolders, &path);
+                }
+                // Its thumbnails and first views are of no use any more.
+                self.setup.cache.forget(&path);
+                if let Some(proxies) = &self.setup.proxies {
+                    proxies.forget(&path);
                 }
             }
             Change::Rescan { root } => self.catch_up(Some(root), false),

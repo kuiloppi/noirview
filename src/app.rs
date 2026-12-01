@@ -105,6 +105,8 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "filter_per_view",
         "grid_wheel_pages",
         "grid_page_wrap",
+        "grid_position_bar",
+        "grid_position_bar_pages",
         "confirm_preset_remove",
         "grid_start_mode",
         "grid_bar_icons",
@@ -4955,6 +4957,56 @@ impl Viewer {
             );
         }
     }
+    /// The grid's position bar: the current page's place in the whole list;
+    /// clicking or dragging goes to the page there (as Go to does).
+    fn position_bar(&mut self, ui: &mut egui::Ui, bar: Rect, count: usize, pages: usize) {
+        let response = ui.interact(bar, Id::new("grid_position_bar"), Sense::click_and_drag());
+        let page = (self.grid_start / count.max(1)).min(pages - 1);
+        let thumb_h = (bar.height() / pages as f32).clamp(24., bar.height() / 2.);
+        let travel = (bar.height() - thumb_h).max(1.);
+        let fraction = |page: usize| page as f32 / (pages - 1).max(1) as f32;
+        let target = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos())
+            .map(|p| {
+                let f = ((p.y - bar.top() - thumb_h / 2.) / travel).clamp(0., 1.);
+                (f * (pages - 1) as f32).round() as usize
+            });
+        if let Some(to) = target.filter(|_| response.clicked() || response.dragged()) {
+            if to != page {
+                self.preview = None;
+                self.grid_ghosts = None;
+                self.grid_start = to * count;
+            }
+        }
+        let painter = ui.painter();
+        let active = response.hovered() || response.dragged();
+        painter.rect_filled(
+            bar.shrink2(Vec2::new(3., 0.)),
+            4.,
+            Color32::from_white_alpha(if active { 28 } else { 14 }),
+        );
+        let shown = (self.grid_start / count.max(1)).min(pages - 1);
+        let top = bar.top() + fraction(shown) * travel;
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(bar.left(), top), Vec2::new(bar.width(), thumb_h)),
+            5.,
+            if active {
+                GREEN
+            } else {
+                Color32::from_white_alpha(90)
+            },
+        );
+        if let Some(to) = target.filter(|_| active) {
+            let name = self
+                .visible
+                .get(to * count)
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            response.on_hover_text_at_pointer(format!("Page {} / {pages} · {name}", to + 1));
+        }
+    }
     fn draw_grid(&mut self, ui: &mut egui::Ui) {
         use crate::grid_layout::{layout, Area};
         // Tag mode lasts while its palette is on screen: closing the palette
@@ -5019,7 +5071,22 @@ impl Viewer {
             Some(g) => g.page.clone(),
             None => self.page_paths().0,
         };
-        let rect = ui.available_rect_before_wrap().shrink2(Vec2::new(16., 12.));
+        let mut rect = ui.available_rect_before_wrap().shrink2(Vec2::new(16., 12.));
+        // A long list in order: the position bar takes a strip on the right.
+        let pages = self.visible.len().div_ceil(count.max(1));
+        let s = &self.lib.settings;
+        if s.grid_position_bar
+            && !all
+            && self.sequential_pages()
+            && pages >= s.grid_position_bar_pages.max(2)
+        {
+            let bar = Rect::from_min_max(
+                Pos2::new(rect.right() - 10., rect.top()),
+                rect.right_bottom(),
+            );
+            rect.max.x -= 22.;
+            self.position_bar(ui, bar, count, pages);
+        }
         const GAP: f32 = 12.;
         const CAPTION: f32 = 34.;
         let area = Area {
@@ -9270,7 +9337,11 @@ impl Viewer {
                     Color32::from_white_alpha((255. * s.delete_opacity) as u8),
                 );
                 if r.clicked() {
+                    // Closing the button ends marking too (the bar's button
+                    // would otherwise stay blue); the marks are kept for the
+                    // next time marking starts.
                     self.move_float = false;
+                    self.marking = false;
                 }
             });
         let p = area.response.rect.min;
@@ -10137,6 +10208,19 @@ impl Viewer {
                     &mut s.grid_page_wrap,
                     "Grid pages wrap around: back from the first page to the last, on from the last to the first (In order pages)",
                 );
+                h.check(
+                    ui,
+                    &mut s.grid_position_bar,
+                    "Position bar beside the grid: where the page lies in the whole list; click or drag it to go anywhere (In order pages)",
+                );
+                ui.add_enabled_ui(s.grid_position_bar, |ui| {
+                    h.slider(
+                        ui,
+                        &mut s.grid_position_bar_pages,
+                        2..=200,
+                        "…when the list has at least this many pages",
+                    );
+                });
                 h.check(
                     ui,
                     &mut s.confirm_preset_remove,

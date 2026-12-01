@@ -186,7 +186,10 @@ struct Core {
     /// Entries already moved into their folder's share this session, and
     /// those waiting for the writer (key, share).
     claimed: Mutex<HashSet<Vec<u8>>>,
-    claims: Mutex<Vec<(Vec<u8>, String)>>,
+    #[allow(clippy::type_complexity)]
+    claims: Mutex<Vec<(Vec<u8>, String, String, u32)>>,
+    /// Sources whose entries are to go (images removed).
+    forgets: Mutex<Vec<String>>,
     /// Shares at least this full (%) are told about once (0: never).
     alert_percent: AtomicU64,
     alerted: Mutex<HashSet<String>>,
@@ -291,6 +294,10 @@ const BATCH: usize = 64;
 struct Ready {
     key: Vec<u8>,
     source: PathBuf,
+    /// `source_name` and the kind's size: the entry's image, for removing
+    /// earlier versions and removed images.
+    source_name: String,
+    kind: u32,
     epoch: u64,
     blob: Vec<u8>,
     dimensions: [u32; 2],
@@ -379,6 +386,7 @@ impl ThumbnailCache {
             usage: Mutex::new(HashMap::new()),
             claimed: Mutex::new(HashSet::new()),
             claims: Mutex::new(Vec::new()),
+            forgets: Mutex::new(Vec::new()),
             alert_percent: AtomicU64::new(0),
             alerted: Mutex::new(HashSet::new()),
             alerts: Mutex::new(Vec::new()),
@@ -398,7 +406,8 @@ impl ThumbnailCache {
                         Ok(command) => Some(command),
                         Err(_)
                             if !worker.pending.lock().unwrap().jobs.is_empty()
-                                || !worker.claims.lock().unwrap().is_empty() =>
+                                || !worker.claims.lock().unwrap().is_empty()
+                                || !worker.forgets.lock().unwrap().is_empty() =>
                         {
                             None
                         }
@@ -446,9 +455,18 @@ impl ThumbnailCache {
                                 worker.claims.lock().unwrap().extend(claims);
                             } else {
                                 let mut claimed = worker.claimed.lock().unwrap();
-                                for (key, _) in &claims {
+                                for (key, ..) in &claims {
                                     claimed.remove(key);
                                 }
+                            }
+                        }
+                    }
+                    // Entries of removed images.
+                    let forgets = std::mem::take(&mut *worker.forgets.lock().unwrap());
+                    if !forgets.is_empty() {
+                        if let Err(error) = worker.forget_all(&mut connection, &forgets) {
+                            if busy(&error) {
+                                worker.forgets.lock().unwrap().extend(forgets);
                             }
                         }
                     }
@@ -638,12 +656,44 @@ impl ThumbnailCache {
         }
         // Queued for the writer (never dropped); a full control channel
         // already wakes it.
-        self.core
-            .claims
-            .lock()
-            .unwrap()
-            .push((token.key.clone(), pool.name));
+        self.core.claims.lock().unwrap().push((
+            token.key.clone(),
+            pool.name,
+            source_name(&token.source),
+            token.kind.cap(),
+        ));
         let _ = tx.try_send(Command::Wake);
+    }
+    /// Drops every entry made from `path` (the image was removed).
+    pub fn forget(&self, path: &Path) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        self.core.forgets.lock().unwrap().push(source_name(path));
+        let _ = tx.try_send(Command::Wake);
+    }
+    /// Drops the entries of a watched folder's share whose image is gone
+    /// (removed while nothing watched). Files are checked on the caller's
+    /// thread; only the removals go to the writer.
+    pub fn sweep(&self, root: &Path) {
+        let name = pool_name(root);
+        let sources: Vec<String> = self
+            .core
+            .read_with(|c| {
+                let mut statement = c
+                    .prepare("SELECT DISTINCT source FROM thumbnails WHERE pool=?1 AND source<>''")
+                    .ok()?;
+                let rows = statement
+                    .query_map(params![name], |r| r.get::<_, String>(0))
+                    .ok()?;
+                Some(rows.filter_map(|r| r.ok()).collect())
+            })
+            .unwrap_or_default();
+        for source in sources {
+            if !Path::new(&source).exists() {
+                self.forget(Path::new(&source));
+            }
+        }
     }
     /// The source image's size stored with a current entry, without decoding it.
     pub fn source_size(&self, token: &Token) -> Option<[u32; 2]> {
@@ -980,8 +1030,22 @@ impl Core {
                     "ALTER TABLE thumbnails ADD COLUMN pool TEXT NOT NULL DEFAULT '';",
                 )?;
             }
+            // Each entry's image and kind (removing earlier versions and
+            // removed images); '' for entries made before.
+            let has_source: bool = c.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='source'",
+                [],
+                |r| r.get::<_, i64>(0).map(|n| n > 0),
+            )?;
+            if !has_source {
+                c.execute_batch(
+                    "ALTER TABLE thumbnails ADD COLUMN source TEXT NOT NULL DEFAULT '';
+                     ALTER TABLE thumbnails ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
             c.execute_batch(
-                "CREATE INDEX IF NOT EXISTS thumbnail_pool ON thumbnails(pool, used);",
+                "CREATE INDEX IF NOT EXISTS thumbnail_pool ON thumbnails(pool, used);
+                 CREATE INDEX IF NOT EXISTS thumbnail_source ON thumbnails(source);",
             )?;
             let (bytes, entries) = self.reload_usage(&c)?;
             self.bytes.store(bytes, Ordering::Relaxed);
@@ -1016,6 +1080,8 @@ impl Core {
         Ok(Some(Ready {
             key: token.key.clone(),
             source: token.source.clone(),
+            source_name: source_name(&token.source),
+            kind: token.kind.cap(),
             epoch: token.epoch,
             blob,
             dimensions: job.dimensions,
@@ -1083,9 +1149,18 @@ impl Core {
                     continue;
                 }
             }
+            // Earlier versions of the same image (edited, keywords saved):
+            // no longer usable, so they go.
+            delete_versions(
+                &tx,
+                &item.source_name,
+                Some(item.kind),
+                Some(&item.key),
+                &mut usage,
+            )?;
             used = now.max(used + 1);
             tx.execute(
-                "INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used,pool) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used,pool,source,kind) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     item.key,
                     item.blob,
@@ -1093,7 +1168,9 @@ impl Core {
                     item.dimensions[0],
                     item.dimensions[1],
                     used,
-                    name
+                    name,
+                    item.source_name,
+                    item.kind
                 ],
             )?;
             if let Some((old, size)) = previous {
@@ -1151,15 +1228,21 @@ impl Core {
     /// Moves an existing entry into a watched folder's share.
     /// Moves existing entries into their watched folders' shares (one
     /// transaction).
+    #[allow(clippy::type_complexity)]
     fn claim_all(
         &self,
         connection: &mut Option<Connection>,
-        claims: &[(Vec<u8>, String)],
+        claims: &[(Vec<u8>, String, String, u32)],
     ) -> Result<()> {
         let c = self.writer(connection)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut moved = Vec::new();
-        for (key, pool) in claims {
+        for (key, pool, source, kind) in claims {
+            // Earlier entries learn their image (for removals later).
+            tx.execute(
+                "UPDATE thumbnails SET source=?2, kind=?3 WHERE key=?1 AND source=''",
+                params![key, source, kind],
+            )?;
             if let Some(m) = Self::claim_one(&tx, key, pool)? {
                 moved.push(m);
             }
@@ -1188,6 +1271,23 @@ impl Core {
             params![key, pool],
         )?;
         Ok(Some((old, pool.to_string(), size.max(0) as u64)))
+    }
+    /// Deletes the entries of these sources (removed images).
+    fn forget_all(&self, connection: &mut Option<Connection>, sources: &[String]) -> Result<()> {
+        let c = self.writer(connection)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut usage = self.usage.lock().unwrap().clone();
+        for source in sources {
+            delete_versions(&tx, source, None, None, &mut usage)?;
+        }
+        tx.commit()?;
+        let (bytes, entries) = usage
+            .values()
+            .fold((0, 0), |(b, e), (ub, ue)| (b + ub, e + ue));
+        *self.usage.lock().unwrap() = usage;
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.entries.store(entries, Ordering::Relaxed);
+        Ok(())
     }
     /// Usage and alerts after an entry moved into `pool`.
     fn moved(&self, old: String, pool: &str, size: u64) {
@@ -1298,6 +1398,46 @@ fn busy(error: &anyhow::Error) -> bool {
         matches!(e, rusqlite::Error::SqliteFailure(code, _)
             if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
     })
+}
+/// An image's path as stored with its entries (case-insensitive on Windows).
+fn source_name(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('/', "\\").to_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+/// Deletes the entries of `source` (of one `kind`, other than `keep`; all
+/// when not given) and updates the shares' totals.
+fn delete_versions(
+    c: &Connection,
+    source: &str,
+    kind: Option<u32>,
+    keep: Option<&[u8]>,
+    usage: &mut HashMap<String, (u64, u64)>,
+) -> Result<()> {
+    if source.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(Vec<u8>, String, i64, u32)> = {
+        let mut statement =
+            c.prepare_cached("SELECT key, pool, size, kind FROM thumbnails WHERE source=?1")?;
+        let rows = statement.query_map(params![source], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (key, pool, size, entry_kind) in rows {
+        if kind.is_some_and(|k| k != entry_kind) || keep.is_some_and(|k| k == key.as_slice()) {
+            continue;
+        }
+        c.execute("DELETE FROM thumbnails WHERE key=?1", params![key])?;
+        let entry = usage.entry(pool).or_default();
+        entry.0 = entry.0.saturating_sub(size.max(0) as u64);
+        entry.1 = entry.1.saturating_sub(1);
+    }
+    Ok(())
 }
 /// `trim` with the share's totals kept by the caller (no `SUM` over the
 /// table): removes its least recently used entries down to `budget`.
@@ -1458,6 +1598,42 @@ mod tests {
         for path in &paths {
             assert!(cache.contains(&cache.token(path, Kind::Thumbnail).unwrap()));
         }
+    }
+    #[test]
+    fn earlier_versions_and_removed_images_leave_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        fs::create_dir_all(&watched).unwrap();
+        let cache = ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64);
+        cache.set_pools(vec![Pool::new(&watched, true, 64, false)]);
+        let a = source(&watched, "a");
+        let b = source(&watched, "b");
+        let store = |path: &Path, kind: Kind| {
+            cache.store(cache.token(path, kind).unwrap(), &pixels(), [80, 120]);
+            cache.flush();
+        };
+        store(&a, Kind::Thumbnail);
+        store(&a, Kind::Preview);
+        store(&b, Kind::Thumbnail);
+        assert_eq!(cache.pool_usage(&watched).1, 3);
+        // `a` edited (its keywords saved, say): the new thumbnail replaces the
+        // old one; its preview of the earlier state stays until it is made again.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&a, b"edited source pixels").unwrap();
+        store(&a, Kind::Thumbnail);
+        assert_eq!(cache.pool_usage(&watched).1, 3);
+        // `b` removed while watched: told by the watcher.
+        fs::remove_file(&b).unwrap();
+        cache.forget(&b);
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched).1, 2);
+        // `a` removed while nothing watched: found by a sweep.
+        fs::remove_file(&a).unwrap();
+        cache.sweep(&watched);
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched).1, 0);
+        let s = cache.stats();
+        assert_eq!((s.entries, s.bytes), (0, 0));
     }
     #[test]
     fn a_visible_tile_never_waits_for_a_full_write_queue() {
