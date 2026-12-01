@@ -71,9 +71,34 @@ struct Dataset<'a> {
 }
 
 fn datasets(bytes: &[u8]) -> Result<Vec<Dataset<'_>>> {
+    datasets_with(bytes, false)
+}
+/// `lenient` (reading only): a broken dataset at the end is left out and the
+/// ones before it are read; writing keeps refusing such a block.
+fn datasets_with(bytes: &[u8], lenient: bool) -> Result<Vec<Dataset<'_>>> {
     let mut pos = 0;
     let mut result = Vec::new();
     while pos < bytes.len() {
+        // Zero bytes after the last dataset pad the block (many writers).
+        if bytes[pos..].iter().all(|b| *b == 0) {
+            break;
+        }
+        match dataset_at(bytes, pos) {
+            Ok((dataset, end)) => {
+                result.push(dataset);
+                pos = end;
+            }
+            Err(e) if lenient && !result.is_empty() && is_truncation(&e) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(result)
+}
+fn is_truncation(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with("Truncated IPTC")
+}
+fn dataset_at(bytes: &[u8], mut pos: usize) -> Result<(Dataset<'_>, usize)> {
+    {
         let start = pos;
         let header = bytes.get(pos..pos + 5).context("Truncated IPTC dataset")?;
         ensure!(
@@ -101,15 +126,16 @@ fn datasets(bytes: &[u8]) -> Result<Vec<Dataset<'_>>> {
         let data = bytes
             .get(pos..end)
             .context("Truncated IPTC dataset value")?;
-        pos = end;
-        result.push(Dataset {
-            record,
-            number,
-            data,
-            raw: &bytes[start..end],
-        });
+        Ok((
+            Dataset {
+                record,
+                number,
+                data,
+                raw: &bytes[start..end],
+            },
+            end,
+        ))
     }
-    Ok(result)
 }
 
 fn utf8_declared(items: &[Dataset<'_>]) -> Result<bool> {
@@ -162,7 +188,7 @@ pub fn read(body: &[u8]) -> Result<Option<BTreeSet<String>>> {
             tags.is_none(),
             "Duplicate Photoshop IPTC resources; original preserved"
         );
-        tags = Some(keywords(&datasets(resource.data)?)?);
+        tags = Some(keywords(&datasets_with(resource.data, true)?)?);
     }
     Ok(tags)
 }
@@ -434,6 +460,21 @@ mod tests {
         duplicate.extend_from_slice(&original[PHOTOSHOP.len()..]);
         assert!(read(&duplicate).is_err());
         assert!(write(&[&original, &original], &words(&["new"])).is_err());
+    }
+    #[test]
+    fn zero_padding_and_a_broken_last_dataset_still_read_the_keywords() {
+        let mut valid = Vec::new();
+        dataset(&mut valid, 1, 90, UTF8).unwrap();
+        dataset(&mut valid, 2, 25, b"hello").unwrap();
+        let mut padded = valid.clone();
+        padded.extend_from_slice(&[0, 0, 0]);
+        assert_eq!(read(&body(&padded)).unwrap(), Some(words(&["hello"])));
+        // A cut-off dataset at the end: the keywords before it are read, but
+        // a save refuses to rewrite the block.
+        let mut cut = valid.clone();
+        cut.extend_from_slice(b"\x1c\x02\x19\0\x09half");
+        assert_eq!(read(&body(&cut)).unwrap(), Some(words(&["hello"])));
+        assert!(write(&[&body(&cut)], &words(&["new"])).is_err());
     }
     #[test]
     fn byte_capacity_and_multiple_photoshop_segments_are_bounded() {
