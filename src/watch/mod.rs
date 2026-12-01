@@ -200,6 +200,9 @@ pub struct Engine {
     listed_current: HashSet<PathBuf>,
     /// Source warnings already shown in the status.
     warned: usize,
+    /// Watched folders whose shares are swept once the queue is empty
+    /// (after a full check).
+    sweep_due: Vec<usize>,
     folders: VecDeque<FolderWork>,
     writes: Vec<Vec<(Vec<u8>, CachedKeywords)>>,
     last_flush: Instant,
@@ -250,6 +253,7 @@ impl Engine {
             queued: HashSet::new(),
             listed_current: HashSet::new(),
             warned: 0,
+            sweep_due: Vec::new(),
             folders: VecDeque::new(),
             writes: vec![vec![]; roots],
             last_flush: Instant::now(),
@@ -306,13 +310,11 @@ impl Engine {
                 .set_fact("last_deep", &source::now_secs().to_string());
         }
         if deep {
-            // Entries of images removed while nothing watched.
-            for (i, folder) in self.setup.folders.iter().enumerate() {
-                if only.is_none_or(|o| o == i) {
-                    self.setup.cache.sweep(&folder.path);
-                    if let Some(proxies) = &self.setup.proxies {
-                        proxies.sweep(&folder.path);
-                    }
+            // Entries of images removed while nothing watched: once the full
+            // check has gone through every image (see `run`).
+            for i in 0..self.setup.folders.len() {
+                if only.is_none_or(|o| o == i) && !self.sweep_due.contains(&i) {
+                    self.sweep_due.push(i);
                 }
             }
         }
@@ -638,6 +640,15 @@ impl Engine {
                 });
             }
             self.flush(true);
+            // A full check went through every image: what its shares still
+            // hold without an image, or for a missing one, goes.
+            for root in std::mem::take(&mut self.sweep_due) {
+                let path = self.setup.folders[root].path.clone();
+                self.setup.cache.sweep(&path, true);
+                if let Some(proxies) = &self.setup.proxies {
+                    proxies.sweep(&path, true);
+                }
+            }
             self.source.idle(&self.state);
             self.update(|s| s.state = "watching".into());
             self.source.wait(Duration::from_millis(500));

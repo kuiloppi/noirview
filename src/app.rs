@@ -107,6 +107,10 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "grid_page_wrap",
         "grid_position_bar",
         "grid_position_bar_pages",
+        "grid_position_bar_side",
+        "grid_position_bar_label",
+        "grid_scroll_on",
+        "grid_scroll_row",
         "confirm_preset_remove",
         "grid_start_mode",
         "grid_bar_icons",
@@ -224,6 +228,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "watch_background",
         "watch_pace",
         "watch_use_journal",
+        "usn_autostart",
     ],
     &[
         "loading_mode",
@@ -499,6 +504,8 @@ enum Dialog {
     Report(&'static str, String),
     /// Images that could not be read (`failures`), newest first.
     Failures,
+    /// The marks cleared last back (current marks replaced)?
+    RestoreMarks,
     /// A watched folder's cache share is (nearly) full, or the cache's disk
     /// is low on space (`folder` None); `first_views`: the first-view cache.
     CacheFull {
@@ -880,6 +887,9 @@ struct UsnView {
     busy: bool,
     checked: Option<Instant>,
     message: Option<String>,
+    /// `usn_autostart`: the check at start was asked for / is answered.
+    auto_asked: bool,
+    auto_done: bool,
 }
 #[derive(Default)]
 struct WatchState {
@@ -2245,6 +2255,9 @@ pub struct Viewer {
     move_float: bool,
     marking: bool,
     marked: Vec<PathBuf>,
+    /// The marks cleared last (closing the marking button, stopping marking),
+    /// for its restore button.
+    previous_marks: Vec<PathBuf>,
     /// The marked images' Move grid is open: what it replaced, and its
     /// scroll offset with all images on one page.
     move_grid: Option<MoveGridSaved>,
@@ -2504,6 +2517,7 @@ impl Viewer {
             move_float: false,
             marking: false,
             marked: Vec::new(),
+            previous_marks: Vec::new(),
             move_grid: None,
             move_grid_scroll: 0.,
             grid_columns: 1,
@@ -3349,10 +3363,26 @@ impl Viewer {
                     }
                 }
                 Event::UsnStatus(state, version) => {
-                    self.usn.state = Some(state);
-                    self.usn.version = version;
+                    self.usn.state = Some(state.clone());
+                    self.usn.version = version.clone();
                     self.usn.busy = false;
                     self.usn.checked = Some(Instant::now());
+                    // At start: a stopped or other-version service is
+                    // installed again (starts it; one administrator prompt).
+                    if self.usn.auto_asked && !self.usn.auto_done {
+                        self.usn.auto_done = true;
+                        let other = version
+                            .as_deref()
+                            .is_some_and(|v| v != env!("CARGO_PKG_VERSION"));
+                        let wanted = match state {
+                            crate::usn::State::Stopped => true,
+                            crate::usn::State::Running => other,
+                            _ => false,
+                        };
+                        if wanted && self.lib.settings.usn_autostart {
+                            self.usn_action("usn_install");
+                        }
+                    }
                 }
                 Event::UsnDone(message) => {
                     self.usn.message = Some(message);
@@ -4958,38 +4988,65 @@ impl Viewer {
         }
     }
     /// The grid's position bar: the current page's place in the whole list;
-    /// clicking or dragging goes to the page there (as Go to does).
-    fn position_bar(&mut self, ui: &mut egui::Ui, bar: Rect, count: usize, pages: usize) {
+    /// clicking or dragging goes to the page there (as Go to does). While
+    /// dragging, a small box beside the handle can show the page.
+    fn position_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        bar: Rect,
+        vertical: bool,
+        count: usize,
+        pages: usize,
+    ) {
         let response = ui.interact(bar, Id::new("grid_position_bar"), Sense::click_and_drag());
-        let page = (self.grid_start / count.max(1)).min(pages - 1);
-        let thumb_h = (bar.height() / pages as f32).clamp(24., bar.height() / 2.);
-        let travel = (bar.height() - thumb_h).max(1.);
-        let fraction = |page: usize| page as f32 / (pages - 1).max(1) as f32;
+        let length = if vertical { bar.height() } else { bar.width() };
+        let start = if vertical { bar.top() } else { bar.left() };
+        let handle = (length / pages as f32).clamp(24., length / 2.);
+        let travel = (length - handle).max(1.);
         let target = response
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
             .map(|p| {
-                let f = ((p.y - bar.top() - thumb_h / 2.) / travel).clamp(0., 1.);
+                let along = if vertical { p.y } else { p.x };
+                let f = ((along - start - handle / 2.) / travel).clamp(0., 1.);
                 (f * (pages - 1) as f32).round() as usize
             });
+        let page = (self.grid_start / count.max(1)).min(pages - 1);
         if let Some(to) = target.filter(|_| response.clicked() || response.dragged()) {
             if to != page {
                 self.preview = None;
                 self.grid_ghosts = None;
+                self.move_grid_scroll = 0.;
                 self.grid_start = to * count;
             }
         }
         let painter = ui.painter();
         let active = response.hovered() || response.dragged();
+        let track = if vertical {
+            bar.shrink2(Vec2::new(3., 0.))
+        } else {
+            bar.shrink2(Vec2::new(0., 3.))
+        };
         painter.rect_filled(
-            bar.shrink2(Vec2::new(3., 0.)),
+            track,
             4.,
             Color32::from_white_alpha(if active { 28 } else { 14 }),
         );
         let shown = (self.grid_start / count.max(1)).min(pages - 1);
-        let top = bar.top() + fraction(shown) * travel;
+        let offset = shown as f32 / (pages - 1).max(1) as f32 * travel;
+        let knob = if vertical {
+            Rect::from_min_size(
+                Pos2::new(bar.left(), start + offset),
+                Vec2::new(bar.width(), handle),
+            )
+        } else {
+            Rect::from_min_size(
+                Pos2::new(start + offset, bar.top()),
+                Vec2::new(handle, bar.height()),
+            )
+        };
         painter.rect_filled(
-            Rect::from_min_size(Pos2::new(bar.left(), top), Vec2::new(bar.width(), thumb_h)),
+            knob,
             5.,
             if active {
                 GREEN
@@ -4997,7 +5054,33 @@ impl Viewer {
                 Color32::from_white_alpha(90)
             },
         );
-        if let Some(to) = target.filter(|_| active) {
+        let dragging = response.dragged();
+        if dragging && self.lib.settings.grid_position_bar_label {
+            // The page beside the handle, on the grid's side of the bar.
+            let text = format!("{} / {pages}", shown + 1);
+            let font = egui::FontId::proportional(14.);
+            let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
+            let size = galley.size() + Vec2::new(14., 8.);
+            let centre = match self.lib.settings.grid_position_bar_side.as_str() {
+                "left" => Pos2::new(knob.right() + 8. + size.x / 2., knob.center().y),
+                "top" => Pos2::new(knob.center().x, knob.bottom() + 8. + size.y / 2.),
+                "bottom" => Pos2::new(knob.center().x, knob.top() - 8. - size.y / 2.),
+                _ => Pos2::new(knob.left() - 8. - size.x / 2., knob.center().y),
+            };
+            let label = Rect::from_center_size(centre, size);
+            let layer = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                Id::new("grid_position_label"),
+            ));
+            layer.rect_filled(label, 6., Color32::from_rgba_unmultiplied(20, 24, 30, 235));
+            layer.rect_stroke(
+                label,
+                6.,
+                Stroke::new(1.0_f32, GREEN),
+                egui::StrokeKind::Inside,
+            );
+            layer.galley(label.center() - galley.size() / 2., galley, Color32::WHITE);
+        } else if let Some(to) = target.filter(|_| active && !dragging) {
             let name = self
                 .visible
                 .get(to * count)
@@ -5076,16 +5159,46 @@ impl Viewer {
         let pages = self.visible.len().div_ceil(count.max(1));
         let s = &self.lib.settings;
         if s.grid_position_bar
-            && !all
             && self.sequential_pages()
             && pages >= s.grid_position_bar_pages.max(2)
         {
-            let bar = Rect::from_min_max(
-                Pos2::new(rect.right() - 10., rect.top()),
-                rect.right_bottom(),
-            );
-            rect.max.x -= 22.;
-            self.position_bar(ui, bar, count, pages);
+            const THICK: f32 = 10.;
+            const ROOM: f32 = 22.;
+            let (bar, vertical) = match s.grid_position_bar_side.as_str() {
+                "left" => {
+                    let bar = Rect::from_min_max(
+                        rect.left_top(),
+                        Pos2::new(rect.left() + THICK, rect.bottom()),
+                    );
+                    rect.min.x += ROOM;
+                    (bar, true)
+                }
+                "top" => {
+                    let bar = Rect::from_min_max(
+                        rect.left_top(),
+                        Pos2::new(rect.right(), rect.top() + THICK),
+                    );
+                    rect.min.y += ROOM;
+                    (bar, false)
+                }
+                "bottom" => {
+                    let bar = Rect::from_min_max(
+                        Pos2::new(rect.left(), rect.bottom() - THICK),
+                        rect.right_bottom(),
+                    );
+                    rect.max.y -= ROOM;
+                    (bar, false)
+                }
+                _ => {
+                    let bar = Rect::from_min_max(
+                        Pos2::new(rect.right() - THICK, rect.top()),
+                        rect.right_bottom(),
+                    );
+                    rect.max.x -= ROOM;
+                    (bar, true)
+                }
+            };
+            self.position_bar(ui, bar, vertical, count, pages);
         }
         const GAP: f32 = 12.;
         const CAPTION: f32 = 34.;
@@ -5496,8 +5609,23 @@ impl Viewer {
     }
     /// The Move grid shows all marked images on one page that goes on
     /// downwards: the next page (or row) slides up instead of a page turn.
+    /// The grid's page goes on downwards (the Move grid's "All on one page",
+    /// or the grid's own setting with In order pages).
     fn move_grid_all(&self) -> bool {
-        self.move_grid.is_some() && self.lib.settings.move_grid_all
+        let s = &self.lib.settings;
+        if self.move_grid.is_some() {
+            s.move_grid_all
+        } else {
+            s.grid_scroll_on && s.grid_page_order == crate::model::Order::Sequential
+        }
+    }
+    /// One row at a time instead of a page (with `move_grid_all`).
+    fn grid_scroll_row(&self) -> bool {
+        if self.move_grid.is_some() {
+            self.lib.settings.move_grid_row
+        } else {
+            self.lib.settings.grid_scroll_row
+        }
     }
     /// Pages follow the list in order (In order pages, or the Move grid's
     /// one page).
@@ -6786,7 +6914,7 @@ impl Viewer {
         if self.move_grid_all() {
             // One page going on: a page (or a row) further, sliding.
             let columns = self.grid_columns.max(1);
-            let step = if self.lib.settings.move_grid_row {
+            let step = if self.grid_scroll_row() {
                 columns
             } else {
                 count.div_ceil(columns) * columns
@@ -9098,11 +9226,20 @@ impl Viewer {
     }
     fn stop_marking(&mut self) {
         self.marking = false;
-        let had = !self.marked.is_empty();
-        self.marked.clear();
-        if had {
+        if !self.marked.is_empty() {
+            // Kept for the marking button's restore button.
+            self.previous_marks = std::mem::take(&mut self.marked);
             self.marks_changed(true);
         }
+    }
+    /// The marks cleared last come back (the current ones are cleared first;
+    /// they become the ones to restore next).
+    fn restore_marks(&mut self) {
+        let previous = std::mem::take(&mut self.previous_marks);
+        self.previous_marks = std::mem::replace(&mut self.marked, previous);
+        self.marking = true;
+        self.move_float = true;
+        self.marks_changed(true);
     }
     /// The Move dialog for the image shown.
     fn open_one_move(&mut self, path: PathBuf) {
@@ -9337,11 +9474,48 @@ impl Viewer {
                     Color32::from_white_alpha((255. * s.delete_opacity) as u8),
                 );
                 if r.clicked() {
-                    // Closing the button ends marking too (the bar's button
-                    // would otherwise stay blue); the marks are kept for the
-                    // next time marking starts.
+                    // Closing the button ends marking and clears its marks
+                    // (the restore button brings them back).
                     self.move_float = false;
-                    self.marking = false;
+                    self.stop_marking();
+                }
+                // While marking: the marks cleared last can come back.
+                if self.marking && !self.previous_marks.is_empty() {
+                    let at = close_center(center, radius, s.close_size, s.close_angle + 40.);
+                    let rect = Rect::from_center_size(at, Vec2::splat(s.close_size));
+                    let r = self.hover.watch_in(
+                        HoverArea::Move,
+                        ui.interact(rect, Id::new("move_restore"), Sense::click())
+                            .on_hover_text(format!(
+                                "Restore the {} marks cleared last",
+                                self.previous_marks.len()
+                            )),
+                        false,
+                    );
+                    ui.painter().circle_filled(
+                        at,
+                        s.close_size / 2.,
+                        Color32::from_rgba_unmultiplied(
+                            32,
+                            37,
+                            46,
+                            (255. * s.delete_opacity) as u8,
+                        ),
+                    );
+                    ui.painter().circle_stroke(
+                        at,
+                        s.close_size / 2.,
+                        Stroke::new(1.0_f32, color(s.delete_border_color)),
+                    );
+                    crate::icons::paint(
+                        ui.painter(),
+                        at,
+                        Icon::Restore,
+                        Color32::from_white_alpha((255. * s.delete_opacity) as u8),
+                    );
+                    if r.clicked() {
+                        self.dialog = Some(Dialog::RestoreMarks);
+                    }
                 }
             });
         let p = area.response.rect.min;
@@ -10219,6 +10393,36 @@ impl Viewer {
                         &mut s.grid_position_bar_pages,
                         2..=200,
                         "…when the list has at least this many pages",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "Bar at the");
+                        for (side, label) in [
+                            ("right", "Right"),
+                            ("left", "Left"),
+                            ("top", "Top"),
+                            ("bottom", "Bottom"),
+                        ] {
+                            if h.button(ui, label, s.grid_position_bar_side == side, true, false) {
+                                s.grid_position_bar_side = side.to_string();
+                            }
+                        }
+                    });
+                    h.check(
+                        ui,
+                        &mut s.grid_position_bar_label,
+                        "While dragging, show the page in a small box beside the handle",
+                    );
+                });
+                h.check(
+                    ui,
+                    &mut s.grid_scroll_on,
+                    "The page scrolls on: the wheel and page arrows bring the next page up instead of turning the page (In order pages)",
+                );
+                ui.add_enabled_ui(s.grid_scroll_on, |ui| {
+                    h.check(
+                        ui,
+                        &mut s.grid_scroll_row,
+                        "One row at a time (instead of a page)",
                     );
                 });
                 h.check(
@@ -11167,6 +11371,11 @@ impl Viewer {
                     RichText::new("Fast change detection (NTFS change journal)").strong(),
                 );
                 h.note(ui, "An optional Windows service that reads the NTFS change journal for the watcher. It runs as the system account because only administrators may read the journal, opens no images, and answers only you. Installing and removing it each ask for administrator rights once.");
+                h.check(
+                    ui,
+                    &mut s.usn_autostart,
+                    "At start: start the installed service if it is stopped, and update it if it is of another NoirView version (asks for administrator rights then)",
+                );
                 if self
                     .usn
                     .checked
@@ -12416,6 +12625,24 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     }
                 });
             }
+            Dialog::RestoreMarks => {
+                ui.heading(format!("Restore the {} marks cleared last?", self.previous_marks.len()));
+                if !self.marked.is_empty() {
+                    ui.label(format!(
+                        "The {} images marked now are cleared first (they can be restored the same way).",
+                        self.marked.len()
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    if self.hover.button(ui, "Restore", false, true, false) {
+                        self.restore_marks();
+                        close = true;
+                    }
+                    if self.hover.button(ui, "Cancel", false, true, false) {
+                        close = true;
+                    }
+                });
+            }
             Dialog::Failures => {
                 let (counts, recent) = crate::failures::snapshot();
                 ui.heading("Unreadable images");
@@ -13311,6 +13538,14 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
     }
     fn image_demand(&mut self, ctx: &egui::Context) -> HashSet<crate::imaging::Key> {
         self.failure_notice();
+        if self.lib.settings.usn_autostart
+            && !self.usn.auto_asked
+            && self.startup.is_none()
+            && cfg!(windows)
+        {
+            self.usn.auto_asked = true;
+            self.usn_refresh();
+        }
         self.cache_alerts();
         self.sync_history_limit();
         self.memory_check();
@@ -14014,6 +14249,42 @@ mod tests {
         let mut viewer = Viewer::bootstrap(ctx.clone(), "test GPU".into(), None, startup);
         viewer.startup = None;
         viewer
+    }
+    #[test]
+    fn the_grid_scrolls_on_with_in_order_pages_only() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        assert!(!v.move_grid_all());
+        v.lib.settings.grid_scroll_on = true;
+        v.lib.settings.grid_page_order = crate::model::Order::Sequential;
+        assert!(v.move_grid_all());
+        v.lib.settings.grid_scroll_row = true;
+        assert!(v.grid_scroll_row());
+        // Random pages have no next row.
+        v.lib.settings.grid_page_order = crate::model::Order::Random;
+        assert!(!v.move_grid_all());
+    }
+    #[test]
+    fn closing_marking_clears_the_marks_and_restore_brings_them_back() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (a, b, c) = (
+            PathBuf::from("a.jpg"),
+            PathBuf::from("b.jpg"),
+            PathBuf::from("c.jpg"),
+        );
+        v.marking = true;
+        v.marked = vec![a.clone(), b.clone()];
+        v.stop_marking();
+        assert!(!v.marking && v.marked.is_empty());
+        assert_eq!(v.previous_marks, vec![a.clone(), b.clone()]);
+        // New marks, then a restore: they are cleared first and can come back.
+        v.marking = true;
+        v.marked = vec![c.clone()];
+        v.restore_marks();
+        assert_eq!(v.marked, vec![a, b]);
+        assert_eq!(v.previous_marks, vec![c]);
+        assert!(v.marking);
     }
     #[test]
     fn turning_on_first_views_restarts_the_background_pass() {

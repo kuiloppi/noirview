@@ -567,6 +567,13 @@ pub struct Settings {
     /// The grid's position bar (In order pages), from this many pages up.
     pub grid_position_bar: bool,
     pub grid_position_bar_pages: usize,
+    /// "right", "left", "top" or "bottom".
+    pub grid_position_bar_side: String,
+    /// While dragging the bar, the page in a small box beside its handle.
+    pub grid_position_bar_label: bool,
+    /// The grid's page scrolls on (In order pages), a page or a row at a time.
+    pub grid_scroll_on: bool,
+    pub grid_scroll_row: bool,
     /// The grid's hover preview closes once the pointer has moved this far
     /// from where it opened (0 = off).
     pub preview_close_move_px: f32,
@@ -593,6 +600,8 @@ pub struct Settings {
     pub watch_pace: WatchPace,
     /// Use the NTFS change journal (USN service) for catch-up when installed.
     pub watch_use_journal: bool,
+    /// At start: start a stopped USN service, update one of another version.
+    pub usn_autostart: bool,
     /// Top activation strip that closes the preview.
     pub preview_close_px: f32,
     pub preview_close_ms: u64,
@@ -786,6 +795,10 @@ impl Default for Settings {
             grid_page_wrap: false,
             grid_position_bar: false,
             grid_position_bar_pages: 10,
+            grid_position_bar_side: "right".into(),
+            grid_position_bar_label: true,
+            grid_scroll_on: false,
+            grid_scroll_row: false,
             preview_close_move_px: 0.,
             grid_viewer_browse: false,
             grid_caption_range: true,
@@ -848,6 +861,7 @@ impl Default for Settings {
             watch_when_unfocused: true,
             watch_pace: WatchPace::Balanced,
             watch_use_journal: true,
+            usn_autostart: false,
             preview_close_px: 24.,
             preview_close_ms: 400,
             preview_size: 85.,
@@ -1236,6 +1250,7 @@ pub const PROFILE_EXCLUDED: &[&str] = &[
     "watch_when_unfocused",
     "watch_pace",
     "watch_use_journal",
+    "usn_autostart",
     "thumbnail_cache_dir",
     "thumbnail_cache_mb",
     "pregenerate_thumbnails",

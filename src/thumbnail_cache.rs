@@ -190,6 +190,9 @@ struct Core {
     claims: Mutex<Vec<(Vec<u8>, String, String, u32)>>,
     /// Sources whose entries are to go (images removed).
     forgets: Mutex<Vec<String>>,
+    /// Shares whose entries of unknown image are to go (after a full check
+    /// gave every existing image's entries their image).
+    unknowns: Mutex<Vec<String>>,
     /// Shares at least this full (%) are told about once (0: never).
     alert_percent: AtomicU64,
     alerted: Mutex<HashSet<String>>,
@@ -387,6 +390,7 @@ impl ThumbnailCache {
             claimed: Mutex::new(HashSet::new()),
             claims: Mutex::new(Vec::new()),
             forgets: Mutex::new(Vec::new()),
+            unknowns: Mutex::new(Vec::new()),
             alert_percent: AtomicU64::new(0),
             alerted: Mutex::new(HashSet::new()),
             alerts: Mutex::new(Vec::new()),
@@ -407,7 +411,8 @@ impl ThumbnailCache {
                         Err(_)
                             if !worker.pending.lock().unwrap().jobs.is_empty()
                                 || !worker.claims.lock().unwrap().is_empty()
-                                || !worker.forgets.lock().unwrap().is_empty() =>
+                                || !worker.forgets.lock().unwrap().is_empty()
+                                || !worker.unknowns.lock().unwrap().is_empty() =>
                         {
                             None
                         }
@@ -463,10 +468,13 @@ impl ThumbnailCache {
                     }
                     // Entries of removed images.
                     let forgets = std::mem::take(&mut *worker.forgets.lock().unwrap());
-                    if !forgets.is_empty() {
-                        if let Err(error) = worker.forget_all(&mut connection, &forgets) {
+                    let unknowns = std::mem::take(&mut *worker.unknowns.lock().unwrap());
+                    if !forgets.is_empty() || !unknowns.is_empty() {
+                        if let Err(error) = worker.forget_all(&mut connection, &forgets, &unknowns)
+                        {
                             if busy(&error) {
                                 worker.forgets.lock().unwrap().extend(forgets);
+                                worker.unknowns.lock().unwrap().extend(unknowns);
                             }
                         }
                     }
@@ -673,10 +681,21 @@ impl ThumbnailCache {
         let _ = tx.try_send(Command::Wake);
     }
     /// Drops the entries of a watched folder's share whose image is gone
-    /// (removed while nothing watched). Files are checked on the caller's
-    /// thread; only the removals go to the writer.
-    pub fn sweep(&self, root: &Path) {
+    /// (removed while nothing watched), and with `unknown` those whose image
+    /// is not known: called after a full check, which gave every existing
+    /// image's entries their image, they belong to images removed before.
+    /// Files are checked on the caller's thread; only the removals go to the
+    /// writer.
+    pub fn sweep(&self, root: &Path, unknown: bool) {
         let name = pool_name(root);
+        if unknown {
+            // Earlier `claim`s first, so their entries know their image.
+            let _ = self.wait_idle(Duration::from_secs(30));
+            if let Some(tx) = &self.tx {
+                self.core.unknowns.lock().unwrap().push(name.clone());
+                let _ = tx.try_send(Command::Wake);
+            }
+        }
         let sources: Vec<String> = self
             .core
             .read_with(|c| {
@@ -1273,12 +1292,31 @@ impl Core {
         Ok(Some((old, pool.to_string(), size.max(0) as u64)))
     }
     /// Deletes the entries of these sources (removed images).
-    fn forget_all(&self, connection: &mut Option<Connection>, sources: &[String]) -> Result<()> {
+    fn forget_all(
+        &self,
+        connection: &mut Option<Connection>,
+        sources: &[String],
+        unknown_in: &[String],
+    ) -> Result<()> {
         let c = self.writer(connection)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut usage = self.usage.lock().unwrap().clone();
         for source in sources {
             delete_versions(&tx, source, None, None, &mut usage)?;
+        }
+        for pool in unknown_in.iter().filter(|p| !p.is_empty()) {
+            let (bytes, entries): (i64, i64) = tx.query_row(
+                "SELECT COALESCE(SUM(size),0), COUNT(*) FROM thumbnails WHERE pool=?1 AND source=''",
+                params![pool],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            tx.execute(
+                "DELETE FROM thumbnails WHERE pool=?1 AND source=''",
+                params![pool],
+            )?;
+            let entry = usage.entry(pool.clone()).or_default();
+            entry.0 = entry.0.saturating_sub(bytes.max(0) as u64);
+            entry.1 = entry.1.saturating_sub(entries.max(0) as u64);
         }
         tx.commit()?;
         let (bytes, entries) = usage
@@ -1629,11 +1667,44 @@ mod tests {
         assert_eq!(cache.pool_usage(&watched).1, 2);
         // `a` removed while nothing watched: found by a sweep.
         fs::remove_file(&a).unwrap();
-        cache.sweep(&watched);
+        cache.sweep(&watched, false);
         cache.flush();
         assert_eq!(cache.pool_usage(&watched).1, 0);
         let s = cache.stats();
         assert_eq!((s.entries, s.bytes), (0, 0));
+    }
+    #[test]
+    fn a_full_check_sweep_drops_entries_of_images_never_seen_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        fs::create_dir_all(&watched).unwrap();
+        let root = dir.path().join("thumbnails");
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let kept = source(&watched, "kept");
+        let gone = source(&watched, "gone");
+        for path in [&kept, &gone] {
+            cache.store(
+                cache.token(path, Kind::Thumbnail).unwrap(),
+                &pixels(),
+                [80, 120],
+            );
+        }
+        cache.flush();
+        // Entries from before images were recorded with them.
+        Connection::open(root.join(DATABASE))
+            .unwrap()
+            .execute("UPDATE thumbnails SET source='', kind=0", [])
+            .unwrap();
+        cache.set_pools(vec![Pool::new(&watched, true, 64, false)]);
+        cache.flush();
+        fs::remove_file(&gone).unwrap();
+        // The full check meets the image that still exists...
+        cache.claim(&cache.token(&kept, Kind::Thumbnail).unwrap());
+        // ...and then sweeps: the entry nobody claimed goes.
+        cache.sweep(&watched, true);
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched).1, 1);
+        assert!(cache.contains(&cache.token(&kept, Kind::Thumbnail).unwrap()));
     }
     #[test]
     fn a_visible_tile_never_waits_for_a_full_write_queue() {

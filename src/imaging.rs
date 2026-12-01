@@ -209,7 +209,12 @@ pub fn generate_cached(
         let no_ai = Mutex::new(None::<(PathBuf, ort::session::Session)>);
         return match decode_image(&request, &no_ai, None) {
             Ok(decoded) => {
-                let thumbnail = (!cache.contains(&token)).then(|| (cache.clone(), token));
+                let thumbnail = if cache.contains(&token) {
+                    cache.claim(&token);
+                    None
+                } else {
+                    Some((cache.clone(), token))
+                };
                 let made = store_reduced(
                     &decoded.image,
                     thumbnail,
