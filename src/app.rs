@@ -1090,6 +1090,36 @@ fn byte_size(bytes: u64) -> String {
         format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
     }
 }
+/// " · room for about 41 000": how many images a cache budget holds at the
+/// average entry size seen so far (`used`, else `overall`, else `typical`).
+fn room_for(budget_mb: usize, used: (u64, u64), overall: (u64, u64), typical: u64) -> String {
+    let average = [used, overall]
+        .into_iter()
+        .find(|&(bytes, entries)| entries >= 20 && bytes > 0)
+        .map(|(bytes, entries)| bytes / entries)
+        .unwrap_or(typical)
+        .max(1);
+    if budget_mb == 0 {
+        return String::new();
+    }
+    let fits = (budget_mb as u64 * (1 << 20)) / average;
+    format!(" · room for about {}", round_count(fits))
+}
+/// 41 237 → "41 000", 1 234 567 → "1.2 million".
+fn round_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1} million", n as f64 / 1e6)
+    } else if n >= 10_000 {
+        format!("{} 000", n / 1000)
+    } else if n >= 1000 {
+        format!("{} {:03}", n / 1000, n % 1000 / 100 * 100)
+    } else {
+        n.to_string()
+    }
+}
+/// Typical entry sizes before any are stored.
+const TYPICAL_THUMBNAIL: u64 = 40 << 10;
+const TYPICAL_FIRST_VIEW: u64 = 768 << 10;
 /// "45 s", "12 min 4 s", "1 h 5 min".
 fn spoken_duration(d: Duration) -> String {
     let secs = d.as_secs();
@@ -2000,7 +2030,9 @@ pub struct Viewer {
     lib: Library,
     startup: Option<Startup>,
     retire: Retire,
-    pending_open: Option<(PathBuf, bool)>,
+    /// Folder or image to open, a full rebuild, and an image to show in a
+    /// folder (it may be in a subfolder).
+    pending_open: Option<(PathBuf, bool, Option<PathBuf>)>,
     view_build: Option<ViewBuild>,
     view_dirty: bool,
     view_reset: bool,
@@ -2596,12 +2628,27 @@ impl Viewer {
             ),
             self.lib.settings.thumbnail_cache_mb,
         );
-        let initial = self
-            .initial_cli
-            .take()
-            .or_else(|| self.lib.last_image.clone().filter(|p| p.exists()))
-            .or_else(|| self.lib.last_folder.clone());
-        if let Some(path) = initial {
+        // The last folder, at its last image: that image may be in a
+        // subfolder, which opening the image alone would open instead.
+        let last = match (&self.lib.last_folder, &self.lib.last_image) {
+            (Some(folder), Some(image))
+                if folder.is_dir() && crate::model::path_under(image, folder) =>
+            {
+                Some((folder.clone(), image.clone()))
+            }
+            _ => None,
+        };
+        if let Some(path) = self.initial_cli.take() {
+            self.open(path);
+        } else if let Some((folder, image)) = last {
+            self.open_in(folder, image);
+        } else if let Some(path) = self
+            .lib
+            .last_image
+            .clone()
+            .filter(|p| p.exists())
+            .or_else(|| self.lib.last_folder.clone())
+        {
             self.open(path);
         }
     }
@@ -2736,11 +2783,20 @@ impl Viewer {
         self.open_indexed(path, false);
     }
     fn open_indexed(&mut self, path: PathBuf, force: bool) {
+        self.open_request(path, force, None);
+    }
+    /// Opens `folder` showing `image`: an image in a subfolder stays in the
+    /// folder (with its subfolders), where opening the image itself would open
+    /// the subfolder.
+    fn open_in(&mut self, folder: PathBuf, image: PathBuf) {
+        self.open_request(folder, false, Some(image));
+    }
+    fn open_request(&mut self, path: PathBuf, force: bool, image: Option<PathBuf>) {
         if self.busy {
             return;
         }
         self.folders.cancel();
-        self.pending_open = Some((path, force));
+        self.pending_open = Some((path, force, image));
         self.view_pending = true;
         self.wheel.reset();
         self.tx.ctx.request_repaint();
@@ -2749,7 +2805,7 @@ impl Viewer {
         if self.pending_open.is_none() || !self.retire.available() {
             return;
         }
-        let (path, force) = self.pending_open.take().unwrap();
+        let (path, force, image) = self.pending_open.take().unwrap();
         self.retire.retire((
             std::mem::take(&mut self.files),
             std::mem::take(&mut self.folder_paths),
@@ -2770,7 +2826,7 @@ impl Viewer {
         let preferred = if path.is_file() {
             Some(path.clone())
         } else {
-            None
+            image.filter(|image| crate::model::path_under(image, &path) && image.is_file())
         };
         let folder = if path.is_file() {
             path.parent().map(Path::to_path_buf).unwrap_or(path)
@@ -3374,13 +3430,29 @@ impl Viewer {
                         let other = version
                             .as_deref()
                             .is_some_and(|v| v != env!("CARGO_PKG_VERSION"));
-                        let wanted = match state {
-                            crate::usn::State::Stopped => true,
-                            crate::usn::State::Running => other,
-                            _ => false,
+                        // Not installed, stopped, silent or of another version:
+                        // installed (again) and started.
+                        let why = match state {
+                            crate::usn::State::NotInstalled => Some("not installed"),
+                            crate::usn::State::Stopped => Some("not running"),
+                            crate::usn::State::Running if version.is_none() => {
+                                Some("not answering")
+                            }
+                            crate::usn::State::Running if other => Some("of another version"),
+                            _ => None,
                         };
-                        if wanted && self.lib.settings.usn_autostart {
+                        self.log_line(&format!(
+                            "usn autostart: {state:?}, version {version:?}, {}",
+                            why.unwrap_or("nothing to do")
+                        ));
+                        if let (Some(why), true) = (why, self.lib.settings.usn_autostart) {
+                            self.center_notice = Some((
+                                format!("Starting the change journal service ({why})…"),
+                                Instant::now(),
+                            ));
                             self.usn_action("usn_install");
+                            self.usn.message =
+                                Some(format!("At start: the service was {why}; installing it…"));
                         }
                     }
                 }
@@ -6599,8 +6671,14 @@ impl Viewer {
     /// Shows an image from the recently viewed list.
     fn show_recent(&mut self, path: PathBuf) {
         if self.visible.position(&path).is_none() {
-            // Another folder, or hidden by the filter: open it there.
-            self.open(path);
+            // Another folder, or hidden by the filter: open it there (in the
+            // open folder when it is below it).
+            match self.folder.clone() {
+                Some(folder) if crate::model::path_under(&path, &folder) => {
+                    self.open_in(folder, path)
+                }
+                _ => self.open(path),
+            }
         } else if self.grid {
             self.open_grid_viewer(path);
         } else if !self.busy && !self.view_pending {
@@ -9481,7 +9559,15 @@ impl Viewer {
                 }
                 // While marking: the marks cleared last can come back.
                 if self.marking && !self.previous_marks.is_empty() {
-                    let at = close_center(center, radius, s.close_size, s.close_angle + 40.);
+                    // Beside the × on its right, as the trash button's restore.
+                    let ring = radius + s.close_size / 2. + CLOSE_GAP;
+                    let step = 2. * ((s.close_size + 4.) / (2. * ring)).clamp(0., 1.).asin();
+                    let at = close_center(
+                        center,
+                        radius,
+                        s.close_size,
+                        s.close_angle - step.to_degrees(),
+                    );
                     let rect = Rect::from_center_size(at, Vec2::splat(s.close_size));
                     let r = self.hover.watch_in(
                         HoverArea::Move,
@@ -11234,25 +11320,41 @@ impl Viewer {
                     // Its own cache shares: browsing elsewhere never empties them.
                     ui.indent(("watched_share", i), |ui| {
                         let used = thumbs.pool_usage(&folder.path);
+                        let all = thumbs.stats();
+                        let room = room_for(
+                            folder.thumbnail_mb,
+                            used,
+                            (all.bytes, all.entries),
+                            TYPICAL_THUMBNAIL,
+                        );
                         h.number(
                             ui,
                             &mut folder.thumbnail_mb,
                             " MiB",
                             &format!(
-                                "Thumbnails of this folder (uses {}, {} images)",
+                                "Thumbnails of this folder (uses {}, {} images{})",
                                 byte_size(used.0),
-                                used.1
+                                used.1,
+                                room
                             ),
                         );
                         let used = proxies.pool_usage(&folder.path);
+                        let all = proxies.stats();
+                        let room = room_for(
+                            folder.first_view_mb,
+                            used,
+                            (all.bytes, all.entries),
+                            TYPICAL_FIRST_VIEW,
+                        );
                         h.number(
                             ui,
                             &mut folder.first_view_mb,
                             " MiB",
                             &format!(
-                                "First views of this folder (uses {}, {} images)",
+                                "First views of this folder (uses {}, {} images{})",
                                 byte_size(used.0),
-                                used.1
+                                used.1,
+                                room
                             ),
                         );
                         h.check(
@@ -11374,7 +11476,7 @@ impl Viewer {
                 h.check(
                     ui,
                     &mut s.usn_autostart,
-                    "At start: start the installed service if it is stopped, and update it if it is of another NoirView version (asks for administrator rights then)",
+                    "At start: install and start the service if it is not running, and update it if it is of another NoirView version (asks for administrator rights then)",
                 );
                 if self
                     .usn
@@ -11579,10 +11681,20 @@ impl Viewer {
                         })
                         .unwrap_or_default();
                     let general = cache.general_usage();
+                    let room = if s.proxy_cache_unlimited {
+                        String::new()
+                    } else {
+                        room_for(
+                            s.proxy_cache_mb,
+                            general,
+                            (proxies.bytes, proxies.entries),
+                            TYPICAL_FIRST_VIEW,
+                        )
+                    };
                     h.note(
                         ui,
                         format!(
-                            "First-view cache: {} MiB in {} first views · other than watched folders {} MiB ({limit}) · watched folders {} MiB (their own shares){free}",
+                            "First-view cache: {} MiB in {} first views · other than watched folders {} MiB ({limit}{room}) · watched folders {} MiB (their own shares){free}",
                             proxies.bytes / (1024 * 1024),
                             proxies.entries,
                             general.0 >> 20,
@@ -11682,6 +11794,24 @@ impl Viewer {
                     " MiB",
                     "Thumbnail disk cache (type any size; 0 turns it off)",
                 );
+                {
+                    let all = self.images.disk_cache.stats();
+                    let general = self.images.disk_cache.general_usage();
+                    let room = room_for(
+                        s.thumbnail_cache_mb,
+                        general,
+                        (all.bytes, all.entries),
+                        TYPICAL_THUMBNAIL,
+                    );
+                    if !room.is_empty() {
+                        h.note(
+                            ui,
+                            format!(
+                                "Outside watched folders (their own shares are set there){room}",
+                            ),
+                        );
+                    }
+                }
                 h.note(ui, "Speeds up reopening thumbnails. Zero disables disk caching; full image detail is preserved.");
                 if let Some(p) = self.images.pregen_progress() {
                     h.note(
@@ -14237,6 +14367,28 @@ impl eframe::App for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_budget_estimate_uses_the_average_seen_so_far() {
+        // 100 thumbnails of 50 KiB: 1000 MiB holds 20 480.
+        assert_eq!(
+            room_for(1000, ((100 * 50) << 10, 100), (0, 0), TYPICAL_THUMBNAIL),
+            " · room for about 20 000"
+        );
+        // Too few of its own: the whole cache's average, then the typical size.
+        assert_eq!(
+            room_for(10, (5, 1), ((40 * 256) << 10, 40), 1),
+            " · room for about 40"
+        );
+        assert_eq!(
+            room_for(4096, (0, 0), (0, 0), 1 << 20),
+            " · room for about 4 000"
+        );
+        assert_eq!(room_for(0, (0, 0), (0, 0), 1), "");
+        assert_eq!(round_count(1_234_567), "1.2 million");
+        assert_eq!(round_count(1234), "1 200");
+        assert_eq!(round_count(987), "987");
+    }
     use crossbeam_channel::bounded;
     fn viewer(ctx: &egui::Context) -> Viewer {
         let startup = Startup::with_reader(
@@ -15459,6 +15611,36 @@ mod tests {
         assert_eq!(v.folder, Some(second));
         assert!(v.visible.is_empty());
         assert!(v.current.is_none());
+        v.folders.cancel();
+    }
+    #[test]
+    fn the_last_image_in_a_subfolder_opens_in_the_last_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("photos");
+        let sub = root.join("trip");
+        std::fs::create_dir_all(&sub).unwrap();
+        let image = sub.join("a.jpg");
+        std::fs::write(&image, b"x").unwrap();
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 1);
+        v.lib.settings.recursive = true;
+        v.open_in(root.clone(), image.clone());
+        while v.pending_open.is_some() {
+            v.retire.pump();
+            v.begin_open();
+            std::thread::yield_now();
+        }
+        assert_eq!(v.folder, Some(root.clone()));
+        assert_eq!(v.current, Some(image.clone()));
+        // An image outside the folder is not shown there.
+        v.open_in(root.clone(), dir.path().join("elsewhere.jpg"));
+        while v.pending_open.is_some() {
+            v.retire.pump();
+            v.begin_open();
+            std::thread::yield_now();
+        }
+        assert_eq!(v.folder, Some(root));
+        assert_eq!(v.current, None);
         v.folders.cancel();
     }
     #[test]

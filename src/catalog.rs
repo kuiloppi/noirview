@@ -445,6 +445,38 @@ impl Catalog {
         }
         Ok(result)
     }
+    /// Catalog id and the value `key` sorts by, for each image of the scope
+    /// (file size, modification or creation time in nanoseconds); nothing for
+    /// Name and Type.
+    pub fn sort_values(
+        &self,
+        folder: &Path,
+        depth: Depth,
+        key: crate::sorting::SortKey,
+    ) -> Result<Vec<(u32, Option<i64>)>> {
+        use crate::sorting::SortKey;
+        let column = match key {
+            SortKey::Size => "size",
+            SortKey::Modified => "modified",
+            SortKey::Created => "created",
+            SortKey::Name | SortKey::Type => return Ok(Vec::new()),
+        };
+        let mut result = Vec::new();
+        let mut query = self
+            .connection
+            .prepare_cached(&format!("SELECT id,{column} FROM images WHERE folder=?1"))?;
+        for (folder_id, _) in self.folders(folder, depth)? {
+            let mut rows = query.query([folder_id])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                result.push((
+                    u32::try_from(id).context("Catalog id out of range; rebuild the catalog")?,
+                    row.get(1)?,
+                ));
+            }
+        }
+        Ok(result)
+    }
     fn scan(
         &self,
         folder: &Path,

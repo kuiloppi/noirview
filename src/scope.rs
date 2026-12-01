@@ -132,6 +132,28 @@ impl Scope {
         }
         set
     }
+    /// The set of images at `paths` (Favorite and Elite marks are kept by
+    /// path); paths outside the scope are ignored.
+    pub fn set_of_paths<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> ImageSet {
+        let mut set = ImageSet::empty(self.len());
+        for path in paths {
+            if let Some(number) = self.number_of_path(path) {
+                set.insert(number);
+            }
+        }
+        set
+    }
+    /// Sort values by image number from `Catalog::sort_values` rows. A time
+    /// before 1970 counts as unknown, as `sorting::sort` reads it.
+    pub fn values(&self, rows: &[(u32, Option<i64>)]) -> Vec<Option<i64>> {
+        let mut values = vec![None; self.len()];
+        for (id, value) in rows {
+            if let Some(number) = self.number_of_id(*id) {
+                values[number as usize] = value.filter(|v| *v >= 0);
+            }
+        }
+        values
+    }
     /// The same order `Path::cmp` gives the two full paths, without building them.
     fn compare_paths(&self, a: u32, b: u32) -> Ordering {
         let parts = |number: u32| {
@@ -242,12 +264,24 @@ pub struct View {
     place: Vec<u32>,
 }
 const HIDDEN: u32 = u32::MAX;
-impl View {
-    /// Images of `shown` (all when `None`) ordered by file name exactly as
-    /// `sorting::sort` orders paths with `SortKey::Name`.
-    pub fn by_name(scope: Arc<Scope>, shown: Option<&ImageSet>, descending: bool) -> Self {
-        // Natural comparison is the expensive part and many folders repeat the same
-        // names, so compare each distinct name once and sort images by its rank.
+/// Image numbers of `shown` (all when `None`), ascending.
+fn visible(scope: &Scope, shown: Option<&ImageSet>) -> Vec<u32> {
+    (0..scope.len() as u32)
+        .filter(|number| shown.is_none_or(|set| set.contains(*number)))
+        .collect()
+}
+/// Natural name order ranks. Natural comparison is the expensive part and many
+/// folders repeat the same names, so each distinct name is compared once.
+struct NameRanks {
+    /// Distinct names (lossy text).
+    texts: Vec<String>,
+    /// Distinct name of each image number.
+    name_of: Vec<u32>,
+    /// Rank of each distinct name; names that compare equal share one.
+    rank: Vec<u32>,
+}
+impl NameRanks {
+    fn of(scope: &Scope) -> Self {
         let mut distinct: HashMap<&[u8], u32> = HashMap::new();
         let mut name_of: Vec<u32> = Vec::with_capacity(scope.len());
         let mut texts: Vec<String> = Vec::new();
@@ -264,7 +298,6 @@ impl View {
         sorted.sort_unstable_by(|a, b| {
             crate::sorting::natural(&texts[*a as usize], &texts[*b as usize]).then(a.cmp(b))
         });
-        // Names that compare equal (identical after lossy conversion) share a rank.
         let mut rank = vec![0u32; texts.len()];
         let mut current = 0;
         for (at, name) in sorted.iter().enumerate() {
@@ -276,17 +309,110 @@ impl View {
             }
             rank[*name as usize] = current;
         }
-        let mut order: Vec<u32> = (0..scope.len() as u32)
-            .filter(|number| shown.is_none_or(|set| set.contains(*number)))
+        Self {
+            texts,
+            name_of,
+            rank,
+        }
+    }
+    /// Name order: natural file name, then the whole path.
+    fn compare(&self, scope: &Scope, a: u32, b: u32) -> Ordering {
+        let rank = |number: u32| self.rank[self.name_of[number as usize] as usize];
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| scope.compare_paths(a, b))
+    }
+}
+impl View {
+    /// Images of `shown` (all when `None`) ordered by file name exactly as
+    /// `sorting::sort` orders paths with `SortKey::Name`.
+    pub fn by_name(scope: Arc<Scope>, shown: Option<&ImageSet>, descending: bool) -> Self {
+        let names = NameRanks::of(&scope);
+        let mut order = visible(&scope, shown);
+        order.sort_unstable_by(|a, b| names.compare(&scope, *a, *b));
+        if descending {
+            order.reverse();
+        }
+        Self::with_order(scope, order)
+    }
+    /// As `sorting::sort` with `SortKey::Type`: lower-case extension, then name.
+    pub fn by_type(scope: Arc<Scope>, shown: Option<&ImageSet>, descending: bool) -> Self {
+        let names = NameRanks::of(&scope);
+        // One extension per distinct name, ranked once.
+        let extensions: Vec<String> = names
+            .texts
+            .iter()
+            .map(|name| {
+                Path::new(name)
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase()
+            })
             .collect();
+        let mut sorted: Vec<u32> = (0..extensions.len() as u32).collect();
+        sorted.sort_unstable_by(|a, b| extensions[*a as usize].cmp(&extensions[*b as usize]));
+        let mut kind = vec![0u32; extensions.len()];
+        let mut current = 0;
+        for (at, name) in sorted.iter().enumerate() {
+            if at > 0 && extensions[sorted[at - 1] as usize] != extensions[*name as usize] {
+                current += 1;
+            }
+            kind[*name as usize] = current;
+        }
+        let kind_of = |number: u32| kind[names.name_of[number as usize] as usize];
+        let mut order = visible(&scope, shown);
         order.sort_unstable_by(|a, b| {
-            rank[name_of[*a as usize] as usize]
-                .cmp(&rank[name_of[*b as usize] as usize])
-                .then_with(|| scope.compare_paths(*a, *b))
+            kind_of(*a)
+                .cmp(&kind_of(*b))
+                .then_with(|| names.compare(&scope, *a, *b))
         });
         if descending {
             order.reverse();
         }
+        Self::with_order(scope, order)
+    }
+    /// As `sorting::sort` with a metadata key: `values` holds each image's
+    /// value by image number (`Scope::values`). Images without one come last;
+    /// equal values and images without one keep name order in both directions.
+    pub fn by_value(
+        scope: Arc<Scope>,
+        shown: Option<&ImageSet>,
+        values: &[Option<i64>],
+        descending: bool,
+    ) -> Self {
+        let names = NameRanks::of(&scope);
+        let value = |number: u32| values.get(number as usize).copied().flatten();
+        let mut order = visible(&scope, shown);
+        order.sort_unstable_by(|a, b| match (value(*a), value(*b)) {
+            (Some(x), Some(y)) => {
+                let o = x.cmp(&y);
+                if descending { o.reverse() } else { o }.then_with(|| names.compare(&scope, *a, *b))
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => names.compare(&scope, *a, *b),
+        });
+        Self::with_order(scope, order)
+    }
+    /// The view for any sort key; `values` is used by the metadata keys only.
+    pub fn by_key(
+        scope: Arc<Scope>,
+        shown: Option<&ImageSet>,
+        key: crate::sorting::SortKey,
+        values: &[Option<i64>],
+        descending: bool,
+    ) -> Self {
+        use crate::sorting::SortKey;
+        match key {
+            SortKey::Name => Self::by_name(scope, shown, descending),
+            SortKey::Type => Self::by_type(scope, shown, descending),
+            SortKey::Size | SortKey::Modified | SortKey::Created => {
+                Self::by_value(scope, shown, values, descending)
+            }
+        }
+    }
+    fn with_order(scope: Arc<Scope>, order: Vec<u32>) -> Self {
         let mut place = vec![HIDDEN; scope.len()];
         for (position, number) in order.iter().enumerate() {
             place[*number as usize] = position as u32;
@@ -475,6 +601,145 @@ mod tests {
                     .page(0, usize::MAX)
                     .iter()
                     .all(|path| view.position_of_path(path).is_some()));
+            }
+        }
+    }
+    /// The fixture as real files: sizes and modification times repeat, so ties
+    /// fall back to name order; the catalog gets them from a listing.
+    fn files_on_disk(dir: &Path) -> (PathBuf, Vec<(PathBuf, Entry)>, Catalog) {
+        let root = dir.join("photos");
+        let rows = fixture(&root);
+        let mut listed = Vec::new();
+        for (at, (path, _)) in rows.iter().enumerate() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![0u8; 10 + at % 4]).unwrap();
+            let time =
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000 + (at % 5) as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            let metadata = std::fs::metadata(path).unwrap();
+            listed.push((
+                path.clone(),
+                Stamp::from_metadata(&metadata),
+                metadata.created().ok().and_then(crate::catalog::nanos),
+            ));
+        }
+        let mut catalog = Catalog::open(&dir.join("catalog.sqlite3")).unwrap();
+        catalog
+            .reconcile_listing(&root, Depth::Subtree, &listed)
+            .unwrap();
+        (root, rows, catalog)
+    }
+    #[test]
+    fn every_sort_key_matches_the_existing_sort_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, rows, catalog) = files_on_disk(dir.path());
+        let scope = scope_of(&catalog, &root);
+        for key in SortKey::ALL {
+            let values = scope.values(&catalog.sort_values(&root, Depth::Subtree, key).unwrap());
+            for descending in [false, true] {
+                let mut expected: Vec<PathBuf> =
+                    rows.iter().map(|(path, _)| path.clone()).collect();
+                sort(&mut expected, key, descending);
+                let view = View::by_key(scope.clone(), None, key, &values, descending);
+                assert_eq!(view.page(0, usize::MAX), expected, "{key:?} {descending}");
+                for (position, path) in expected.iter().enumerate() {
+                    assert_eq!(view.position_of_path(path), Some(position));
+                }
+            }
+        }
+    }
+    #[test]
+    fn images_without_a_value_sort_last_in_both_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("photos");
+        let rows = fixture(&root);
+        let mut catalog = Catalog::open(&dir.path().join("catalog.sqlite3")).unwrap();
+        catalog.store(&rows).unwrap();
+        let scope = scope_of(&catalog, &root);
+        // No creation times were listed: name order. Below, a time before 1970 counts as unknown.
+        let created = scope.values(
+            &catalog
+                .sort_values(&root, Depth::Subtree, SortKey::Created)
+                .unwrap(),
+        );
+        assert!(created.iter().all(Option::is_none));
+        let names = View::by_name(scope.clone(), None, false).page(0, usize::MAX);
+        let view = View::by_value(scope.clone(), None, &created, true);
+        assert_eq!(view.page(0, usize::MAX), names);
+        let early = scope.number_of_path(&rows[0].0).unwrap();
+        let rows_with_early: Vec<(u32, Option<i64>)> = (0..scope.len() as u32)
+            .map(|n| (scope.id(n), Some(if n == early { -1 } else { 5 })))
+            .collect();
+        let values = scope.values(&rows_with_early);
+        for descending in [false, true] {
+            let view = View::by_value(scope.clone(), None, &values, descending);
+            assert_eq!(view.last(), Some(rows[0].0.clone()));
+        }
+    }
+    #[test]
+    fn favorite_and_elite_sets_and_keywords_give_the_view_build_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("photos");
+        let rows = fixture(&root);
+        let mut catalog = Catalog::open(&dir.path().join("catalog.sqlite3")).unwrap();
+        catalog.store(&rows).unwrap();
+        let scope = scope_of(&catalog, &root);
+        let mut photos = crate::model::Photos::default();
+        for (at, (path, entry)) in rows.iter().enumerate() {
+            let record = photos.entry(path.clone()).or_default();
+            record.tags = entry.tags.clone();
+            record.favorite = at % 3 == 0;
+            record.elite = at % 4 == 0;
+        }
+        let marked = |elite: bool| {
+            scope.set_of_paths(
+                photos
+                    .iter()
+                    .filter(|(_, meta)| if elite { meta.elite } else { meta.favorite })
+                    .map(|(path, _)| path.as_path()),
+            )
+        };
+        let (favorites, elites) = (marked(false), marked(true));
+        let mut files: Vec<PathBuf> = rows.iter().map(|(path, _)| path.clone()).collect();
+        sort(&mut files, SortKey::Name, false);
+        for mode in [FilterMode::All, FilterMode::Any, FilterMode::Exclude] {
+            for wanted in [&["a"][..], &["b", "c"], &[]] {
+                for (favorite, elite) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let filter = Filter {
+                        tags: wanted.iter().map(|tag| tag.to_string()).collect(),
+                        mode,
+                        favorite,
+                        elite,
+                        ..Default::default()
+                    };
+                    let mut build = crate::model::ViewBuild::new(filter, true, None, None);
+                    while !build.step(&files, &photos, &Default::default()) {}
+                    let expected: Vec<PathBuf> = build.finish().visible.to_vec();
+                    let sets: Vec<ImageSet> = wanted
+                        .iter()
+                        .map(|tag| scope.set_of_ids(&catalog.ids_with_keyword(tag).unwrap()))
+                        .collect();
+                    let mut shown = ImageSet::filter(scope.len(), mode, &sets);
+                    if favorite {
+                        shown.intersect(&favorites);
+                    }
+                    if elite {
+                        shown.intersect(&elites);
+                    }
+                    let view = View::by_name(scope.clone(), Some(&shown), false);
+                    assert_eq!(
+                        view.page(0, usize::MAX),
+                        expected,
+                        "{mode:?} {wanted:?} {favorite} {elite}"
+                    );
+                }
             }
         }
     }
