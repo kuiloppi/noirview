@@ -285,6 +285,16 @@ impl Payload {
         }
     }
 }
+/// Entries the writer stores in one transaction at most.
+const BATCH: usize = 64;
+/// A pending write checked and encoded, ready for the database.
+struct Ready {
+    key: Vec<u8>,
+    source: PathBuf,
+    epoch: u64,
+    blob: Vec<u8>,
+    dimensions: [u32; 2],
+}
 struct PendingWrite {
     token: Token,
     pixels: Payload,
@@ -442,34 +452,46 @@ impl ThumbnailCache {
                             }
                         }
                     }
-                    let job = {
+                    // Everything pending now, in one transaction (a hard disk
+                    // writes a group about as fast as one).
+                    let jobs: Vec<PendingWrite> = {
                         let mut pending = worker.pending.lock().unwrap();
-                        if pending.jobs.is_empty() {
-                            None
-                        } else {
+                        let count = pending.jobs.len().min(BATCH);
+                        if count > 0 {
                             worker.active.store(true, Ordering::Relaxed);
-                            Some(pending.remove(0))
                         }
+                        (0..count).map(|_| pending.remove(0)).collect()
                     };
-                    if let Some(job) = job {
-                        for attempt in 0..4 {
-                            let result = worker.store(
-                                &mut connection,
-                                &job.token,
-                                &job.pixels,
-                                job.dimensions,
-                            );
-                            match result {
-                                Ok(()) => break,
-                                Err(error) if attempt < 3 && busy(&error) => {
-                                    std::thread::sleep(Duration::from_millis(20 << attempt));
-                                }
+                    if !jobs.is_empty() {
+                        let ready: Vec<Ready> = jobs
+                            .iter()
+                            .filter_map(|job| match worker.prepare(job) {
+                                Ok(ready) => ready,
                                 Err(error) => {
                                     worker.errors.fetch_add(1, Ordering::Relaxed);
                                     if std::env::var_os("NOIRVIEW_IMAGE_TRACE").is_some() {
                                         eprintln!("thumbnail cache write failed: {error:#}");
                                     }
-                                    break;
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !ready.is_empty() {
+                            for attempt in 0..4 {
+                                match worker.store_batch(&mut connection, &ready) {
+                                    Ok(()) => break,
+                                    Err(error) if attempt < 3 && busy(&error) => {
+                                        std::thread::sleep(Duration::from_millis(20 << attempt));
+                                    }
+                                    Err(error) => {
+                                        worker
+                                            .errors
+                                            .fetch_add(ready.len() as u64, Ordering::Relaxed);
+                                        if std::env::var_os("NOIRVIEW_IMAGE_TRACE").is_some() {
+                                            eprintln!("thumbnail cache write failed: {error:#}");
+                                        }
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -944,7 +966,7 @@ impl Core {
             fs::create_dir_all(root)?;
             let c = Connection::open(root.join(DATABASE))?;
             c.busy_timeout(Duration::from_millis(25))?;
-            c.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=8388608;
+            c.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA journal_size_limit=8388608;
                 CREATE TABLE IF NOT EXISTS thumbnails(key BLOB PRIMARY KEY, png BLOB NOT NULL, size INTEGER NOT NULL, source_width INTEGER NOT NULL, source_height INTEGER NOT NULL, used INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS thumbnail_lru ON thumbnails(used); CREATE INDEX IF NOT EXISTS thumbnail_sizes ON thumbnails(size); PRAGMA user_version=1;")?;
             // Watched folders' shares: a column older versions leave as ''.
@@ -969,20 +991,17 @@ impl Core {
         }
         Ok(connection.as_mut().unwrap())
     }
-    fn store(
-        &self,
-        connection: &mut Option<Connection>,
-        token: &Token,
-        pixels: &Payload,
-        dimensions: [u32; 2],
-    ) -> Result<()> {
+    /// Checks a pending write (cache on, epoch, unchanged source, size) and
+    /// encodes it; `None` when it is not to be stored.
+    fn prepare(&self, job: &PendingWrite) -> Result<Option<Ready>> {
+        let token = &job.token;
         if self.budget.load(Ordering::Relaxed) == 0
             || token.epoch != self.epoch.load(Ordering::Relaxed)
             || Stamp::read(&token.source).as_ref() != Some(&token.stamp)
         {
-            return Ok(());
+            return Ok(None);
         }
-        let size = match pixels {
+        let size = match &job.pixels {
             Payload::Pixels(pixels) => [pixels.width(), pixels.height()],
             Payload::Encoded { size, .. } => *size,
         };
@@ -990,81 +1009,119 @@ impl Core {
             size[0] <= token.kind.cap() && size[1] <= token.kind.cap(),
             "Invalid thumbnail size"
         );
-        let encoded;
-        let png = match pixels {
-            Payload::Pixels(pixels) => {
-                encoded = encode(pixels)?;
-                &encoded
-            }
-            Payload::Encoded { blob, .. } => blob,
+        let blob = match &job.pixels {
+            Payload::Pixels(pixels) => encode(pixels)?,
+            Payload::Encoded { blob, .. } => blob.clone(),
         };
+        Ok(Some(Ready {
+            key: token.key.clone(),
+            source: token.source.clone(),
+            epoch: token.epoch,
+            blob,
+            dimensions: job.dimensions,
+        }))
+    }
+    /// Stores prepared entries in one transaction. Each goes to its watched
+    /// folder's share (or the others'); the shares' totals are kept as running
+    /// values, so storing does not slow down as the cache grows.
+    fn store_batch(&self, connection: &mut Option<Connection>, ready: &[Ready]) -> Result<()> {
         let general = self.budget.load(Ordering::Relaxed);
-        let pool = self.pool_of(&token.source);
-        let (name, budget, evict) = match &pool {
-            Some(p) => (p.name.clone(), p.budget, p.remove_oldest),
-            None => (String::new(), general, true),
-        };
-        if png.len() > budget.min(MAX_BLOB) && budget > 0 {
-            // Too large to keep: reported instead of vanishing silently.
-            self.skipped.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        if general == 0
-            || budget == 0
-            || token.epoch != self.epoch.load(Ordering::Relaxed)
-            || Stamp::read(&token.source).as_ref() != Some(&token.stamp)
-        {
+        if general == 0 {
             return Ok(());
         }
         let c = self.writer(connection)?;
-        if !evict {
-            // A full share without `remove_oldest` keeps what it has.
-            let (used, _) = self.usage_of(&name);
-            if used + png.len() as u64 > budget as u64 {
-                self.refused.fetch_add(1, Ordering::Relaxed);
-                self.refusing.lock().unwrap().insert(name.clone());
-                if let Some(pool) = &pool {
-                    self.check_alert(pool, budget as u64 + 1);
-                }
-                return Ok(());
-            }
-        }
+        let mut usage = self.usage.lock().unwrap().clone();
+        let mut alerts = Vec::new();
+        let mut stored = 0;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT pool FROM thumbnails WHERE key=?1",
-                params![token.key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let used = SystemTime::now()
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
             .as_micros()
             .min(i64::MAX as u128) as i64;
-        tx.execute("INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used,pool) VALUES(?1,?2,?3,?4,?5,MAX(?6,COALESCE((SELECT MAX(used) FROM thumbnails),0)+1),?7)",params![token.key,png,png.len() as i64,dimensions[0],dimensions[1],used,name])?;
-        let shares = if evict {
-            trim(&tx, budget, &name)?
-        } else {
-            pool_totals(&tx, &name)?
-        };
-        let old = previous
-            .filter(|old| *old != name)
-            .map(|old| pool_totals(&tx, &old).map(|t| (old, t)))
-            .transpose()?;
-        let (bytes, entries) = totals(&tx)?;
-        tx.commit()?;
-        {
-            let mut usage = self.usage.lock().unwrap();
-            usage.insert(name, shares);
-            if let Some((old, t)) = old {
-                usage.insert(old, t);
+        let mut used: i64 =
+            tx.query_row("SELECT COALESCE(MAX(used),0) FROM thumbnails", [], |r| {
+                r.get(0)
+            })?;
+        for item in ready {
+            if item.epoch != self.epoch.load(Ordering::Relaxed) {
+                continue;
+            }
+            let pool = self.pool_of(&item.source);
+            let (name, budget, evict) = match &pool {
+                Some(p) => (p.name.clone(), p.budget, p.remove_oldest),
+                None => (String::new(), general, true),
+            };
+            let len = item.blob.len() as u64;
+            if budget == 0 {
+                continue;
+            }
+            if item.blob.len() > budget.min(MAX_BLOB) {
+                // Too large to keep: reported instead of vanishing silently.
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let previous: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT pool, size FROM thumbnails WHERE key=?1",
+                    params![item.key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if !evict {
+                // A full share without `remove_oldest` keeps what it has.
+                let held = usage.get(&name).map_or(0, |u| u.0);
+                let replaced = previous
+                    .as_ref()
+                    .filter(|(p, _)| *p == name)
+                    .map_or(0, |(_, s)| (*s).max(0) as u64);
+                if held - replaced.min(held) + len > budget as u64 {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                    self.refusing.lock().unwrap().insert(name.clone());
+                    if let Some(pool) = &pool {
+                        alerts.push((pool.clone(), budget as u64 + 1));
+                    }
+                    continue;
+                }
+            }
+            used = now.max(used + 1);
+            tx.execute(
+                "INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used,pool) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    item.key,
+                    item.blob,
+                    len as i64,
+                    item.dimensions[0],
+                    item.dimensions[1],
+                    used,
+                    name
+                ],
+            )?;
+            if let Some((old, size)) = previous {
+                let entry = usage.entry(old).or_default();
+                entry.0 = entry.0.saturating_sub(size.max(0) as u64);
+                entry.1 = entry.1.saturating_sub(1);
+            }
+            let entry = usage.entry(name.clone()).or_default();
+            entry.0 += len;
+            entry.1 += 1;
+            if evict {
+                trim_running(&tx, budget, &name, &mut usage)?;
+            }
+            stored += 1;
+            if let Some(pool) = &pool {
+                alerts.push((pool.clone(), usage.get(&name).map_or(0, |u| u.0)));
             }
         }
+        tx.commit()?;
+        let (bytes, entries) = usage
+            .values()
+            .fold((0, 0), |(b, e), (ub, ue)| (b + ub, e + ue));
+        *self.usage.lock().unwrap() = usage;
         self.bytes.store(bytes, Ordering::Relaxed);
         self.entries.store(entries, Ordering::Relaxed);
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        if let Some(pool) = &pool {
-            self.check_alert(pool, shares.0);
+        self.writes.fetch_add(stored, Ordering::Relaxed);
+        for (pool, bytes) in alerts {
+            self.check_alert(&pool, bytes);
         }
         Ok(())
     }
@@ -1242,21 +1299,36 @@ fn busy(error: &anyhow::Error) -> bool {
             if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
     })
 }
-fn totals(c: &Connection) -> Result<(u64, u64)> {
-    let (bytes, entries): (i64, i64) = c.query_row(
-        "SELECT COALESCE(SUM(size),0),COUNT(*) FROM thumbnails",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok((bytes.max(0) as u64, entries.max(0) as u64))
-}
-fn pool_totals(c: &Connection, pool: &str) -> Result<(u64, u64)> {
-    let (bytes, entries): (i64, i64) = c.query_row(
-        "SELECT COALESCE(SUM(size),0),COUNT(*) FROM thumbnails WHERE pool=?1",
-        params![pool],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok((bytes.max(0) as u64, entries.max(0) as u64))
+/// `trim` with the share's totals kept by the caller (no `SUM` over the
+/// table): removes its least recently used entries down to `budget`.
+fn trim_running(
+    c: &Connection,
+    budget: usize,
+    pool: &str,
+    usage: &mut HashMap<String, (u64, u64)>,
+) -> Result<()> {
+    let max_entries = MAX_ENTRIES.max((budget / (64 * 1024)).min(i64::MAX as usize) as i64) as u64;
+    loop {
+        let (bytes, entries) = usage.get(pool).copied().unwrap_or_default();
+        if bytes <= budget as u64 && entries <= max_entries {
+            return Ok(());
+        }
+        let Some((key, size)): Option<(Vec<u8>, i64)> = c
+            .query_row(
+                "SELECT key,size FROM thumbnails WHERE pool=?1 ORDER BY used,key LIMIT 1",
+                params![pool],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        else {
+            usage.insert(pool.to_string(), (0, 0));
+            return Ok(());
+        };
+        c.execute("DELETE FROM thumbnails WHERE key=?1", [key])?;
+        let entry = usage.entry(pool.to_string()).or_default();
+        entry.0 = entry.0.saturating_sub(size.max(0) as u64);
+        entry.1 = entry.1.saturating_sub(1);
+    }
 }
 /// Removes the least recently used entries of one share (`pool`; '' for all
 /// other folders) down to `budget`; returns that share's bytes and entries.
@@ -1305,6 +1377,112 @@ mod tests {
             .unwrap();
         ack.recv_timeout(Duration::from_secs(5)).unwrap();
         release
+    }
+    /// The cache's kept totals, and a fresh sum over its table.
+    fn totals_match(cache: &ThumbnailCache, root: &Path) {
+        cache.flush();
+        let c = Connection::open(root.join(DATABASE)).unwrap();
+        let (bytes, entries): (i64, i64) = c
+            .query_row(
+                "SELECT COALESCE(SUM(size),0),COUNT(*) FROM thumbnails",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let s = cache.stats();
+        assert_eq!((s.bytes, s.entries), (bytes as u64, entries as u64));
+    }
+    #[test]
+    fn kept_totals_match_the_table_after_inserts_replacements_evictions_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("thumbnails");
+        let paths: Vec<PathBuf> = (0..12)
+            .map(|i| source(dir.path(), &format!("s{i}")))
+            .collect();
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let store = |cache: &ThumbnailCache, path: &Path, side: u32| {
+            let pixels = RgbaImage::from_fn(side, side, |x, y| {
+                image::Rgba([(x * 7) as u8, (y * 5) as u8, 30, 255])
+            });
+            cache.store(
+                cache.token(path, Kind::Thumbnail).unwrap(),
+                &pixels,
+                [side, side],
+            );
+        };
+        for path in &paths[..6] {
+            store(&cache, path, 16);
+        }
+        totals_match(&cache, &root);
+        // The same keys again at another size (replacements).
+        for path in &paths[..3] {
+            store(&cache, path, 48);
+        }
+        totals_match(&cache, &root);
+        // A small budget evicts the oldest.
+        let room = cache.stats().bytes as usize / 2;
+        cache.core.budget.store(room, Ordering::Relaxed);
+        for path in &paths[6..] {
+            store(&cache, path, 16);
+        }
+        totals_match(&cache, &root);
+        assert!(cache.stats().bytes as usize <= room);
+        drop(cache);
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        store(&cache, &paths[0], 20);
+        totals_match(&cache, &root);
+    }
+    #[test]
+    fn a_background_producer_waits_for_a_slow_writer_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..300)
+            .map(|i| source(dir.path(), &format!("b{i}")))
+            .collect();
+        let cache = Arc::new(ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64));
+        // The writer is held (a slow hard disk) while the producer runs.
+        let release = pause(&cache);
+        let producer = {
+            let (cache, paths) = (cache.clone(), paths.clone());
+            std::thread::spawn(move || {
+                for path in &paths {
+                    let token = cache.token(path, Kind::Thumbnail).unwrap();
+                    cache.store_when_room(token, &pixels(), [80, 120], Duration::from_secs(20));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        release.send(()).unwrap();
+        producer.join().unwrap();
+        cache.flush();
+        assert_eq!(cache.stats().skipped, 0);
+        for path in &paths {
+            assert!(cache.contains(&cache.token(path, Kind::Thumbnail).unwrap()));
+        }
+    }
+    #[test]
+    fn a_visible_tile_never_waits_for_a_full_write_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64);
+        let release = pause(&cache);
+        for i in 0..PENDING_ENTRIES + 10 {
+            let path = source(dir.path(), &format!("v{i}"));
+            cache.store(
+                cache.token(&path, Kind::Thumbnail).unwrap(),
+                &pixels(),
+                [80, 120],
+            );
+        }
+        let started = Instant::now();
+        let visible = source(dir.path(), "visible");
+        cache.store(
+            cache.token(&visible, Kind::Thumbnail).unwrap(),
+            &pixels(),
+            [80, 120],
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+        release.send(()).unwrap();
+        cache.flush();
+        assert!(cache.contains(&cache.token(&visible, Kind::Thumbnail).unwrap()));
     }
     #[test]
     fn opaque_tiles_use_compact_jpeg_and_alpha_tiles_stay_exact_png() {

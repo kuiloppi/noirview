@@ -578,9 +578,6 @@ pub struct Settings {
     /// In fullscreen the image view shows only the image: no top bar, image
     /// number or notices (the toolbar still opens at the bottom edge).
     pub fullscreen_image_only: bool,
-    /// The floating Move and Trash buttons stay in fullscreen with only the
-    /// image (its bars, which turn them on, are hidden).
-    pub image_only_floating: bool,
     /// Keep thumbnails and keywords of the watched folders up to date.
     pub watch_folders: bool,
     pub watched_folders: Vec<WatchedFolder>,
@@ -790,7 +787,6 @@ impl Default for Settings {
             grid_caption_folder: false,
             grid_caption_count: false,
             fullscreen_image_only: false,
-            image_only_floating: true,
             grid_show_marks: true,
             grid_keep_tag_mode: false,
             pregenerate_thumbnails: false,

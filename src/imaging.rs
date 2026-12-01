@@ -155,6 +155,9 @@ pub fn generate_thumbnail(
 ) -> crate::pregen::Outcome {
     generate_cached(cache, None, path, settings).outcome
 }
+/// How long the background pass and the folder watcher wait for room in the
+/// cache's write queue before a thumbnail pushes an older one out.
+const BACKGROUND_WAIT: Duration = Duration::from_secs(30);
 /// The thumbnail, and where `Settings::first_views_for` the path the first
 /// view, of one image, unless the caches have them (one decode for
 /// both). Used by the background pass and the folder watcher.
@@ -213,6 +216,7 @@ pub fn generate_cached(
                     Some((proxies, proxy_token)),
                     settings.proxy_min_side,
                     true,
+                    true,
                 );
                 Step {
                     outcome: Outcome::Generated,
@@ -265,7 +269,9 @@ pub fn generate_cached(
     let no_ai = Mutex::new(None::<(PathBuf, ort::session::Session)>);
     match decode(&request, &no_ai, None) {
         Ok((pixels, dimensions, _)) => {
-            cache.store(token, &pixels, dimensions);
+            // A background pass waits for the writer instead of pushing
+            // earlier thumbnails out (a slow hard disk).
+            cache.store_when_room(token, &pixels, dimensions, BACKGROUND_WAIT);
             step(Outcome::Generated)
         }
         Err(e) => {
@@ -892,6 +898,7 @@ fn store_reduced(
     proxy: Option<(Arc<ThumbnailCache>, crate::thumbnail_cache::Token)>,
     min_side: u32,
     for_all: bool,
+    background: bool,
 ) -> bool {
     let dimensions = [image.width(), image.height()];
     let reduce = |cap: u32| {
@@ -914,7 +921,11 @@ fn store_reduced(
     }
     if let Some((cache, token)) = thumbnail {
         if let Ok(pixels) = reduce(512) {
-            cache.store(token, &pixels, dimensions);
+            if background {
+                cache.store_when_room(token, &pixels, dimensions, BACKGROUND_WAIT);
+            } else {
+                cache.store(token, &pixels, dimensions);
+            }
         }
     }
     made
@@ -949,7 +960,7 @@ fn harvest(
         r.settings.first_views_for(&r.key.path),
     );
     Some(Box::new(move |image: &DynamicImage| {
-        store_reduced(image, thumbnail, proxy, min_side, for_all);
+        store_reduced(image, thumbnail, proxy, min_side, for_all, false);
     }))
 }
 fn decode_cached(

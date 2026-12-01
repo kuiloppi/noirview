@@ -61,7 +61,6 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "fast_browse_ahead",
         "keep_previous_image",
         "fullscreen_image_only",
-        "image_only_floating",
         "image_title_folder",
         "path_forward_slashes",
         "title_raise",
@@ -9152,14 +9151,9 @@ impl Viewer {
     /// The floating Move button over the single image: moves the image shown
     /// (a Move dialog), or while marking marks it.
     fn floating_move(&mut self, ctx: &egui::Context) {
-        // Fullscreen with only the image hides the bars that turn it on: it
-        // shows there by its own setting.
-        let shown = if self.image_only() {
-            self.lib.settings.image_only_floating
-        } else {
-            self.move_float
-        };
-        if !shown || self.grid {
+        // Also in fullscreen with only the image: turned on and off from the
+        // bottom bar (or its ×) as anywhere else.
+        if !self.move_float || self.grid {
             return;
         }
         let Some(current) = self.current.clone() else {
@@ -9326,12 +9320,7 @@ impl Viewer {
         self.current.clone().into_iter().collect()
     }
     fn floating_delete(&mut self, ctx: &egui::Context) {
-        let shown = if self.image_only() {
-            self.lib.settings.image_only_floating
-        } else {
-            self.delete_float
-        };
-        if !shown {
+        if !self.delete_float {
             return;
         }
         let s = self.lib.settings.clone();
@@ -9928,13 +9917,6 @@ impl Viewer {
                     &mut s.fullscreen_image_only,
                     "Fullscreen shows only the image (no top bar, image number or notices)",
                 );
-                ui.add_enabled_ui(s.fullscreen_image_only, |ui| {
-                    h.check(
-                        ui,
-                        &mut s.image_only_floating,
-                        "…but keep the floating Move (marking) and Trash buttons",
-                    );
-                });
                 h.section(ui, "Title");
                 h.check(
                     ui,
