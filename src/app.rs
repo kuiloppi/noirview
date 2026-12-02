@@ -6997,6 +6997,13 @@ impl Viewer {
                 start.saturating_sub(step)
             };
             if to != start {
+                // A row at a time: deleted tiles stay marked until their row
+                // has left the screen (the marked page moves by a row, without
+                // the slide).
+                if step == columns && self.shift_ghost_rows(next, columns, to) {
+                    self.grid_start = to;
+                    return;
+                }
                 self.grid_ghosts = None;
                 let moved = (to as f32 - start as f32) / columns as f32;
                 self.move_grid_scroll += moved * self.grid_row_height;
@@ -7044,6 +7051,54 @@ impl Viewer {
         } else {
             self.grid_start = self.grid_start.saturating_sub(count);
         }
+    }
+    /// The marked page of the scrolling grid a row further: the row that
+    /// leaves goes, the next row of the list comes. False when nothing marked
+    /// is left on screen (the grid then scrolls as usual).
+    fn shift_ghost_rows(&mut self, next: bool, columns: usize, to: usize) -> bool {
+        let Some(mut g) = self
+            .grid_ghosts
+            .take()
+            .filter(|g| g.start == self.grid_start && g.page.len() > columns)
+        else {
+            return false;
+        };
+        let live = |p: &&PathBuf| !g.deleted.contains(*p);
+        let page = if next {
+            // After the last image on screen that is still in the list.
+            let from = g
+                .page
+                .iter()
+                .rev()
+                .find(live)
+                .and_then(|p| self.visible.position_of_path(p))
+                .map_or(to + g.page.len() - columns, |at| at + 1);
+            let mut page = g.page[columns..].to_vec();
+            page.extend(self.visible.page(from, columns));
+            page
+        } else {
+            let Some(first) = g
+                .page
+                .iter()
+                .find(live)
+                .and_then(|p| self.visible.position_of_path(p))
+                .filter(|at| *at >= columns)
+            else {
+                return false;
+            };
+            let mut page = self.visible.page(first - columns, columns);
+            page.extend_from_slice(&g.page[..g.page.len() - columns]);
+            page
+        };
+        g.deleted.retain(|p| page.contains(p));
+        if g.deleted.is_empty() {
+            return false;
+        }
+        g.textures.retain(|p, _| page.contains(p));
+        g.page = page;
+        g.start = to;
+        self.grid_ghosts = Some(g);
+        true
     }
     fn set_grid_count(&mut self, count: usize) {
         let count = count.clamp(1, crate::grid_layout::MAX_COUNT);
@@ -14975,6 +15030,27 @@ mod tests {
         v.grid_page(true);
         assert!(v.grid_ghosts.is_none());
         assert_eq!(v.grid_start, 3);
+        // A row at a time: the marked tile stays until its row leaves.
+        v.lib.settings.grid_scroll_row = true;
+        v.lib.settings.thumbnail_count = 6;
+        v.grid_start = 0;
+        v.visible = paths.clone().into();
+        v.remove_from_view(std::slice::from_ref(&paths[4]));
+        v.visible = paths
+            .iter()
+            .filter(|p| *p != &paths[4])
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        v.grid_page(true);
+        let g = v.grid_ghosts.as_ref().expect("its row is still on screen");
+        assert_eq!(v.grid_start, 3);
+        assert_eq!(g.page[..3], paths[3..6]);
+        assert!(g.deleted.contains(&paths[4]));
+        // The next row follows the last image still in the list (06, 07, 08).
+        assert_eq!(g.page[3..], paths[6..9]);
+        v.grid_page(true);
+        assert!(v.grid_ghosts.is_none(), "its row has left the screen");
     }
     #[test]
     fn deleted_tiles_stay_until_the_page_changes_and_next_page_skips_nothing() {

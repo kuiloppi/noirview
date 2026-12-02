@@ -93,10 +93,13 @@ impl ViewBuild {
                     }
                     self.nav.cycle = previous.cycle;
                     self.nav.history_limit = previous.history_limit;
+                    self.nav.files = self.visible.files().clone();
                     if self.reset {
                         if let Some(p) = &self.preferred {
                             self.nav.history.push_back(p.clone());
-                            self.nav.seen.insert(p.clone(), previous.cycle);
+                            if let Some(place) = self.visible.files().index_of(p) {
+                                self.nav.seen.insert(place as u32, previous.cycle);
+                            }
                         }
                         self.phase = Phase::Pool;
                     } else {
@@ -127,8 +130,10 @@ impl ViewBuild {
                     self.nav.remaining.push(self.cursor);
                     self.nav.slots.push(self.cursor);
                     if !self.reset {
-                        if let Some(cycle) = previous.seen.get(p) {
-                            self.nav.seen.insert(p.clone(), *cycle);
+                        if let (Some(cycle), Some(place)) =
+                            (previous.seen_cycle(p), self.visible.place_at(self.cursor))
+                        {
+                            self.nav.seen.insert(place, cycle);
                         }
                     }
                     self.cursor += 1;
@@ -139,8 +144,8 @@ impl ViewBuild {
                 }
             }
             Phase::Seen => {
-                if let Some(p) = self.visible.path_ref(self.cursor) {
-                    if self.nav.seen.get(p) == Some(&self.nav.cycle) {
+                if let Some(place) = self.visible.place_at(self.cursor) {
+                    if self.nav.seen.get(&place) == Some(&self.nav.cycle) {
                         self.nav.remove_candidate(self.cursor);
                     }
                     self.cursor += 1;
@@ -267,11 +272,56 @@ mod tests {
         assert_eq!(built.nav.future_order, nav.future_order);
         assert!(built.nav.future.is_empty() && built.nav.past.is_empty());
         assert_eq!(built.nav.cursor, nav.cursor);
-        assert_eq!(built.nav.seen, nav.seen);
+        assert_eq!(built.nav.seen_paths(), nav.seen_paths());
         assert_eq!(built.nav.remaining, nav.remaining);
         assert_eq!(built.nav.slots, nav.slots);
         assert_eq!(built.nav.remaining_len, nav.remaining_len);
         assert_eq!(built.current, current);
+    }
+    #[test]
+    fn a_replaced_list_keeps_history_and_seen_marks_of_surviving_images() {
+        let paths: Vec<PathBuf> = (0..50).map(|n| format!("{n:02}.jpg").into()).collect();
+        let visible: VisibleFiles = paths.clone().into();
+        let mut nav = Navigator::default();
+        nav.reset(&visible, Some(&paths[0]));
+        let mut current = Some(paths[0].clone());
+        for _ in 0..10 {
+            current = nav.next(&visible, current.as_deref(), Order::Shuffle);
+        }
+        let seen_before = nav.seen_paths();
+        assert_eq!(seen_before.len(), 11);
+        // Two shown images go, a new one comes: another list.
+        let gone: Vec<PathBuf> = seen_before.keys().take(2).cloned().collect();
+        let mut edited: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !gone.contains(p))
+            .cloned()
+            .collect();
+        edited.push("99.jpg".into());
+        let built = run(
+            ViewBuild::new(Filter::default(), false, current.clone(), None),
+            &edited,
+            &Photos::default(),
+            &nav,
+        );
+        let seen_after = built.nav.seen_paths();
+        assert_eq!(seen_after.len(), 9);
+        for (path, cycle) in &seen_before {
+            if gone.contains(path) {
+                assert!(!seen_after.contains_key(path));
+            } else {
+                assert_eq!(seen_after.get(path), Some(cycle));
+            }
+        }
+        assert!(built
+            .nav
+            .history
+            .iter()
+            .all(|p| !gone.contains(p) && edited.contains(p)));
+        assert_eq!(
+            built.nav.history.len(),
+            nav.history.iter().filter(|p| !gone.contains(p)).count()
+        );
     }
     #[test]
     fn cancelled_filter_can_be_replaced_without_publishing_partial_or_stale_rows() {

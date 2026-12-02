@@ -1645,6 +1645,15 @@ impl VisibleFiles {
     pub(crate) fn files(&self) -> &Files {
         &self.files
     }
+    /// The list place shown at a display position.
+    pub(crate) fn place_at(&self, position: usize) -> Option<u32> {
+        self.order.get(position).copied()
+    }
+    /// Whether the list place is shown.
+    #[cfg(test)]
+    pub(crate) fn shows_place(&self, place: u32) -> bool {
+        self.place.get(place as usize).is_some_and(|p| *p != HIDDEN)
+    }
     /// The path at a display position, borrowed (no copy).
     pub(crate) fn path_ref(&self, position: usize) -> Option<&PathBuf> {
         self.order.get(position).map(|i| &self.files[*i as usize])
@@ -1709,7 +1718,10 @@ pub struct Navigator {
     history: VecDeque<PathBuf>,
     history_limit: Option<usize>,
     cursor: usize,
-    seen: HashMap<PathBuf, u64>,
+    /// Shuffle rounds the images were shown in, by place in `files`.
+    seen: HashMap<u32, u64>,
+    /// The list `seen` numbers refer to.
+    files: Files,
     cycle: u64,
     remaining: Vec<usize>,
     remaining_len: usize,
@@ -1758,18 +1770,54 @@ impl Navigator {
         self.past.clear();
         self.future_order = None;
         self.backward = false;
+        self.files = files.files().clone();
         if let Some(p) = path {
             self.history.push_back(p.into());
-            self.seen.insert(p.into(), self.cycle);
+            if let Some(place) = files.files().index_of(p) {
+                self.seen.insert(place as u32, self.cycle);
+            }
         }
         self.rebuild_pool(files);
     }
+    /// `seen` numbered for `files`' list (translated by path when the list
+    /// was replaced; images no longer there are dropped).
+    fn rekey(&mut self, files: &VisibleFiles) {
+        if self.files.same(files.files()) {
+            return;
+        }
+        let old = std::mem::take(&mut self.seen);
+        let new = files.files();
+        self.seen = old
+            .into_iter()
+            .filter_map(|(place, cycle)| {
+                let path = self.files.get(place as usize)?;
+                Some((new.index_of(path)? as u32, cycle))
+            })
+            .collect();
+        self.files = new.clone();
+    }
+    /// The Shuffle round `path` was shown in.
+    pub(crate) fn seen_cycle(&self, path: &Path) -> Option<u64> {
+        let place = self.files.index_of(path)?;
+        self.seen.get(&(place as u32)).copied()
+    }
+    /// `seen` by path (tests compare navigators over different lists).
+    #[cfg(test)]
+    pub(crate) fn seen_paths(&self) -> HashMap<PathBuf, u64> {
+        self.seen
+            .iter()
+            .filter_map(|(place, cycle)| Some((self.files.get(*place as usize)?.clone(), *cycle)))
+            .collect()
+    }
     fn rebuild_pool(&mut self, files: &VisibleFiles) {
+        self.rekey(files);
         self.remaining = (0..files.len()).collect();
         self.slots = (0..files.len()).collect();
         self.remaining_len = files.len();
-        for (i, p) in (0..files.len()).filter_map(|i| files.path_at(i).map(|p| (i, p))) {
-            if self.seen.get(&p) == Some(&self.cycle) {
+        for i in 0..files.len() {
+            let shown =
+                files.place_at(i).and_then(|place| self.seen.get(&place)) == Some(&self.cycle);
+            if shown {
                 self.remove_candidate(i);
             }
         }
@@ -1785,14 +1833,11 @@ impl Navigator {
         }
     }
     fn mark_seen(&mut self, files: &VisibleFiles, index: usize) {
-        let Some(path) = files.path_at(index) else {
+        self.rekey(files);
+        let Some(place) = files.place_at(index) else {
             return;
         };
-        if let Some(cycle) = self.seen.get_mut(&path) {
-            *cycle = self.cycle;
-        } else {
-            self.seen.insert(path, self.cycle);
-        }
+        self.seen.insert(place, self.cycle);
         self.remove_candidate(index);
     }
     #[cfg(test)]
@@ -1808,7 +1853,8 @@ impl Navigator {
             .count();
         self.history.retain(|p| files.position_of_path(p).is_some());
         self.cursor = before.saturating_sub(1);
-        self.seen.retain(|p, _| files.position_of_path(p).is_some());
+        self.rekey(files);
+        self.seen.retain(|place, _| files.shows_place(*place));
         self.rebuild_pool(files);
     }
     /// An image shown without browsing (Go to, the grid's big image,
@@ -1837,7 +1883,7 @@ impl Navigator {
         self.seen
             .iter()
             .filter(|(_, cycle)| **cycle == self.cycle)
-            .map(|(p, _)| p.clone())
+            .filter_map(|(place, _)| self.files.get(*place as usize).cloned())
             .collect()
     }
     /// Browsing goes on from a saved place: `seen` were already shown in
@@ -1850,8 +1896,11 @@ impl Navigator {
         self.past.clear();
         self.backward = false;
         self.seen.clear();
+        self.files = files.files().clone();
         for p in seen.iter().filter(|p| files.position_of_path(p).is_some()) {
-            self.seen.insert(p.clone(), self.cycle);
+            if let Some(place) = files.files().index_of(p) {
+                self.seen.insert(place as u32, self.cycle);
+            }
         }
         self.rebuild_pool(files);
         self.jump(files, current);
