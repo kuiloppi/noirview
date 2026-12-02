@@ -49,6 +49,10 @@ const REASON_CLOSE: u32 = 0x8000_0000;
 const OPEN_WAIT: Duration = Duration::from_secs(120);
 /// How often the journal is read for live changes.
 const LIVE_POLL: Duration = Duration::from_secs(2);
+/// How often a folder that lost the journal asks the service again.
+const LOST_RETRY: Duration = Duration::from_secs(10);
+const LIVE_LOST: &str = "Live changes from the change journal unavailable";
+const JOURNAL_LOST: &str = "Change journal unavailable";
 /// While idle, the position follows the journal this far behind.
 const LAG: Duration = Duration::from_secs(60);
 
@@ -84,6 +88,11 @@ pub struct HybridSource {
     #[allow(clippy::type_complexity)]
     live_files: HashMap<PathBuf, (usize, bool, bool, Instant, Instant)>,
     open_wait: Duration,
+    /// Folders that lost the journal (the service stopped or was being
+    /// updated): asked again every `lost_retry`; once it answers, a catch-up
+    /// from the stored position makes them live again.
+    lost: HashMap<usize, Instant>,
+    lost_retry: Duration,
     live_polled: Option<Instant>,
     live_poll: Duration,
     settle: Duration,
@@ -112,6 +121,12 @@ impl HybridSource {
             warnings,
             live: HashMap::new(),
             live_files: HashMap::new(),
+            lost: HashMap::new(),
+            lost_retry: if cfg!(test) {
+                Duration::from_millis(50)
+            } else {
+                LOST_RETRY
+            },
             live_polled: None,
             live_poll: if cfg!(test) {
                 Duration::from_millis(20)
@@ -265,6 +280,36 @@ impl HybridSource {
             journal: 1,
         }))
     }
+    /// Folders that lost the journal: when the service answers again, a
+    /// catch-up reads what changed meanwhile and makes them live again.
+    fn retry_lost(&mut self, out: &mut Vec<Change>) {
+        let due: Vec<usize> = self
+            .lost
+            .iter()
+            .filter(|(_, at)| at.elapsed() >= self.lost_retry)
+            .map(|(root, _)| *root)
+            .collect();
+        for root in due {
+            let volume = self
+                .folders
+                .get(root)
+                .and_then(|folder| volume_of(&folder.path.to_string_lossy()));
+            let Some(volume) = volume else {
+                self.lost.remove(&root);
+                continue;
+            };
+            if self.client.journal(&volume).is_ok() {
+                self.lost.remove(&root);
+                out.push(Change::Rescan { root });
+            } else {
+                self.lost.insert(root, Instant::now());
+            }
+        }
+        if self.lost.is_empty() {
+            self.warnings
+                .retain(|w| !w.starts_with(LIVE_LOST) && !w.starts_with(JOURNAL_LOST));
+        }
+    }
     /// Live changes from the journal (polled every `live_poll`), handed over
     /// once they have settled like the folder events. A folder that cannot
     /// be read this way goes back to the folder events.
@@ -276,6 +321,7 @@ impl HybridSource {
             return;
         }
         self.live_polled = Some(Instant::now());
+        self.retry_lost(out);
         for (root, (volume, journal_id, from)) in self.live.clone() {
             let Some(folder) = self.folders.get(root).cloned() else {
                 continue;
@@ -303,8 +349,9 @@ impl HybridSource {
                 }
                 Err(e) => {
                     self.live.remove(&root);
+                    self.lost.insert(root, Instant::now());
                     let warning = format!(
-                        "Live changes from the change journal unavailable ({e:#}); file events are used"
+                        "{LIVE_LOST} ({e:#}); file events are used until the service answers again"
                     );
                     if !self.warnings.contains(&warning) {
                         self.warnings.push(warning);
@@ -382,8 +429,10 @@ impl ChangeSource for HybridSource {
             // Recreated or wrapped journal: everything is checked once.
             Ok(None) => self.by_folders(root, folder, true, state, out, Some(&volume)),
             Err(e) => {
-                let warning =
-                    format!("Change journal unavailable ({e:#}); folders are listed instead");
+                self.lost.insert(root, Instant::now());
+                let warning = format!(
+                    "{JOURNAL_LOST} ({e:#}); folders are listed until the service answers again"
+                );
                 if !self.warnings.contains(&warning) {
                     self.warnings.push(warning);
                 }
@@ -407,7 +456,8 @@ impl ChangeSource for HybridSource {
         out
     }
     fn wait(&self, timeout: Duration) {
-        let timeout = if self.live.is_empty() && self.live_files.is_empty() {
+        let timeout = if self.live.is_empty() && self.live_files.is_empty() && self.lost.is_empty()
+        {
             timeout
         } else {
             timeout.min(self.live_poll)
@@ -629,6 +679,22 @@ mod tests {
             .iter()
             .any(|w| w.contains("Live changes from the change journal unavailable")));
         assert!(source.live.is_empty());
+        // The service answers again (an update finished): a catch-up makes
+        // the folder live again and the warning goes.
+        fake.inner.lock().unwrap().down = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "the journal never came back");
+            if source.take_live().contains(&Change::Rescan { root: 0 }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(source.warnings().is_empty());
+        source
+            .catch_up(0, &folder, false, &state, &mut vec![])
+            .unwrap();
+        assert!(source.live.contains_key(&0));
     }
     /// The journal logic on a drive-letter path, with the folder listing
     /// replaced by the fake's answers (works on every platform).
