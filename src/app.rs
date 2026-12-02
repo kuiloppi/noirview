@@ -897,8 +897,11 @@ struct WatchState {
     requested: bool,
     /// The owner lock; None while waiting or when another window keeps it.
     lock: Option<std::fs::File>,
-    /// Another open NoirView keeps the watcher.
+    /// Another open NoirView, or a background process still finishing,
+    /// keeps the watcher (the take-over keeps trying).
     refused: bool,
+    /// Set when NoirView closes: the take-over stops trying.
+    give_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<crate::watch::Handle>,
     cache: Option<std::sync::Arc<crate::thumbnail_cache::ThumbnailCache>>,
     /// The configuration last written for the background process.
@@ -11436,9 +11439,21 @@ impl Viewer {
                         ui.colored_label(RED, warning);
                     }
                 } else if self.watch.refused {
+                    // The background process writes its status while it runs.
+                    let background = crate::watch::control::dir()
+                        .and_then(|d| crate::watch::control::read_status(&d))
+                        .is_some_and(|st| {
+                            st.owner == "background"
+                                && st.state != "stopped"
+                                && crate::watch::source::now_secs().saturating_sub(st.updated) < 60
+                        });
                     ui.colored_label(
                         RED,
-                        "Another open NoirView window is watching folders; close it to watch here.",
+                        if background {
+                            "The background watcher is still finishing its work; watching moves here as soon as it stops."
+                        } else {
+                            "Another open NoirView window is watching folders; watching moves here when it closes."
+                        },
                     );
                 } else if s.watch_folders && !s.watched_folders.is_empty() {
                     h.note(
@@ -13117,8 +13132,24 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             // its folder, and two writers must never share the caches.
             self.watch.requested = true;
             let (tx, ctx, dir) = (self.tx.clone(), ctx.clone(), dir.clone());
+            let give_up = self.watch.give_up.clone();
             std::thread::spawn(move || {
-                let lock = control::take_over(&dir, Duration::from_secs(15));
+                let mut lock = control::take_over(&dir, Duration::from_secs(15));
+                if lock.is_none() {
+                    // Shown as waiting; a background process may need longer
+                    // to finish its work, another window keeps it until it
+                    // closes: keep asking.
+                    let _ = tx.send(Event::WatchOwner(None));
+                    ctx.request_repaint();
+                    while lock.is_none() {
+                        if give_up.load(std::sync::atomic::Ordering::Relaxed) {
+                            control::clear_stop(&dir);
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_secs(2));
+                        lock = control::take_over(&dir, Duration::from_secs(3));
+                    }
+                }
                 let _ = tx.send(Event::WatchOwner(lock));
                 ctx.request_repaint();
             });
@@ -13374,6 +13405,15 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
     fn hand_watcher_to_background(&mut self) -> impl FnOnce() + Send + 'static {
         let handle = self.watch.handle.take();
         let lock = self.watch.lock.take();
+        // A take-over still waiting stops asking the owner to stop.
+        self.watch
+            .give_up
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if lock.is_none() && self.watch.refused {
+            if let Some(dir) = crate::watch::control::dir() {
+                crate::watch::control::clear_stop(&dir);
+            }
+        }
         let s = &self.lib.settings;
         let start = s.watch_folders && s.watch_background && !s.watched_folders.is_empty();
         let exe = std::env::current_exe().ok();
