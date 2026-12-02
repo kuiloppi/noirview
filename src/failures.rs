@@ -60,6 +60,10 @@ static LOG: Mutex<Log> = Mutex::new(Log {
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 pub fn record(what: What, path: &Path, reason: impl std::fmt::Display) {
+    let reason = reason.to_string();
+    if gone(path, &reason) {
+        return;
+    }
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log
         .seen
@@ -73,10 +77,18 @@ pub fn record(what: What, path: &Path, reason: impl std::fmt::Display) {
     log.recent.push_front(Failure {
         what,
         path: path.to_path_buf(),
-        reason: clean_reason(&reason.to_string()),
+        reason: clean_reason(&reason),
     });
     log.recent.truncate(RECENT);
     SERIAL.fetch_add(1, Ordering::Relaxed);
+}
+/// A file moved, renamed or deleted while it was being read (by NoirView's
+/// own Move, for example) is not unreadable.
+fn gone(path: &Path, reason: &str) -> bool {
+    let missing = ["os error 2)", "os error 3)", "No such file or directory"]
+        .iter()
+        .any(|cause| reason.contains(cause));
+    missing && !path.exists()
 }
 /// One line, each part once: decoders repeat their cause after a newline
 /// ("Format error …: I/O errors X\n: I/O errors X").
@@ -198,6 +210,15 @@ mod tests {
             "still bad"
         );
         assert_eq!(describe([0, 2, 0, 1]), "2 thumbnails, 1 keywords");
+        // Moved away while it was read: not an unreadable image.
+        let moved = Path::new("failures-test/moved.png");
+        record(
+            What::Image,
+            moved,
+            "The system cannot find the file specified. (os error 2)",
+        );
+        let (_, recent) = snapshot();
+        assert!(!recent.iter().any(|f| f.path == moved));
         // Read after all: it leaves the list.
         resolved(b, What::Keywords);
         let (_, recent) = snapshot();

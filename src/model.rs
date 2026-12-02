@@ -516,6 +516,14 @@ pub struct Settings {
     /// The floating Move button (single image view): its place and colour.
     pub move_pos: Option<[f32; 2]>,
     pub move_color: [u8; 4],
+    /// The image's place (`23 / 41`) above the floating Move button: text
+    /// size, gap to the button and opacity.
+    pub move_counter: bool,
+    pub move_counter_size: f32,
+    pub move_counter_gap: f32,
+    pub move_counter_opacity: f32,
+    /// While marking, the button is grey on a marked image.
+    pub move_marked_grey: bool,
     /// The marked images' Move grid (a grid of only them): its own page
     /// size and rounding, or one page going on downwards; the big image
     /// browses the marked images.
@@ -768,6 +776,11 @@ impl Default for Settings {
             active_profile: String::new(),
             move_pos: None,
             move_color: [38, 84, 150, 235],
+            move_counter: false,
+            move_counter_size: 16.,
+            move_counter_gap: 6.,
+            move_counter_opacity: 0.8,
+            move_marked_grey: false,
             move_grid_count: 12,
             move_grid_round_full: true,
             move_grid_all: false,

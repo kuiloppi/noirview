@@ -189,6 +189,11 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "close_angle",
         "close_size",
         "move_color",
+        "move_counter",
+        "move_counter_size",
+        "move_counter_gap",
+        "move_counter_opacity",
+        "move_marked_grey",
     ],
     &[
         "confirm_delete",
@@ -9472,9 +9477,41 @@ impl Viewer {
                     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (c[3] as f32 * opacity) as u8)
                 };
                 let marked = self.marked.contains(&current);
-                // Marking: a ring in the marking colour, full when marked.
-                ui.painter()
-                    .circle_filled(center, radius, color(s.move_color));
+                // Marking: a ring in the marking colour, full when marked
+                // (and a grey button, if chosen).
+                let fill = if self.marking && marked && s.move_marked_grey {
+                    [96, 98, 104, s.move_color[3]]
+                } else {
+                    s.move_color
+                };
+                ui.painter().circle_filled(center, radius, color(fill));
+                // The image's place above the button.
+                if s.move_counter {
+                    if let Some(at) = self.visible.position(&current) {
+                        let size = s.move_counter_size;
+                        let alpha = (255. * s.move_counter_opacity * opacity) as u8;
+                        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            Id::new("floating_move_counter"),
+                        ));
+                        let anchor = center - Vec2::new(0., radius + s.move_counter_gap);
+                        let text = format!("{} / {}", at + 1, self.visible.len());
+                        let galley = painter.layout_no_wrap(
+                            text,
+                            egui::FontId::proportional(size),
+                            Color32::from_white_alpha(alpha),
+                        );
+                        let rect = egui::Align2::CENTER_BOTTOM
+                            .anchor_size(anchor, galley.size())
+                            .expand2(Vec2::new(size * 0.35, size * 0.1));
+                        painter.rect_filled(
+                            rect,
+                            size * 0.3,
+                            Color32::from_black_alpha((alpha as f32 * 0.55) as u8),
+                        );
+                        painter.galley(rect.center() - galley.size() / 2., galley, Color32::WHITE);
+                    }
+                }
                 let ring = if self.marking {
                     Stroke::new(
                         if marked { 4.0_f32 } else { 2. },
@@ -10989,6 +11026,31 @@ impl Viewer {
                         s.move_color = color.to_srgba_unmultiplied();
                     }
                 });
+                h.check(
+                    ui,
+                    &mut s.move_marked_grey,
+                    "While marking, grey button on a marked image",
+                );
+                h.check(
+                    ui,
+                    &mut s.move_counter,
+                    "Show the image's place (23 / 41) above the button",
+                );
+                if s.move_counter {
+                    h.slider(
+                        ui,
+                        &mut s.move_counter_size,
+                        9.0..=40.0,
+                        "Place text size (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.move_counter_gap,
+                        0.0..=60.0,
+                        "Place gap to the button (px)",
+                    );
+                    h.slider(ui, &mut s.move_counter_opacity, 0.1..=1.0, "Place opacity");
+                }
             }
             4 => {
                 h.section(ui, "Recycle Bin");
