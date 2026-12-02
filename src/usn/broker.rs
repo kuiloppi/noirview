@@ -710,6 +710,48 @@ pub mod service {
             .join(protocol::EXE)
     }
 
+    /// Copies the new program over the installed one. The old service's
+    /// process can keep its file open for a moment after it reports
+    /// stopped: the copy is tried again for a while, then the old file is
+    /// renamed aside (a running program may be renamed, not overwritten)
+    /// and removed at the next install.
+    fn replace_exe(source: &Path, target: &Path) -> Result<(), String> {
+        const IN_USE: i32 = 32;
+        if let Some(dir) = target.parent() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("noirview-usn.old-") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match std::fs::copy(source, target) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.raw_os_error() == Some(IN_USE) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(e) if e.raw_os_error() == Some(IN_USE) => {
+                    let aside = target
+                        .with_file_name(format!("noirview-usn.old-{}.exe", std::process::id()));
+                    std::fs::rename(target, &aside)
+                        .map_err(|r| format!("{}: {e}; moving it aside: {r}", target.display()))?;
+                    log(&format!(
+                        "the old program was still in use: moved aside to {}",
+                        aside.display()
+                    ));
+                    return std::fs::copy(source, target)
+                        .map(|_| ())
+                        .map_err(|e| format!("{}: {e}", target.display()));
+                }
+                Err(e) => return Err(format!("{}: {e}", target.display())),
+            }
+        }
+    }
+
     fn stop_and_delete(manager: &ServiceManager) -> windows_service::Result<bool> {
         let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
         let service = match manager.open_service(protocol::SERVICE, access) {
@@ -753,7 +795,7 @@ pub mod service {
             .map_err(|e| format!("{}: {e}", target.display()))?;
         let source = std::env::current_exe().map_err(|e| e.to_string())?;
         if source != target {
-            std::fs::copy(&source, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+            replace_exe(&source, &target)?;
         }
         let info = ServiceInfo {
             name: protocol::SERVICE.into(),
