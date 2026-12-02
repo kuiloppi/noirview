@@ -720,8 +720,9 @@ mod tests {
                         ..Default::default()
                     };
                     let mut build = crate::model::ViewBuild::new(filter, true, None, None);
-                    while !build.step(&files, &photos, &Default::default()) {}
-                    let expected: Vec<PathBuf> = build.finish().visible.to_vec();
+                    let shared: crate::model::Files = files.clone().into();
+                    while !build.step(&shared, &photos, &Default::default()) {}
+                    let expected: Vec<PathBuf> = build.finish().visible.all();
                     let sets: Vec<ImageSet> = wanted
                         .iter()
                         .map(|tag| scope.set_of_ids(&catalog.ids_with_keyword(tag).unwrap()))

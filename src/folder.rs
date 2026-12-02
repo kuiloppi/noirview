@@ -46,14 +46,13 @@ pub struct Progress {
 }
 #[derive(Debug)]
 pub struct FileSnapshot {
-    pub paths: Vec<PathBuf>,
-    pub members: HashSet<PathBuf>,
+    /// The folder's images, each path once, indexed on this worker.
+    pub files: model::Files,
 }
 impl FileSnapshot {
     fn new(paths: &[PathBuf]) -> Self {
         Self {
-            paths: paths.to_vec(),
-            members: paths.iter().cloned().collect(),
+            files: paths.to_vec().into(),
         }
     }
 }
@@ -829,13 +828,13 @@ fn flush(
 /// Apply only results from the active scope and current image revision.
 pub fn apply_keywords(
     lib: &mut Library,
-    paths: &HashSet<PathBuf>,
+    paths: &impl model::Members,
     loader: &FolderLoader,
     entries: Vec<Keywords>,
 ) -> bool {
     let mut changed = false;
     for item in entries {
-        if !paths.contains(&item.path) || !loader.accepts(&item) {
+        if !paths.has(&item.path) || !loader.accepts(&item) {
             continue;
         }
         changed |= lib.learn_tags(&item.tags);
@@ -1379,7 +1378,7 @@ mod tests {
         let mut tags = HashMap::new();
         loop {
             match next_update(&loader, Duration::from_secs(12)) {
-                Update::Files(rows) => files = rows.paths,
+                Update::Files(rows) => files = rows.files.to_vec(),
                 Update::Keywords(rows) => {
                     for row in rows {
                         if loader.accepts(&row) {
@@ -1512,7 +1511,7 @@ mod tests {
             );
         });
         let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(first,Update::Files(ref paths) if paths.paths.len()==5000));
+        assert!(matches!(first,Update::Files(ref paths) if paths.files.len()==5000));
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!rx.try_iter().any(|u| matches!(u, Update::Keywords(_))));
         active.store(false, Ordering::Relaxed);
@@ -1659,7 +1658,7 @@ mod tests {
         loop {
             match loader.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
                 Update::Files(paths) => {
-                    assert_eq!(paths.paths, vec![second.path().join("new.bmp")])
+                    assert_eq!(paths.files.to_vec(), vec![second.path().join("new.bmp")])
                 }
                 Update::Keywords(rows) => {
                     assert!(rows.iter().all(|r| r.path.starts_with(second.path())))
@@ -1731,7 +1730,7 @@ mod tests {
             loop {
                 assert!(Instant::now() < deadline, "list never became {want:?}");
                 if let Ok(Update::Files(files)) = loader.rx.recv_timeout(Duration::from_secs(8)) {
-                    let mut got = files.paths.clone();
+                    let mut got = files.files.to_vec();
                     got.sort();
                     if got == want {
                         return;
@@ -1775,7 +1774,7 @@ mod tests {
                 "the moved folder's images never arrived"
             );
             if let Ok(Update::Files(files)) = loader.rx.recv_timeout(Duration::from_secs(8)) {
-                if files.paths.len() == 3 {
+                if files.files.len() == 3 {
                     break;
                 }
             }

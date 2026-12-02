@@ -1477,32 +1477,223 @@ impl Filter {
         tags && (!self.favorite || m.favorite) && (!self.elite || m.elite)
     }
 }
-/// Built when the visible result changes. Position lookup never scans paths.
-#[derive(Default)]
-pub struct VisibleFiles {
+/// The open folder's images, each path held once and shared (a cheap
+/// clone): in the list's order, with an index by path for membership and
+/// lookups. Editing a shared list copies it first (`Arc::make_mut`).
+#[derive(Clone, Default)]
+pub struct Files(std::sync::Arc<FilesInner>);
+#[derive(Clone, Default)]
+struct FilesInner {
     paths: Vec<PathBuf>,
-    positions: HashMap<PathBuf, usize>,
+    /// Places in `paths`, ordered by path.
+    by_path: Vec<u32>,
 }
-impl From<Vec<PathBuf>> for VisibleFiles {
-    fn from(paths: Vec<PathBuf>) -> Self {
-        let positions = paths
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, p)| (p, i))
-            .collect();
-        Self { paths, positions }
+impl FilesInner {
+    fn index(&mut self) {
+        let paths = &self.paths;
+        let mut by_path: Vec<u32> = (0..paths.len() as u32).collect();
+        by_path.sort_unstable_by(|a, b| paths[*a as usize].cmp(&paths[*b as usize]));
+        self.by_path = by_path;
+    }
+    /// Where `path` is (or would go) in `by_path`.
+    fn search(&self, path: &Path) -> Result<usize, usize> {
+        self.by_path
+            .binary_search_by(|i| self.paths[*i as usize].as_path().cmp(path))
     }
 }
-impl Deref for VisibleFiles {
+impl From<Vec<PathBuf>> for Files {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        let mut inner = FilesInner {
+            paths,
+            by_path: Vec::new(),
+        };
+        inner.index();
+        Self(std::sync::Arc::new(inner))
+    }
+}
+impl FromIterator<PathBuf> for Files {
+    fn from_iter<I: IntoIterator<Item = PathBuf>>(iter: I) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
+impl Deref for Files {
     type Target = [PathBuf];
     fn deref(&self) -> &Self::Target {
-        &self.paths
+        &self.0.paths
+    }
+}
+impl Files {
+    /// The place of `path` in the list.
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.0
+            .search(path)
+            .ok()
+            .map(|at| self.0.by_path[at] as usize)
+    }
+    pub fn contains(&self, path: &Path) -> bool {
+        self.0.search(path).is_ok()
+    }
+    /// Adds `path` at the end; false when it is there already.
+    pub fn push(&mut self, path: PathBuf) -> bool {
+        let Err(at) = self.0.search(&path) else {
+            return false;
+        };
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        inner.by_path.insert(at, inner.paths.len() as u32);
+        inner.paths.push(path);
+        true
+    }
+    /// Keeps the paths `keep` accepts, in order (the index is renumbered,
+    /// not sorted again).
+    pub fn retain(&mut self, mut keep: impl FnMut(&PathBuf) -> bool) {
+        let kept: Vec<bool> = self.0.paths.iter().map(&mut keep).collect();
+        if kept.iter().all(|k| *k) {
+            return;
+        }
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        let mut new_place = vec![u32::MAX; inner.paths.len()];
+        let mut next = 0;
+        for (i, k) in kept.iter().enumerate() {
+            if *k {
+                new_place[i] = next;
+                next += 1;
+            }
+        }
+        let mut at = 0;
+        inner.paths.retain(|_| {
+            at += 1;
+            kept[at - 1]
+        });
+        inner.by_path.retain_mut(|i| {
+            *i = new_place[*i as usize];
+            *i != u32::MAX
+        });
+    }
+    /// A new order of the same paths (a sort).
+    pub fn reorder(&mut self, sort: impl FnOnce(&mut Vec<PathBuf>)) {
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        sort(&mut inner.paths);
+        inner.index();
+    }
+    /// The same list (no copy was made since).
+    pub fn same(&self, other: &Files) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+/// Membership in the open folder's images.
+pub trait Members {
+    fn has(&self, path: &Path) -> bool;
+}
+impl Members for Files {
+    fn has(&self, path: &Path) -> bool {
+        self.contains(path)
+    }
+}
+impl Members for std::collections::HashSet<PathBuf> {
+    fn has(&self, path: &Path) -> bool {
+        self.contains(path)
+    }
+}
+impl std::fmt::Debug for Files {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Files({} images)", self.len())
+    }
+}
+impl<'a> IntoIterator for &'a Files {
+    type Item = &'a PathBuf;
+    type IntoIter = std::slice::Iter<'a, PathBuf>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+/// Built when the visible result changes: places in the shared list, so no
+/// path is copied. Position lookup never scans paths.
+#[derive(Default)]
+pub struct VisibleFiles {
+    files: Files,
+    /// Places in `files`, in display order.
+    order: Vec<u32>,
+    /// Display position of each place in `files`, or `HIDDEN`.
+    place: Vec<u32>,
+}
+const HIDDEN: u32 = u32::MAX;
+impl From<Vec<PathBuf>> for VisibleFiles {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        let files: Files = paths.into();
+        let mut visible = VisibleFiles::over(files.clone());
+        for i in 0..files.len() {
+            visible.push(i);
+        }
+        visible
     }
 }
 impl VisibleFiles {
-    pub fn position(&self, path: &Path) -> Option<usize> {
-        self.positions.get(path).copied()
+    /// An empty view over `files`, filled with `push`.
+    pub(crate) fn over(files: Files) -> Self {
+        let place = vec![HIDDEN; files.len()];
+        Self {
+            files,
+            order: Vec::new(),
+            place,
+        }
+    }
+    /// Shows the image at `index` in the list next.
+    pub(crate) fn push(&mut self, index: usize) {
+        self.place[index] = self.order.len() as u32;
+        self.order.push(index as u32);
+    }
+    pub(crate) fn files(&self) -> &Files {
+        &self.files
+    }
+    /// The path at a display position, borrowed (no copy).
+    pub(crate) fn path_ref(&self, position: usize) -> Option<&PathBuf> {
+        self.order.get(position).map(|i| &self.files[*i as usize])
+    }
+}
+/// The seam the compact `scope::View` replaces: the program
+/// reaches the shown images only through these, with the names `View` has.
+impl VisibleFiles {
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+    pub fn path_at(&self, position: usize) -> Option<PathBuf> {
+        self.order
+            .get(position)
+            .map(|i| self.files[*i as usize].clone())
+    }
+    pub fn position_of_path(&self, path: &Path) -> Option<usize> {
+        self.files
+            .index_of(path)
+            .and_then(|i| self.place.get(i))
+            .filter(|p| **p != HIDDEN)
+            .map(|p| *p as usize)
+    }
+    pub fn first(&self) -> Option<PathBuf> {
+        self.path_at(0)
+    }
+    pub fn last(&self) -> Option<PathBuf> {
+        self.len().checked_sub(1).and_then(|at| self.path_at(at))
+    }
+    /// Paths of one page, as the grid needs them.
+    pub fn page(&self, start: usize, count: usize) -> Vec<PathBuf> {
+        self.order
+            .iter()
+            .skip(start)
+            .take(count)
+            .map(|i| self.files[*i as usize].clone())
+            .collect()
+    }
+    /// All shown paths in order (a copy for a selection or a move).
+    pub fn all(&self) -> Vec<PathBuf> {
+        self.page(0, usize::MAX)
+    }
+    /// The shown paths (tests).
+    #[cfg(test)]
+    pub fn as_slice(&self) -> Vec<PathBuf> {
+        self.all()
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1577,8 +1768,8 @@ impl Navigator {
         self.remaining = (0..files.len()).collect();
         self.slots = (0..files.len()).collect();
         self.remaining_len = files.len();
-        for (i, p) in files.iter().enumerate() {
-            if self.seen.get(p) == Some(&self.cycle) {
+        for (i, p) in (0..files.len()).filter_map(|i| files.path_at(i).map(|p| (i, p))) {
+            if self.seen.get(&p) == Some(&self.cycle) {
                 self.remove_candidate(i);
             }
         }
@@ -1594,10 +1785,13 @@ impl Navigator {
         }
     }
     fn mark_seen(&mut self, files: &VisibleFiles, index: usize) {
-        if let Some(cycle) = self.seen.get_mut(&files[index]) {
+        let Some(path) = files.path_at(index) else {
+            return;
+        };
+        if let Some(cycle) = self.seen.get_mut(&path) {
             *cycle = self.cycle;
         } else {
-            self.seen.insert(files[index].clone(), self.cycle);
+            self.seen.insert(path, self.cycle);
         }
         self.remove_candidate(index);
     }
@@ -1610,11 +1804,11 @@ impl Navigator {
             .history
             .iter()
             .enumerate()
-            .filter(|(i, p)| *i <= old && files.position(p).is_some())
+            .filter(|(i, p)| *i <= old && files.position_of_path(p).is_some())
             .count();
-        self.history.retain(|p| files.position(p).is_some());
+        self.history.retain(|p| files.position_of_path(p).is_some());
         self.cursor = before.saturating_sub(1);
-        self.seen.retain(|p, _| files.position(p).is_some());
+        self.seen.retain(|p, _| files.position_of_path(p).is_some());
         self.rebuild_pool(files);
     }
     /// An image shown without browsing (Go to, the grid's big image,
@@ -1630,7 +1824,10 @@ impl Navigator {
         self.future.clear();
         self.past.clear();
         // (The shuffle pool covers the list once the view is built.)
-        if let Some(i) = files.position(path).filter(|i| *i < self.slots.len()) {
+        if let Some(i) = files
+            .position_of_path(path)
+            .filter(|i| *i < self.slots.len())
+        {
             self.mark_seen(files, i);
         }
         self.trim_history();
@@ -1653,7 +1850,7 @@ impl Navigator {
         self.past.clear();
         self.backward = false;
         self.seen.clear();
-        for p in seen.iter().filter(|p| files.position(p).is_some()) {
+        for p in seen.iter().filter(|p| files.position_of_path(p).is_some()) {
             self.seen.insert(p.clone(), self.cycle);
         }
         self.rebuild_pool(files);
@@ -1739,7 +1936,7 @@ impl Navigator {
         self.prepare_plan(files, order, true, 1, current);
         let index = self.past.pop_front()?;
         self.commit(files, order, index);
-        let p = files[index].clone();
+        let p = files.path_at(index)?;
         self.history.push_front(p.clone());
         self.trim_history();
         // The opposite plan was hypothetical before this new committed visit.
@@ -1764,7 +1961,7 @@ impl Navigator {
         self.prepare_plan(files, order, false, 1, current);
         let index = self.future.pop_front()?;
         self.commit(files, order, index);
-        let p = files[index].clone();
+        let p = files.path_at(index)?;
         self.history.push_back(p.clone());
         self.cursor = self.history.len() - 1;
         self.trim_history();
@@ -1807,7 +2004,7 @@ impl Navigator {
         let mut previous = boundary
             .map(PathBuf::as_path)
             .or(current)
-            .and_then(|p| files.position(p))
+            .and_then(|p| files.position_of_path(p))
             .unwrap_or(0);
         let mut pool = ShuffleLookahead {
             nav: self,
@@ -1914,7 +2111,7 @@ impl Navigator {
             self.future
                 .iter()
                 .take(forward.saturating_sub(next.len()))
-                .map(|&i| files[i].clone()),
+                .filter_map(|&i| files.path_at(i)),
         );
         let mut previous: Vec<_> = self
             .history
@@ -1928,7 +2125,7 @@ impl Navigator {
             self.past
                 .iter()
                 .take(backward.saturating_sub(previous.len()))
-                .map(|&i| files[i].clone()),
+                .filter_map(|&i| files.path_at(i)),
         );
         let (first, second) = if self.backward {
             (previous, next)
@@ -2083,6 +2280,33 @@ fn listing_key(path: &Path) -> std::ffi::OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_shared_list_keeps_its_index_through_edits_and_views_copy_no_path() {
+        let path = |n: usize| PathBuf::from(format!("/p/{n:02}.jpg"));
+        let mut files: Files = [3, 1, 2, 0].map(path).into_iter().collect();
+        assert_eq!(files.index_of(&path(2)), Some(2));
+        assert!(files.contains(&path(0)) && !files.contains(&path(9)));
+        // A view shares the list: an edit copies it, the view keeps its own.
+        let mut view = VisibleFiles::over(files.clone());
+        view.push(3);
+        view.push(1);
+        assert_eq!(view.all(), vec![path(0), path(1)]);
+        assert_eq!(view.position_of_path(&path(1)), Some(1));
+        assert_eq!(view.position_of_path(&path(3)), None);
+        assert!(files.push(path(5)));
+        assert!(!files.push(path(5)));
+        assert!(!files.same(view.files()));
+        assert_eq!(view.all(), vec![path(0), path(1)]);
+        files.retain(|p| p != &path(1) && p != &path(3));
+        assert_eq!(files.to_vec(), vec![path(2), path(0), path(5)]);
+        for (i, p) in files.iter().enumerate() {
+            assert_eq!(files.index_of(p), Some(i));
+        }
+        assert_eq!(files.index_of(&path(1)), None);
+        files.reorder(|paths| paths.sort());
+        assert_eq!(files.to_vec(), vec![path(0), path(2), path(5)]);
+        assert_eq!(files.index_of(&path(5)), Some(2));
+    }
     use std::collections::HashSet;
     #[test]
     fn a_scan_skips_unreadable_entries_below_the_folder_and_fails_on_the_folder() {
@@ -2272,31 +2496,37 @@ mod tests {
     fn directional_prefetch_reverses_wraps_and_deduplicates_without_navigating() {
         let files = numbered(40);
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
-        let expected = [1, 2, 3, 4, 5, 6, 7, 39, 38, 37].map(|i| files[i].clone());
+        nav.reset(&files, Some(&files.as_slice()[0]));
+        let expected = [1, 2, 3, 4, 5, 6, 7, 39, 38, 37].map(|i| files.as_slice()[i].clone());
         assert_eq!(
-            nav.prefetch(&files, Some(&files[0]), Order::Sequential, 7, 3),
+            nav.prefetch(&files, Some(&files.as_slice()[0]), Order::Sequential, 7, 3),
             expected
         );
         assert_eq!(nav.history.len(), 1);
         assert_eq!(nav.seen.len(), 1);
         let current = nav
-            .previous(&files, Some(&files[0]), Order::Sequential)
+            .previous(&files, Some(&files.as_slice()[0]), Order::Sequential)
             .unwrap();
-        let expected = [38, 37, 36, 35, 34, 33, 32, 0, 1, 2].map(|i| files[i].clone());
+        let expected = [38, 37, 36, 35, 34, 33, 32, 0, 1, 2].map(|i| files.as_slice()[i].clone());
         assert_eq!(
             nav.prefetch(&files, Some(&current), Order::Sequential, 7, 3),
             expected
         );
         assert_eq!(
             nav.next(&files, Some(&current), Order::Sequential),
-            Some(files[0].clone())
+            Some(files.as_slice()[0].clone())
         );
         let small = numbered(2);
-        nav.reset(&small, Some(&small[0]));
+        nav.reset(&small, Some(&small.as_slice()[0]));
         assert_eq!(
-            nav.prefetch(&small, Some(&small[0]), Order::Sequential, 32, 32),
-            vec![small[1].clone()]
+            nav.prefetch(
+                &small,
+                Some(&small.as_slice()[0]),
+                Order::Sequential,
+                32,
+                32
+            ),
+            vec![small.as_slice()[1].clone()]
         );
     }
     #[test]
@@ -2328,23 +2558,23 @@ mod tests {
         assert_eq!((loaded.prefetch_ahead, loaded.prefetch_behind), (0, 12));
         let files = numbered(100);
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
+        nav.reset(&files, Some(&files.as_slice()[0]));
         assert_eq!(
-            nav.prefetch(&files, Some(&files[0]), Order::Sequential, 7, 3)
+            nav.prefetch(&files, Some(&files.as_slice()[0]), Order::Sequential, 7, 3)
                 .len(),
             10
         );
         assert!(nav
-            .prefetch(&files, Some(&files[0]), Order::Sequential, 0, 0)
+            .prefetch(&files, Some(&files.as_slice()[0]), Order::Sequential, 0, 0)
             .is_empty());
         assert_eq!(
-            nav.prefetch(&files, Some(&files[0]), Order::Sequential, 0, 1),
-            vec![files[99].clone()]
+            nav.prefetch(&files, Some(&files.as_slice()[0]), Order::Sequential, 0, 1),
+            vec![files.as_slice()[99].clone()]
         );
         assert_eq!(
             nav.prefetch(
                 &files,
-                Some(&files[0]),
+                Some(&files.as_slice()[0]),
                 Order::Sequential,
                 usize::MAX,
                 usize::MAX
@@ -2381,7 +2611,7 @@ mod tests {
     fn random_lookahead_is_stable_and_committed_only_on_real_navigation() {
         let files = numbered(100);
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
+        nav.reset(&files, Some(&files.as_slice()[0]));
         let before = (
             nav.history.clone(),
             nav.seen.clone(),
@@ -2390,9 +2620,9 @@ mod tests {
             nav.remaining_len,
             nav.cycle,
         );
-        let first = nav.prefetch(&files, Some(&files[0]), Order::Random, 7, 3);
+        let first = nav.prefetch(&files, Some(&files.as_slice()[0]), Order::Random, 7, 3);
         assert_eq!(
-            nav.prefetch(&files, Some(&files[0]), Order::Random, 7, 3),
+            nav.prefetch(&files, Some(&files.as_slice()[0]), Order::Random, 7, 3),
             first
         );
         assert_eq!(
@@ -2406,20 +2636,22 @@ mod tests {
             ),
             before
         );
-        let planned = files[nav.future[0]].clone();
-        let current = nav.next(&files, Some(&files[0]), Order::Random).unwrap();
+        let planned = files.as_slice()[nav.future[0]].clone();
+        let current = nav
+            .next(&files, Some(&files.as_slice()[0]), Order::Random)
+            .unwrap();
         assert_eq!(current, planned);
         assert_eq!(nav.history.len(), 2);
         assert_eq!(
             nav.previous(&files, Some(&current), Order::Random),
-            Some(files[0].clone())
+            Some(files.as_slice()[0].clone())
         );
-        let preview = nav.prefetch(&files, Some(&files[0]), Order::Random, 2, 1);
-        if current != files[0] {
+        let preview = nav.prefetch(&files, Some(&files.as_slice()[0]), Order::Random, 2, 1);
+        if current != files.as_slice()[0] {
             assert!(preview.contains(&current));
         }
         assert_eq!(
-            nav.next(&files, Some(&files[0]), Order::Random),
+            nav.next(&files, Some(&files.as_slice()[0]), Order::Random),
             Some(current)
         );
     }
@@ -2428,9 +2660,9 @@ mod tests {
         for count in [1, 2, 5, 31] {
             let files = numbered(count);
             let mut nav = Navigator::default();
-            nav.reset(&files, Some(&files[0]));
+            nav.reset(&files, Some(&files.as_slice()[0]));
             let allocation = nav.remaining.as_ptr();
-            let mut current = files[0].clone();
+            let mut current = files.as_slice()[0].clone();
             let mut visited = HashSet::from([current.clone()]);
             for _ in 0..500 {
                 let cycle = nav.cycle;
@@ -2441,7 +2673,7 @@ mod tests {
                     (nav.cycle, &nav.seen, nav.remaining_len),
                     (cycle, &seen, len)
                 );
-                let expected = files[nav.future[0]].clone();
+                let expected = files.as_slice()[nav.future[0]].clone();
                 let previous = current;
                 current = nav.next(&files, Some(&previous), Order::Shuffle).unwrap();
                 assert_eq!(current, expected);
@@ -2461,22 +2693,24 @@ mod tests {
     fn lookahead_invalidates_on_order_scope_and_backward_extension_changes() {
         let files = numbered(40);
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
-        nav.prefetch(&files, Some(&files[0]), Order::Random, 32, 0);
+        nav.reset(&files, Some(&files.as_slice()[0]));
+        nav.prefetch(&files, Some(&files.as_slice()[0]), Order::Random, 32, 0);
         assert_eq!(
-            nav.prefetch(&files, Some(&files[0]), Order::Sequential, 2, 0),
-            vec![files[1].clone(), files[2].clone()]
+            nav.prefetch(&files, Some(&files.as_slice()[0]), Order::Sequential, 2, 0),
+            vec![files.as_slice()[1].clone(), files.as_slice()[2].clone()]
         );
         let current = nav
-            .previous(&files, Some(&files[0]), Order::Sequential)
+            .previous(&files, Some(&files.as_slice()[0]), Order::Sequential)
             .unwrap();
         assert!(nav.future.is_empty());
         nav.prefetch(&files, Some(&current), Order::Shuffle, 7, 3);
         let filtered = numbered(2);
         nav.retain(&filtered);
         assert!(nav.future.is_empty());
-        let preview = nav.prefetch(&filtered, Some(&files[0]), Order::Shuffle, 7, 3);
-        assert!(preview.iter().all(|p| filtered.position(p).is_some()));
+        let preview = nav.prefetch(&filtered, Some(&files.as_slice()[0]), Order::Shuffle, 7, 3);
+        assert!(preview
+            .iter()
+            .all(|p| filtered.position_of_path(p).is_some()));
     }
     #[test]
     fn shuffle_never_repeats_until_cycle_and_previous_is_history() {
@@ -2485,8 +2719,8 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         let mut n = Navigator::default();
-        n.reset(&files, Some(&files[0]));
-        let mut current = files[0].clone();
+        n.reset(&files, Some(&files.as_slice()[0]));
+        let mut current = files.as_slice()[0].clone();
         let mut visited = HashSet::from([current.clone()]);
         for _ in 1..files.len() {
             current = n.next(&files, Some(&current), Order::Shuffle).unwrap();
@@ -2504,8 +2738,8 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
-        let mut current = files[0].clone();
+        nav.reset(&files, Some(&files.as_slice()[0]));
+        let mut current = files.as_slice()[0].clone();
         let pool = nav.remaining.as_ptr();
         for _ in 0..20 {
             let mut visited = HashSet::from([current.clone()]);
@@ -2547,29 +2781,29 @@ mod tests {
             .to_vec()
             .into();
         let mut n = Navigator::default();
-        n.reset(&files, Some(&files[0]));
+        n.reset(&files, Some(&files.as_slice()[0]));
         assert_eq!(
-            n.next(&files, Some(&files[0]), Order::Sequential),
-            Some(files[1].clone())
+            n.next(&files, Some(&files.as_slice()[0]), Order::Sequential),
+            Some(files.as_slice()[1].clone())
         );
         assert_eq!(
-            n.next(&files, Some(&files[1]), Order::Sequential),
-            Some(files[2].clone())
+            n.next(&files, Some(&files.as_slice()[1]), Order::Sequential),
+            Some(files.as_slice()[2].clone())
         );
         assert_eq!(
-            n.previous(&files, Some(&files[2]), Order::Sequential),
-            Some(files[1].clone())
+            n.previous(&files, Some(&files.as_slice()[2]), Order::Sequential),
+            Some(files.as_slice()[1].clone())
         );
         n.retain(&files);
         assert_eq!(
-            n.next(&files, Some(&files[1]), Order::Sequential),
-            Some(files[2].clone())
+            n.next(&files, Some(&files.as_slice()[1]), Order::Sequential),
+            Some(files.as_slice()[2].clone())
         );
-        let files: VisibleFiles = files[..2].to_vec().into();
+        let files: VisibleFiles = files.as_slice()[..2].to_vec().into();
         n.retain(&files);
         assert_eq!(
-            n.previous(&files, Some(&files[1]), Order::Sequential),
-            Some(files[0].clone())
+            n.previous(&files, Some(&files.as_slice()[1]), Order::Sequential),
+            Some(files.as_slice()[0].clone())
         );
     }
     #[test]
@@ -2579,8 +2813,8 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
-        let mut current = files[0].clone();
+        nav.reset(&files, Some(&files.as_slice()[0]));
+        let mut current = files.as_slice()[0].clone();
         for _ in 0..30 {
             current = nav.next(&files, Some(&current), Order::Random).unwrap();
         }
@@ -2590,6 +2824,7 @@ mod tests {
             Some(current.clone())
         );
         let mut paths = files
+            .as_slice()
             .iter()
             .filter(|p| *p != &current)
             .cloned()
@@ -2598,10 +2833,10 @@ mod tests {
         paths.push("new.png".into());
         let filtered: VisibleFiles = paths.into();
         nav.retain(&filtered);
-        current = filtered[0].clone();
+        current = filtered.as_slice()[0].clone();
         for _ in 0..300 {
             let next = nav.next(&filtered, Some(&current), Order::Shuffle).unwrap();
-            assert!(filtered.position(&next).is_some());
+            assert!(filtered.position_of_path(&next).is_some());
             current = next;
         }
     }
@@ -2609,50 +2844,50 @@ mod tests {
     fn browsing_goes_on_from_an_image_shown_directly() {
         let files = numbered(10);
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
+        nav.reset(&files, Some(&files.as_slice()[0]));
         assert_eq!(
-            nav.next(&files, Some(&files[0]), Order::Sequential),
-            Some(files[1].clone())
+            nav.next(&files, Some(&files.as_slice()[0]), Order::Sequential),
+            Some(files.as_slice()[1].clone())
         );
         // Image 7 shown with Go to: next is 8; back goes 8 → 7 → 6, not to 1.
-        nav.jump(&files, &files[7]);
+        nav.jump(&files, &files.as_slice()[7]);
         assert_eq!(
-            nav.next(&files, Some(&files[7]), Order::Sequential),
-            Some(files[8].clone())
+            nav.next(&files, Some(&files.as_slice()[7]), Order::Sequential),
+            Some(files.as_slice()[8].clone())
         );
         assert_eq!(
-            nav.previous(&files, Some(&files[8]), Order::Sequential),
-            Some(files[7].clone())
+            nav.previous(&files, Some(&files.as_slice()[8]), Order::Sequential),
+            Some(files.as_slice()[7].clone())
         );
         assert_eq!(
-            nav.previous(&files, Some(&files[7]), Order::Sequential),
-            Some(files[6].clone())
+            nav.previous(&files, Some(&files.as_slice()[7]), Order::Sequential),
+            Some(files.as_slice()[6].clone())
         );
         // Straight back after a jump: its neighbour too.
-        nav.jump(&files, &files[4]);
+        nav.jump(&files, &files.as_slice()[4]);
         assert_eq!(
-            nav.previous(&files, Some(&files[4]), Order::Sequential),
-            Some(files[3].clone())
+            nav.previous(&files, Some(&files.as_slice()[4]), Order::Sequential),
+            Some(files.as_slice()[3].clone())
         );
         // Jumping to the image already at the cursor changes nothing.
         let before = nav.history_len();
-        nav.jump(&files, &files[3]);
+        nav.jump(&files, &files.as_slice()[3]);
         assert_eq!(nav.history_len(), before);
     }
     #[test]
     fn one_image_shuffle_and_previous_remain_valid() {
         let files: VisibleFiles = vec![PathBuf::from("only.png")].into();
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
+        nav.reset(&files, Some(&files.as_slice()[0]));
         for _ in 0..5 {
             assert_eq!(
-                nav.next(&files, Some(&files[0]), Order::Shuffle),
-                Some(files[0].clone())
+                nav.next(&files, Some(&files.as_slice()[0]), Order::Shuffle),
+                Some(files.as_slice()[0].clone())
             );
         }
         assert_eq!(
-            nav.previous(&files, Some(&files[0]), Order::Sequential),
-            Some(files[0].clone())
+            nav.previous(&files, Some(&files.as_slice()[0]), Order::Sequential),
+            Some(files.as_slice()[0].clone())
         );
     }
     #[test]
@@ -2686,18 +2921,18 @@ mod tests {
                 .collect::<Vec<_>>()
                 .into();
             let mut nav = Navigator::default();
-            nav.reset(&files, Some(&files[0]));
+            nav.reset(&files, Some(&files.as_slice()[0]));
             println!(
                 "paths={count}, build_and_shuffle_pool_ms={:.3}",
                 started.elapsed().as_secs_f64() * 1000.
             );
-            let mut current = files[0].clone();
+            let mut current = files.as_slice()[0].clone();
             for order in [Order::Sequential, Order::Random, Order::Shuffle] {
                 let mut samples = Vec::with_capacity(10_000);
                 for _ in 0..10_000 {
                     let started = Instant::now();
                     current = nav.next(&files, Some(&current), order).unwrap();
-                    std::hint::black_box(files.position(&current));
+                    std::hint::black_box(files.position_of_path(&current));
                     samples.push(started.elapsed().as_nanos());
                 }
                 samples.sort_unstable();
@@ -2711,25 +2946,25 @@ mod tests {
         for order in [Order::Random, Order::Shuffle] {
             let files = numbered(5000);
             let mut nav = Navigator::default();
-            nav.reset(&files, Some(&files[0]));
-            let mut current = files[0].clone();
+            nav.reset(&files, Some(&files.as_slice()[0]));
+            let mut current = files.as_slice()[0].clone();
             for i in 1..=4 {
                 current = nav.next(&files, Some(&current), Order::Sequential).unwrap();
-                assert_eq!(current, files[i]);
+                assert_eq!(current, files.as_slice()[i]);
             }
             for _ in 0..4 {
                 current = nav
                     .previous(&files, Some(&current), Order::Sequential)
                     .unwrap();
             }
-            assert_eq!(current, files[0]);
+            assert_eq!(current, files.as_slice()[0]);
             assert_eq!(nav.history.len(), 5);
             // Even disabled look-ahead applies policy changes before replay.
             nav.prefetch(&files, Some(&current), order, 0, 0);
             assert_eq!(nav.history.len(), 1);
             assert_eq!(nav.cursor, 0);
             nav.prefetch(&files, Some(&current), order, 7, 3);
-            let expected = files[nav.future[0]].clone();
+            let expected = files.as_slice()[nav.future[0]].clone();
             let planned = nav.future.len();
             let next = nav.next(&files, Some(&current), order).unwrap();
             assert_eq!(next, expected);
@@ -2738,10 +2973,13 @@ mod tests {
             assert!(nav.past.is_empty());
             assert_eq!(
                 nav.previous(&files, Some(&next), order),
-                Some(files[0].clone())
+                Some(files.as_slice()[0].clone())
             );
             // A normal direction reversal without a mode change still replays history.
-            assert_eq!(nav.next(&files, Some(&files[0]), order), Some(next));
+            assert_eq!(
+                nav.next(&files, Some(&files.as_slice()[0]), order),
+                Some(next)
+            );
         }
     }
     #[test]
@@ -2749,8 +2987,8 @@ mod tests {
         for order in [Order::Random, Order::Shuffle] {
             let files = numbered(5000);
             let mut nav = Navigator::default();
-            nav.reset(&files, Some(&files[0]));
-            let mut current = files[0].clone();
+            nav.reset(&files, Some(&files.as_slice()[0]));
+            let mut current = files.as_slice()[0].clone();
             let mut trail = vec![current.clone()];
             for _ in 0..5 {
                 current = nav.next(&files, Some(&current), order).unwrap();
@@ -2761,7 +2999,7 @@ mod tests {
                 assert_eq!(&current, expected);
             }
             assert_eq!(nav.cursor, 0);
-            assert_eq!(current, files[0]);
+            assert_eq!(current, files.as_slice()[0]);
             let before = (
                 nav.history.clone(),
                 nav.cursor,
@@ -2781,14 +3019,14 @@ mod tests {
                     nav.remaining_len
                 )
             );
-            let expected = files[nav.past[0]].clone();
+            let expected = files.as_slice()[nav.past[0]].clone();
             current = nav.previous(&files, Some(&current), order).unwrap();
             assert_eq!(current, expected);
             assert!(nav.future.is_empty());
             assert_eq!(nav.history.len(), 7);
             assert_eq!(
                 nav.next(&files, Some(&current), order),
-                Some(files[0].clone())
+                Some(files.as_slice()[0].clone())
             );
         }
     }
@@ -2797,9 +3035,9 @@ mod tests {
         for count in [1, 2, 5, 31] {
             let files = numbered(count);
             let mut nav = Navigator::default();
-            nav.reset(&files, Some(&files[0]));
+            nav.reset(&files, Some(&files.as_slice()[0]));
             let allocation = nav.remaining.as_ptr();
-            let mut current = files[0].clone();
+            let mut current = files.as_slice()[0].clone();
             let mut visited = HashSet::from([current.clone()]);
             for (backward, steps) in [(false, count * 3), (true, count * 8), (false, count * 12)] {
                 for _ in 0..steps {
@@ -2832,12 +3070,12 @@ mod tests {
                     };
                     let expected = if backward {
                         if fresh {
-                            files[nav.past[0]].clone()
+                            files.as_slice()[nav.past[0]].clone()
                         } else {
                             nav.history[nav.cursor - 1].clone()
                         }
                     } else if fresh {
-                        files[nav.future[0]].clone()
+                        files.as_slice()[nav.future[0]].clone()
                     } else {
                         nav.history[nav.cursor + 1].clone()
                     };
@@ -2872,8 +3110,8 @@ mod tests {
     fn order_change_starts_a_new_trail_in_both_directions_and_keeps_seen_pool() {
         let files = numbered(20);
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
-        let mut current = files[0].clone();
+        nav.reset(&files, Some(&files.as_slice()[0]));
+        let mut current = files.as_slice()[0].clone();
         for _ in 0..4 {
             current = nav.next(&files, Some(&current), Order::Sequential).unwrap();
         }
@@ -2893,7 +3131,7 @@ mod tests {
             (seen, pool, len)
         );
         nav.prefetch(&files, Some(&current), Order::Shuffle, 7, 3);
-        let planned = files[nav.past[0]].clone();
+        let planned = files.as_slice()[nav.past[0]].clone();
         assert_eq!(
             nav.previous(&files, Some(&current), Order::Shuffle),
             Some(planned.clone())
@@ -2911,8 +3149,8 @@ mod tests {
                 for prefetch in [0, 7] {
                     for backward in [false, true] {
                         let mut nav = Navigator::default();
-                        nav.reset(&files, Some(&files[0]));
-                        let mut current = files[0].clone();
+                        nav.reset(&files, Some(&files.as_slice()[0]));
+                        let mut current = files.as_slice()[0].clone();
                         if approach == 1 {
                             // 1 -> 5000 -> 4999 -> 5000 -> 1: old history is BEHIND us.
                             for _ in 0..2 {
@@ -2924,7 +3162,7 @@ mod tests {
                                 current =
                                     nav.next(&files, Some(&current), Order::Sequential).unwrap();
                             }
-                            assert_eq!(current, files[0]);
+                            assert_eq!(current, files.as_slice()[0]);
                             assert_eq!(nav.cursor, 2);
                         } else {
                             for _ in 0..3 {
@@ -2944,8 +3182,9 @@ mod tests {
                         assert_eq!(nav.cursor, 0);
                         assert_eq!(nav.seen, seen);
                         nav.prepare_plan(&files, order, backward, 1, Some(&current));
-                        let expected =
-                            files[if backward { nav.past[0] } else { nav.future[0] }].clone();
+                        let expected = files.as_slice()
+                            [if backward { nav.past[0] } else { nav.future[0] }]
+                        .clone();
                         current = if backward {
                             nav.previous(&files, Some(&current), order)
                         } else {
@@ -2969,30 +3208,36 @@ mod tests {
     fn history_limit_retains_nearest_visits_and_current_when_reduced_in_the_middle() {
         let files = numbered(50);
         let mut nav = Navigator::default();
-        nav.reset(&files, Some(&files[0]));
+        nav.reset(&files, Some(&files.as_slice()[0]));
         assert_eq!(nav.history_limit(), DEFAULT_HISTORY_LIMIT);
         assert!(nav.set_history_limit(6));
-        let mut current = files[0].clone();
+        let mut current = files.as_slice()[0].clone();
         for _ in 0..20 {
             current = nav.next(&files, Some(&current), Order::Sequential).unwrap();
             assert!(nav.history_len() <= 6);
         }
         assert_eq!(
             nav.history,
-            files[15..=20].iter().cloned().collect::<VecDeque<_>>()
+            files.as_slice()[15..=20]
+                .iter()
+                .cloned()
+                .collect::<VecDeque<_>>()
         );
         for _ in 0..2 {
             current = nav
                 .previous(&files, Some(&current), Order::Sequential)
                 .unwrap();
         }
-        assert_eq!(current, files[18]);
+        assert_eq!(current, files.as_slice()[18]);
         let seen = nav.seen.clone();
         let pool = nav.remaining.clone();
         assert!(nav.set_history_limit(4));
         assert_eq!(
             nav.history,
-            files[16..=19].iter().cloned().collect::<VecDeque<_>>()
+            files.as_slice()[16..=19]
+                .iter()
+                .cloned()
+                .collect::<VecDeque<_>>()
         );
         assert_eq!(nav.history[nav.cursor], current);
         assert_eq!(nav.seen, seen);
@@ -3000,7 +3245,7 @@ mod tests {
         let back = nav
             .previous(&files, Some(&current), Order::Sequential)
             .unwrap();
-        assert_eq!(back, files[17]);
+        assert_eq!(back, files.as_slice()[17]);
         assert_eq!(
             nav.next(&files, Some(&back), Order::Sequential),
             Some(current)
@@ -3017,9 +3262,9 @@ mod tests {
             for limit in [2, 7] {
                 let files = numbered(count);
                 let mut nav = Navigator::default();
-                nav.reset(&files, Some(&files[0]));
+                nav.reset(&files, Some(&files.as_slice()[0]));
                 nav.set_history_limit(limit);
-                let mut current = files[0].clone();
+                let mut current = files.as_slice()[0].clone();
                 let mut visited = HashSet::from([current.clone()]);
                 let allocation = nav.remaining.as_ptr();
                 for (backward, steps) in
@@ -3055,12 +3300,12 @@ mod tests {
                         };
                         let expected = if backward {
                             if fresh {
-                                files[nav.past[0]].clone()
+                                files.as_slice()[nav.past[0]].clone()
                             } else {
                                 nav.history[nav.cursor - 1].clone()
                             }
                         } else if fresh {
-                            files[nav.future[0]].clone()
+                            files.as_slice()[nav.future[0]].clone()
                         } else {
                             nav.history[nav.cursor + 1].clone()
                         };

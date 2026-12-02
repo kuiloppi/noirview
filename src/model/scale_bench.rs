@@ -11,7 +11,7 @@ const NAME: &str = "ui_list";
 /// without input (`view_build::slice`). Returns total working time and the
 /// slice count.
 fn build(
-    files: &[PathBuf],
+    files: &crate::model::Files,
     photos: &Photos,
     filter: Filter,
     previous: &Navigator,
@@ -99,6 +99,8 @@ fn scale_bench_view_lists() {
             "MiB",
         );
 
+        // The list shared by the view (each path once).
+        let files: crate::model::Files = files.into();
         let before = bench::live();
         let empty = Navigator::default();
         let (all, time, slices) = build(&files, &photos, Filter::default(), &empty, true);
@@ -157,7 +159,7 @@ fn scale_bench_view_lists() {
             "ms",
         );
 
-        // First Shuffle grid page: the whole visible list is copied and shuffled.
+        // First Shuffle grid page: the list's places are shuffled (no paths copied).
         let mut pages = crate::grid_pages::Pages::default();
         pages.sync(&all.visible, 12, Order::Shuffle);
         let before = bench::live();

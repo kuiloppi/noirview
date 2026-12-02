@@ -61,34 +61,34 @@ impl ViewBuild {
             nav: Navigator::default(),
         }
     }
-    pub fn step(&mut self, files: &[PathBuf], photos: &Photos, previous: &Navigator) -> bool {
+    pub fn step(&mut self, files: &Files, photos: &Photos, previous: &Navigator) -> bool {
         match self.phase {
             Phase::Filter => {
+                // The view keeps places in this very list: another list
+                // (edited meanwhile) starts the filtering again.
+                if !self.visible.files().same(files) {
+                    self.visible = VisibleFiles::over(files.clone());
+                    self.cursor = 0;
+                }
                 if let Some(path) = files.get(self.cursor) {
                     if self
                         .filter
                         .matches_path(path, photos.get(path).unwrap_or(&PhotoMeta::default()))
                     {
-                        let i = self.visible.paths.len();
-                        self.visible.positions.insert(path.clone(), i);
-                        self.visible.paths.push(path.clone());
+                        self.visible.push(self.cursor);
                     }
                     self.cursor += 1;
                 } else {
                     let retained = self
                         .preferred
                         .as_ref()
-                        .is_some_and(|p| self.visible.position(p).is_some());
+                        .is_some_and(|p| self.visible.position_of_path(p).is_some());
                     if !retained {
-                        self.preferred = self
-                            .visible
-                            .paths
-                            .get(
-                                self.fallback
-                                    .unwrap_or(0)
-                                    .min(self.visible.len().saturating_sub(1)),
-                            )
-                            .cloned();
+                        self.preferred = self.visible.path_at(
+                            self.fallback
+                                .unwrap_or(0)
+                                .min(self.visible.len().saturating_sub(1)),
+                        );
                         self.reset = true;
                     }
                     self.nav.cycle = previous.cycle;
@@ -109,7 +109,7 @@ impl ViewBuild {
             }
             Phase::History => {
                 if let Some(p) = previous.history.get(self.cursor) {
-                    if self.visible.position(p).is_some() {
+                    if self.visible.position_of_path(p).is_some() {
                         self.nav.history.push_back(p.clone());
                         if self.cursor <= previous.cursor {
                             self.before += 1;
@@ -123,7 +123,7 @@ impl ViewBuild {
                 }
             }
             Phase::Pool => {
-                if let Some(p) = self.visible.paths.get(self.cursor) {
+                if let Some(p) = self.visible.path_ref(self.cursor) {
                     self.nav.remaining.push(self.cursor);
                     self.nav.slots.push(self.cursor);
                     if !self.reset {
@@ -139,7 +139,7 @@ impl ViewBuild {
                 }
             }
             Phase::Seen => {
-                if let Some(p) = self.visible.paths.get(self.cursor) {
+                if let Some(p) = self.visible.path_ref(self.cursor) {
                     if self.nav.seen.get(p) == Some(&self.nav.cycle) {
                         self.nav.remove_candidate(self.cursor);
                     }
@@ -219,8 +219,9 @@ mod tests {
         photos: &Photos,
         previous: &Navigator,
     ) -> BuiltView {
+        let files: Files = files.to_vec().into();
         let mut steps = 0;
-        while !job.step(files, photos, previous) {
+        while !job.step(&files, photos, previous) {
             steps += 1;
             assert!(steps < files.len() * 5 + previous.history.len() + 20);
         }
@@ -261,7 +262,7 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         nav.retain(&expected);
-        assert_eq!(built.visible.paths, expected.paths);
+        assert_eq!(built.visible.all(), expected.all());
         assert_eq!(built.nav.history, nav.history);
         assert_eq!(built.nav.future_order, nav.future_order);
         assert!(built.nav.future.is_empty() && built.nav.past.is_empty());
@@ -279,8 +280,9 @@ mod tests {
         photos.entry(paths[99_999].clone()).or_default().elite = true;
         let nav = Navigator::default();
         let mut stale = ViewBuild::new(Filter::default(), true, None, None);
+        let shared: Files = paths.clone().into();
         for _ in 0..17 {
-            assert!(!stale.step(&paths, &photos, &nav));
+            assert!(!stale.step(&shared, &photos, &nav));
         }
         let result = run(
             ViewBuild::new(
@@ -296,7 +298,7 @@ mod tests {
             &photos,
             &nav,
         );
-        assert_eq!(result.visible.paths, vec![paths[99_999].clone()]);
+        assert_eq!(result.visible.all(), vec![paths[99_999].clone()]);
         assert_eq!(result.current, Some(paths[99_999].clone()));
         assert_eq!(result.nav.remaining_len, 0);
         drop(stale);

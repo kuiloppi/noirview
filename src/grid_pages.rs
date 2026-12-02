@@ -1,7 +1,7 @@
 //! Random / Shuffle page order for the grid. Pages are remembered so Previous
 //! goes back through what was seen; the next page is prepared one step ahead so
 //! its thumbnails can be preloaded.
-use crate::model::Order;
+use crate::model::{Order, VisibleFiles};
 use rand::seq::SliceRandom;
 use std::path::PathBuf;
 
@@ -11,8 +11,9 @@ const HISTORY: usize = 200;
 pub struct Pages {
     pages: Vec<Vec<PathBuf>>,
     cursor: usize,
-    /// Shuffle: images not shown yet in this round.
-    left: Vec<PathBuf>,
+    /// Shuffle: places in the list not shown yet in this round (numbers,
+    /// not copied paths).
+    left: Vec<u32>,
     key: Option<(usize, Option<PathBuf>, usize, Order)>,
     /// Pages dropped from the start of the history: the page number keeps
     /// counting after the history is full.
@@ -21,8 +22,8 @@ pub struct Pages {
 
 impl Pages {
     /// Start over when the list, the page size or the order changes.
-    pub fn sync(&mut self, visible: &[PathBuf], count: usize, order: Order) {
-        let key = (visible.len(), visible.first().cloned(), count, order);
+    pub fn sync(&mut self, visible: &VisibleFiles, count: usize, order: Order) {
+        let key = (visible.len(), visible.first(), count, order);
         if self.key.as_ref() != Some(&key) {
             *self = Self {
                 key: Some(key),
@@ -30,30 +31,34 @@ impl Pages {
             };
         }
     }
-    fn draw(&mut self, visible: &[PathBuf], count: usize, order: Order) -> Vec<PathBuf> {
+    fn draw(&mut self, visible: &VisibleFiles, count: usize, order: Order) -> Vec<PathBuf> {
         let mut rng = rand::thread_rng();
         let count = count.min(visible.len());
-        match order {
+        let places: Vec<usize> = match order {
             Order::Shuffle => {
-                let mut page = Vec::with_capacity(count);
+                let mut page: Vec<usize> = Vec::with_capacity(count);
                 while page.len() < count {
                     if self.left.is_empty() {
-                        self.left = visible.to_vec();
+                        self.left = (0..visible.len() as u32).collect();
                         self.left.shuffle(&mut rng);
                         // A new round must not repeat images already on this page.
-                        self.left.retain(|p| !page.contains(p));
+                        self.left.retain(|p| !page.contains(&(*p as usize)));
                         if self.left.is_empty() {
                             break;
                         }
                     }
-                    page.push(self.left.pop().unwrap());
+                    page.push(self.left.pop().unwrap() as usize);
                 }
                 page
             }
-            _ => visible.choose_multiple(&mut rng, count).cloned().collect(),
-        }
+            _ => rand::seq::index::sample(&mut rng, visible.len(), count).into_vec(),
+        };
+        places
+            .into_iter()
+            .filter_map(|place| visible.path_at(place))
+            .collect()
     }
-    fn ensure(&mut self, visible: &[PathBuf], count: usize, order: Order) {
+    fn ensure(&mut self, visible: &VisibleFiles, count: usize, order: Order) {
         while self.pages.len() < self.cursor + 2 && !visible.is_empty() {
             let page = self.draw(visible, count, order);
             self.pages.push(page);
@@ -68,7 +73,7 @@ impl Pages {
     /// The page on screen and the prepared next one.
     pub fn current(
         &mut self,
-        visible: &[PathBuf],
+        visible: &VisibleFiles,
         count: usize,
         order: Order,
     ) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -112,8 +117,11 @@ mod tests {
     }
     use std::collections::HashSet;
 
-    fn files(n: usize) -> Vec<PathBuf> {
-        (0..n).map(|i| PathBuf::from(format!("{i}"))).collect()
+    fn files(n: usize) -> VisibleFiles {
+        (0..n)
+            .map(|i| PathBuf::from(format!("{i}")))
+            .collect::<Vec<_>>()
+            .into()
     }
 
     #[test]

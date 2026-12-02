@@ -351,7 +351,7 @@ enum Event {
     ThumbnailCacheFlushed,
     Recovered(Result<Vec<(PathBuf, PathBuf)>, String>),
     /// Files sorted by a metadata key on a worker: (request, files).
-    Sorted(u64, Vec<PathBuf>),
+    Sorted(u64, crate::model::Files),
     /// The keyword index check's report (Settings → Folders & tags).
     IndexChecked(Result<String, String>),
 }
@@ -2062,7 +2062,8 @@ pub struct Viewer {
     /// This frame had input (smaller work slices, `view_build::slice`).
     frame_input: bool,
     window_focused: bool,
-    files: Vec<PathBuf>,
+    /// The open folder's images (each path once, shared with the view).
+    files: crate::model::Files,
     visible: VisibleFiles,
     current: Option<PathBuf>,
     folder: Option<PathBuf>,
@@ -2072,7 +2073,6 @@ pub struct Viewer {
     tx: EventSender,
     rx: Receiver<Event>,
     folders: FolderLoader,
-    folder_paths: HashSet<PathBuf>,
     index_progress: Option<Progress>,
     last_index: Option<Progress>,
     loading: bool,
@@ -2413,7 +2413,7 @@ impl Viewer {
             fast_browsing: false,
             frame_input: false,
             window_focused: true,
-            files: vec![],
+            files: Default::default(),
             visible: VisibleFiles::default(),
             current: None,
             folder: None,
@@ -2426,7 +2426,6 @@ impl Viewer {
                 let ctx = ctx.clone();
                 move || ctx.request_repaint()
             }),
-            folder_paths: HashSet::new(),
             index_progress: None,
             last_index: None,
             loading: false,
@@ -2816,7 +2815,6 @@ impl Viewer {
         let (path, force, image) = self.pending_open.take().unwrap();
         self.retire.retire((
             std::mem::take(&mut self.files),
-            std::mem::take(&mut self.folder_paths),
             std::mem::take(&mut self.visible),
             std::mem::take(&mut self.nav),
             self.view_build.take(),
@@ -2910,10 +2908,8 @@ impl Viewer {
                 Update::Files(paths) => {
                     let first = self.loading;
                     self.loading = false;
-                    self.retire.retire((
-                        std::mem::replace(&mut self.files, paths.paths),
-                        std::mem::replace(&mut self.folder_paths, paths.members),
-                    ));
+                    self.retire
+                        .retire(std::mem::replace(&mut self.files, paths.files));
                     self.sort_files();
 
                     if first {
@@ -2923,19 +2919,13 @@ impl Viewer {
                         self.refresh_index_filter();
                         self.changed();
                     }
-                    self.delete_selection
-                        .retain(|p| self.folder_paths.contains(p));
-                    self.tag_selection.retain(|p| self.folder_paths.contains(p));
-                    self.move_selection
-                        .retain(|p| self.folder_paths.contains(p));
+                    self.delete_selection.retain(|p| self.files.contains(p));
+                    self.tag_selection.retain(|p| self.files.contains(p));
+                    self.move_selection.retain(|p| self.files.contains(p));
                 }
                 Update::Keywords(entries) => {
-                    changed |= folder::apply_keywords(
-                        &mut self.lib,
-                        &self.folder_paths,
-                        &self.folders,
-                        entries,
-                    )
+                    changed |=
+                        folder::apply_keywords(&mut self.lib, &self.files, &self.folders, entries)
                 }
                 Update::Progress(progress) => self.index_progress = Some(progress),
                 Update::Complete(progress) => {
@@ -2951,10 +2941,7 @@ impl Viewer {
                     // Nothing left to show: the list empties, the reason is said once.
                     self.loading = false;
                     self.index_progress = None;
-                    self.retire.retire((
-                        std::mem::take(&mut self.files),
-                        std::mem::take(&mut self.folder_paths),
-                    ));
+                    self.retire.retire(std::mem::take(&mut self.files));
                     self.delete_selection.clear();
                     self.tag_selection.clear();
                     self.move_selection.clear();
@@ -3186,7 +3173,7 @@ impl Viewer {
                 self.grid_ghosts = None;
             }
             if self.grid {
-                let i = self.visible.position(&p).unwrap_or(0);
+                let i = self.visible.position_of_path(&p).unwrap_or(0);
                 let count = self.grid_count();
                 self.grid_start = i / count * count;
             }
@@ -3240,7 +3227,7 @@ impl Viewer {
         let old_index = self
             .current
             .as_ref()
-            .and_then(|p| self.visible.position(p))
+            .and_then(|p| self.visible.position_of_path(p))
             .unwrap_or(0);
         let removed: HashSet<_> = paths.iter().collect();
         if self.grid {
@@ -3280,7 +3267,6 @@ impl Viewer {
             self.grid_viewer = None;
         }
         self.files.retain(|p| !removed.contains(p));
-        self.folder_paths.retain(|p| !removed.contains(p));
         self.delete_selection.retain(|p| !removed.contains(p));
         self.tag_selection.retain(|p| !removed.contains(p));
         self.move_selection.retain(|p| !removed.contains(p));
@@ -3836,12 +3822,12 @@ impl Viewer {
         let mut added = false;
         for p in &done {
             let inside = folder.as_ref().is_some_and(|f| p.starts_with(f));
-            if inside && self.folder_paths.insert(p.clone()) {
+            if inside && !self.files.contains(p) {
                 self.files.push(p.clone());
                 added = true;
             }
         }
-        if let Some(first) = done.first().filter(|p| self.folder_paths.contains(*p)) {
+        if let Some(first) = done.first().filter(|p| self.files.contains(p)) {
             self.current = Some(first.clone());
             self.lib.last_image = Some(first.clone());
             if self.grid {
@@ -3914,7 +3900,9 @@ impl Viewer {
             self.round_seen.clear();
             return;
         }
-        if order == Order::Random || self.visible.len() < 2 || self.visible.position(path).is_none()
+        if order == Order::Random
+            || self.visible.len() < 2
+            || self.visible.position_of_path(path).is_none()
         {
             return;
         }
@@ -3924,7 +3912,7 @@ impl Viewer {
             && self
                 .round_seen
                 .iter()
-                .filter(|p| self.visible.position(p).is_some())
+                .filter(|p| self.visible.position_of_path(p).is_some())
                 .count()
                 >= self.visible.len()
         {
@@ -3996,10 +3984,10 @@ impl Viewer {
         };
         let target = if direct {
             self.current.clone()
-        } else if self.visible.position(&place.image).is_some() {
+        } else if self.visible.position_of_path(&place.image).is_some() {
             Some(place.image.clone())
         } else {
-            self.visible.get(place.index.min(last)).cloned()
+            self.visible.path_at(place.index.min(last))
         };
         let Some(target) = target else {
             return;
@@ -4042,7 +4030,7 @@ impl Viewer {
         }
         let order = self.lib.settings.order;
         let place = FolderPlace {
-            index: self.visible.position(&current).unwrap_or(0),
+            index: self.visible.position_of_path(&current).unwrap_or(0),
             image: current.clone(),
             order,
             seen: if order == crate::model::Order::Shuffle {
@@ -4077,7 +4065,7 @@ impl Viewer {
             return;
         }
         let i = (n - 1).min(self.visible.len() - 1);
-        let Some(p) = self.visible.get(i).cloned() else {
+        let Some(p) = self.visible.path_at(i) else {
             return;
         };
         if i == 0 {
@@ -4992,7 +4980,7 @@ impl Viewer {
                     self.lib.settings.keep_previous_image
                         && failure.is_none()
                         && *p != path
-                        && self.visible.position(p).is_some()
+                        && self.visible.position_of_path(p).is_some()
                 })
                 .map(|(_, texture, dimensions)| (texture.id(), *dimensions));
             if let Some((texture, dimensions)) = previous {
@@ -5025,7 +5013,7 @@ impl Viewer {
         if self.image_only() {
             return;
         }
-        let index = self.visible.position(&path).unwrap_or(0);
+        let index = self.visible.position_of_path(&path).unwrap_or(0);
         let meta = self.lib.photos.get(&path).cloned().unwrap_or_default();
         // The position stays centred whatever follows it; the marks and the
         // slideshow state go to its right.
@@ -5163,9 +5151,8 @@ impl Viewer {
         } else if let Some(to) = target.filter(|_| active && !dragging) {
             let name = self
                 .visible
-                .get(to * count)
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
+                .path_at(to * count)
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .unwrap_or_default();
             response.on_hover_text_at_pointer(format!("Page {} / {pages} · {name}", to + 1));
         }
@@ -5185,7 +5172,7 @@ impl Viewer {
         if !self.view_pending {
             if let Some(path) = self.grid_jump_to.take() {
                 let ordered = self.sequential_pages();
-                if let Some(i) = self.visible.position(&path).filter(|_| ordered) {
+                if let Some(i) = self.visible.position_of_path(&path).filter(|_| ordered) {
                     self.grid_start = i / count * count;
                 }
             }
@@ -5324,13 +5311,7 @@ impl Viewer {
             let end = (self.grid_start + (l.rows + after) * columns).min(len);
             first_row = -(((self.grid_start - first) / columns) as isize);
             ui.set_clip_rect(rect.expand2(Vec2::new(16., 4.)).intersect(clip));
-            let paths: Vec<PathBuf> = self
-                .visible
-                .iter()
-                .skip(first)
-                .take(end - first)
-                .cloned()
-                .collect();
+            let paths: Vec<PathBuf> = self.visible.page(first, end - first);
             (paths, rect.center() - used / 2. + Vec2::new(0., offset))
         } else {
             (paths, rect.center() - used / 2.)
@@ -6367,15 +6348,17 @@ impl Viewer {
         // folder does not visibly change order after opening.
         const WORKER_SORT_FROM: usize = 20_000;
         if key.needs_metadata() || self.files.len() > WORKER_SORT_FROM {
-            let mut files = self.files.clone();
+            let mut files = self.files.to_vec();
             let (tx, request) = (self.tx.clone(), self.sort_request);
             std::thread::spawn(move || {
                 crate::sysinfo::lower_current_thread_priority();
                 crate::sorting::sort(&mut files, key, desc);
-                let _ = tx.send(Event::Sorted(request, files));
+                // Indexed here, not on the UI thread.
+                let _ = tx.send(Event::Sorted(request, files.into()));
             });
         } else {
-            crate::sorting::sort(&mut self.files, key, desc);
+            self.files
+                .reorder(|files| crate::sorting::sort(files, key, desc));
         }
     }
     fn open_grid_viewer(&mut self, path: PathBuf) {
@@ -6678,7 +6661,7 @@ impl Viewer {
     }
     /// Shows an image from the recently viewed list.
     fn show_recent(&mut self, path: PathBuf) {
-        if self.visible.position(&path).is_none() {
+        if self.visible.position_of_path(&path).is_none() {
             // Another folder, or hidden by the filter: open it there (in the
             // open folder when it is below it).
             match self.folder.clone() {
@@ -6974,14 +6957,7 @@ impl Viewer {
         let count = self.grid_count();
         let order = self.lib.settings.grid_page_order;
         if self.sequential_pages() {
-            let page = |start: usize| {
-                self.visible
-                    .iter()
-                    .skip(start)
-                    .take(count)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
+            let page = |start: usize| self.visible.page(start, count);
             return (page(self.grid_start), page(self.grid_start + count));
         }
         self.grid_pages.sync(&self.visible, count, order);
@@ -6989,7 +6965,7 @@ impl Viewer {
         // Images deleted meanwhile drop out of remembered pages.
         let present = |v: Vec<PathBuf>| {
             v.into_iter()
-                .filter(|p| self.visible.position(p).is_some())
+                .filter(|p| self.visible.position_of_path(p).is_some())
                 .collect::<Vec<_>>()
         };
         (present(page), present(next))
@@ -7423,7 +7399,7 @@ impl Viewer {
                 let (click, long) = self.hold_click(ui.ctx(), &r, "select_both");
                 if click || long {
                     let paths = if long {
-                        self.visible.to_vec()
+                        self.visible.all()
                     } else {
                         self.page_paths().0
                     };
@@ -7610,7 +7586,7 @@ impl Viewer {
                 ) {
                     self.remember_selection();
                     self.active_selection().clear();
-                    self.select_paths(self.visible.to_vec());
+                    self.select_paths(self.visible.all());
                     let n = self.active_selection().len();
                     self.selection_feedback(
                         "select_folder",
@@ -7652,11 +7628,11 @@ impl Viewer {
                         let n = trash.len() + tags.len();
                         self.delete_selection = trash
                             .into_iter()
-                            .filter(|p| self.visible.position(p).is_some())
+                            .filter(|p| self.visible.position_of_path(p).is_some())
                             .collect();
                         self.tag_selection = tags
                             .into_iter()
-                            .filter(|p| self.visible.position(p).is_some())
+                            .filter(|p| self.visible.position_of_path(p).is_some())
                             .collect();
                         if !self.tag_selection.is_empty() && !self.tag_mode {
                             self.tag_mode = true;
@@ -7959,7 +7935,7 @@ impl Viewer {
                 let what = if self
                     .visible
                     .first()
-                    .is_some_and(|path| self.lib.settings.first_views_for(path))
+                    .is_some_and(|path| self.lib.settings.first_views_for(&path))
                 {
                     "first views"
                 } else {
@@ -8043,7 +8019,7 @@ impl Viewer {
     fn move_all_clicked(&mut self) {
         let s = &self.lib.settings;
         let plan = MovePlan::new(
-            self.files.clone(),
+            self.files.to_vec(),
             s.move_keep_names,
             false,
             &s.destination,
@@ -8066,9 +8042,9 @@ impl Viewer {
         } else {
             let sources: Vec<PathBuf> = self
                 .visible
-                .iter()
-                .filter(|p| self.move_selection.contains(*p))
-                .cloned()
+                .all()
+                .into_iter()
+                .filter(|p| self.move_selection.contains(p))
                 .collect();
             let s = &self.lib.settings;
             let mut plan = MovePlan::new(
@@ -8834,7 +8810,7 @@ impl Viewer {
                 let seen = self
                     .round_seen
                     .iter()
-                    .filter(|p| self.visible.position(p).is_some())
+                    .filter(|p| self.visible.position_of_path(p).is_some())
                     .count();
                 let text = format!(
                     "Notice when all images are shown (In order, Shuffle): {} · {seen} / {} seen",
@@ -9414,7 +9390,7 @@ impl Viewer {
     /// The Move grid's Move: all marked images (Move selected mode, as in
     /// the grid, moves the chosen ones).
     fn move_marked(&mut self) {
-        let sources = self.visible.to_vec();
+        let sources = self.visible.all();
         if sources.is_empty() {
             return;
         }
@@ -9487,7 +9463,7 @@ impl Viewer {
                 ui.painter().circle_filled(center, radius, color(fill));
                 // The image's place above the button.
                 if s.move_counter {
-                    if let Some(at) = self.visible.position(&current) {
+                    if let Some(at) = self.visible.position_of_path(&current) {
                         let size = s.move_counter_size;
                         let alpha = (255. * s.move_counter_opacity * opacity) as u8;
                         let painter = ui.ctx().layer_painter(egui::LayerId::new(
@@ -9682,7 +9658,12 @@ impl Viewer {
                 return vec![];
             }
             let mut paths: Vec<PathBuf> = self.delete_selection.iter().cloned().collect();
-            paths.sort_by_key(|p| (self.visible.position(p).unwrap_or(usize::MAX), p.clone()));
+            paths.sort_by_key(|p| {
+                (
+                    self.visible.position_of_path(p).unwrap_or(usize::MAX),
+                    p.clone(),
+                )
+            });
             return paths;
         }
         if self.grid {
@@ -10203,7 +10184,7 @@ impl Viewer {
         let first_views_here = self
             .visible
             .first()
-            .is_some_and(|path| self.lib.settings.first_views_for(path));
+            .is_some_and(|path| self.lib.settings.first_views_for(&path));
         let s = &mut self.lib.settings;
         let h = &mut self.hover;
         match page {
@@ -13662,8 +13643,8 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
         let s = &self.lib.settings;
         let key = (
             self.visible.len(),
-            self.visible.first().cloned(),
-            self.visible.last().cloned(),
+            self.visible.first(),
+            self.visible.last(),
             s.loading_mode,
             // A pass that already covered the folder runs again for first views.
             s.first_view_scope_key(),
@@ -13707,15 +13688,13 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
         } else {
             self.current
                 .as_ref()
-                .and_then(|p| self.visible.position(p))
+                .and_then(|p| self.visible.position_of_path(p))
                 .unwrap_or(0)
         }
         .min(self.visible.len());
-        let paths: Vec<PathBuf> = self.visible[start..]
-            .iter()
-            .chain(&self.visible[..start])
-            .cloned()
-            .collect();
+        // From the place shown on, then the images before it.
+        let mut paths = self.visible.page(start, usize::MAX);
+        paths.extend(self.visible.page(0, start));
         self.images.pregenerate(paths, &self.lib.settings);
     }
     /// A notice for images that could not be read since the last one (at
@@ -13787,7 +13766,7 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
         if self
             .grid_viewer
             .as_ref()
-            .is_some_and(|p| !self.view_pending && self.visible.position(p).is_none())
+            .is_some_and(|p| !self.view_pending && self.visible.position_of_path(p).is_none())
         {
             self.close_grid_viewer();
         }
@@ -13805,16 +13784,12 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             let (page, next) = self.page_paths();
             high.extend(page.into_iter().map(|p| self.images.key(p, true)));
             // Prepare the next page first, then the previous one, in the background.
-            let next = next.iter();
-            let previous = self
-                .visible
-                .iter()
-                .skip(self.grid_start.saturating_sub(count))
-                .take(self.grid_start.min(count));
-            low.extend(
-                next.chain(previous)
-                    .map(|p| self.images.key(p.clone(), true)),
+            let next = next.iter().cloned();
+            let previous = self.visible.page(
+                self.grid_start.saturating_sub(count),
+                self.grid_start.min(count),
             );
+            low.extend(next.chain(previous).map(|p| self.images.key(p, true)));
         } else if let Some(path) = &self.current {
             let full = self.images.key(path.clone(), false);
             // Browsing fast: cached previews only; the full image is read when
@@ -14677,7 +14652,7 @@ mod tests {
         pump(&mut v, &|v| {
             v.lib.photos.get(&new).is_some_and(|m| m.elite)
                 && !v.view_pending
-                && v.visible.iter().any(|p| p == &new)
+                && v.visible.as_slice().iter().any(|p| p == &new)
         });
         assert!(!v.lib.photos.contains_key(&old));
         assert!(!v.lib.photos.get(&copy).is_some_and(|m| m.favorite));
@@ -14969,7 +14944,7 @@ mod tests {
         let mut v = viewer(&ctx);
         let paths: Vec<PathBuf> = (0..6).map(|n| PathBuf::from(format!("{n}.jpg"))).collect();
         v.visible = paths.clone().into();
-        v.files = paths.clone();
+        v.files = paths.clone().into();
         v.grid = true;
         v.lib.settings.grid_round_full = false;
         v.lib.settings.thumbnail_count = 3;
@@ -14988,7 +14963,7 @@ mod tests {
         .into();
         v.grid_page(true);
         assert!(v.grid_ghosts.is_none());
-        assert_eq!(v.visible[v.grid_start], paths[3]);
+        assert_eq!(v.visible.as_slice()[v.grid_start], paths[3]);
     }
     #[test]
     fn select_all_respects_the_active_mode_and_deletion_marks() {
@@ -15047,7 +15022,6 @@ mod tests {
         let folder = PathBuf::from("/photos");
         v.folder = Some(folder.clone());
         v.files = (0..4).map(|n| folder.join(format!("{n}.jpg"))).collect();
-        v.folder_paths = v.files.iter().cloned().collect();
         v.current = Some(v.files[0].clone());
         v.rebuild();
         finish_view(&mut v, &ctx);
@@ -15070,7 +15044,6 @@ mod tests {
         assert!(v.lib.photos.get(&a).is_none(), "removed with the file");
         // The view drops them (the folder watcher would also send a new list).
         v.files.retain(|p| p != &a && p != &b);
-        v.folder_paths.retain(|p| p != &a && p != &b);
         v.rebuild();
         finish_view(&mut v, &ctx);
         // Only `a` comes back: its marks return, it is listed and shown;
@@ -15078,7 +15051,7 @@ mod tests {
         v.restored(vec![a.clone()], vec!["b failed".into()]);
         finish_view(&mut v, &ctx);
         assert!(v.lib.photos[&a].favorite);
-        assert!(v.visible.position(&a).is_some());
+        assert!(v.visible.position_of_path(&a).is_some());
         assert_eq!(v.current.as_ref(), Some(&a));
         assert_eq!(v.restorable(), 1);
         assert!(matches!(v.dialog, Some(Dialog::Error(_))));
@@ -15694,7 +15667,7 @@ mod tests {
             .favorite = true;
         v.refresh_index_filter();
         finish_view(&mut v, &ctx);
-        assert_eq!(&*v.visible, &[v.files[11_998].clone()]);
+        assert_eq!(&v.visible.as_slice(), &[v.files[11_998].clone()]);
         assert_eq!(v.current, Some(v.files[11_998].clone()));
         assert_eq!(v.lib.last_image, v.current);
         // The following folder generation replaces both pending requests and old rows.
@@ -15758,7 +15731,6 @@ mod tests {
         v.move_selection = v.files[..2].iter().cloned().collect();
         v.delete_selection.insert(v.files[2].clone());
         // Images removed from the open folder leave the selection.
-        v.folder_paths = v.files.iter().skip(1).cloned().collect();
         let gone = v.files[0].clone();
         v.remove_from_view(std::slice::from_ref(&gone));
         assert!(!v.move_selection.contains(&gone) && v.move_selection.len() == 1);
@@ -15897,7 +15869,6 @@ mod tests {
         v.toggle_mark(&files[2]);
         assert_eq!(v.marked, vec![files[3].clone(), files[1].clone()]);
         // A marked image deleted meanwhile leaves the marks.
-        v.folder_paths = v.files.iter().cloned().collect();
         v.remove_from_view(std::slice::from_ref(&files[3]));
         assert_eq!(v.marked, vec![files[1].clone()]);
         // The mark is drawn at the image's corner while marking.
@@ -16019,22 +15990,22 @@ mod tests {
         v.filter.marked = true;
         v.rebuild();
         finish_view(&mut v, &ctx);
-        assert_eq!(&*v.visible, &[files[1].clone(), files[4].clone()]);
+        assert_eq!(&v.visible.as_slice(), &[files[1].clone(), files[4].clone()]);
         // A mark taken off while the filter is on leaves the view.
         v.toggle_mark(&files[4]);
         finish_view(&mut v, &ctx);
-        assert_eq!(&*v.visible, &[files[1].clone()]);
+        assert_eq!(&v.visible.as_slice(), &[files[1].clone()]);
         // The grid's Move selection, and both together.
         v.filter.marked = false;
         v.filter.chosen = true;
         v.move_selection = [files[1].clone(), files[2].clone()].into_iter().collect();
         v.rebuild();
         finish_view(&mut v, &ctx);
-        assert_eq!(&*v.visible, &[files[1].clone(), files[2].clone()]);
+        assert_eq!(&v.visible.as_slice(), &[files[1].clone(), files[2].clone()]);
         v.filter.marked = true;
         v.rebuild();
         finish_view(&mut v, &ctx);
-        assert_eq!(&*v.visible, &[files[1].clone()]);
+        assert_eq!(&v.visible.as_slice(), &[files[1].clone()]);
         assert!(v.filter.active());
     }
     #[test]
@@ -16099,7 +16070,7 @@ mod tests {
         finish_view(&mut v, &ctx);
         assert!(v.grid && v.move_grid.is_some());
         assert_eq!(
-            &*v.visible,
+            &v.visible.as_slice(),
             &[files[0].clone(), files[2].clone(), files[3].clone()]
         );
         // Its own page size; the grid's is kept.
@@ -16123,7 +16094,7 @@ mod tests {
         // × takes one off; Move moves the selected (none: all).
         v.take_off_marked(&files[2]);
         finish_view(&mut v, &ctx);
-        assert_eq!(&*v.visible, &[files[0].clone(), files[3].clone()]);
+        assert_eq!(&v.visible.as_slice(), &[files[0].clone(), files[3].clone()]);
         v.move_marked();
         match &v.dialog {
             Some(Dialog::Move(plan)) => {
@@ -16574,9 +16545,9 @@ mod tests {
         v.lib.settings.order = crate::model::Order::Sequential;
         let at = v.current.clone().unwrap();
         wheel(&mut v, -1.);
-        let i = v.visible.position(&at).unwrap();
+        let i = v.visible.position_of_path(&at).unwrap();
         let back = (i + v.visible.len() - 1) % v.visible.len();
-        assert_eq!(v.current, Some(v.visible[back].clone()));
+        assert_eq!(v.current, Some(v.visible.as_slice()[back].clone()));
     }
     fn delete_dialog(v: &Viewer) -> Option<Vec<PathBuf>> {
         match &v.dialog {
@@ -16592,7 +16563,7 @@ mod tests {
         v.current = Some(v.files[0].clone());
         v.rebuild();
         finish_view(&mut v, &ctx);
-        let f = v.visible.iter().cloned().collect::<Vec<_>>();
+        let f = v.visible.all();
         v.lib.settings.confirm_delete = true;
         v.delete_float = true;
         let frame = |v: &mut Viewer, events: Vec<egui::Event>| {
@@ -16657,7 +16628,7 @@ mod tests {
         let mut v = viewer(&ctx);
         let paths: Vec<PathBuf> = (0..8).map(|n| PathBuf::from(format!("{n}.jpg"))).collect();
         v.visible = paths.clone().into();
-        v.files = paths.clone();
+        v.files = paths.clone().into();
         v.grid = true;
         v.lib.settings.grid_round_full = false;
         v.lib.settings.thumbnail_count = 6;
@@ -16692,7 +16663,7 @@ mod tests {
         v.current = Some(v.files[0].clone());
         v.rebuild();
         finish_view(&mut v, &ctx);
-        let f = v.visible.iter().cloned().collect::<Vec<_>>();
+        let f = v.visible.all();
         v.lib.settings.confirm_delete = true;
         v.delete_float = true;
         v.grid = true;
@@ -16744,7 +16715,7 @@ mod tests {
         let mut v = viewer(&ctx);
         let paths: Vec<PathBuf> = (0..4).map(|n| PathBuf::from(format!("{n}.jpg"))).collect();
         v.visible = paths.clone().into();
-        v.files = paths.clone();
+        v.files = paths.clone().into();
         v.current = Some(paths[0].clone());
         v.grid = true;
         // Tags from the toolbar on the grid page: tag mode, nothing selected.
@@ -17044,7 +17015,7 @@ mod tests {
             std::fs::write(p, b"x").unwrap();
         }
         v.visible = paths.clone().into();
-        v.files = paths.clone();
+        v.files = paths.clone().into();
         v.grid = true;
         v.lib.settings.destination = dest.clone();
         // A click without the mode: the whole folder.
@@ -17356,7 +17327,8 @@ mod tests {
         // Not once it has left the list (deleted or filtered out).
         v.current = Some(v.files[0].clone());
         draws(&mut v);
-        let gone = v.files.remove(0);
+        let gone = v.files[0].clone();
+        v.files.retain(|p| p != &gone);
         v.rebuild();
         finish_view(&mut v, &ctx);
         v.current = Some(v.files[0].clone());
