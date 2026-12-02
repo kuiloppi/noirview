@@ -198,8 +198,9 @@ pub struct Engine {
     queued: HashSet<PathBuf>,
     /// Listed images whose keywords are current (from `next`).
     listed_current: HashSet<PathBuf>,
-    /// Source warnings already shown in the status.
-    warned: usize,
+    /// Source warnings shown in the status: those the source drops (the
+    /// journal answers again) leave the status too.
+    warned: Vec<String>,
     /// Watched folders whose shares are swept once the queue is empty
     /// (after a full check).
     sweep_due: Vec<usize>,
@@ -252,7 +253,7 @@ impl Engine {
             live: VecDeque::new(),
             queued: HashSet::new(),
             listed_current: HashSet::new(),
-            warned: 0,
+            warned: Vec::new(),
             sweep_due: Vec::new(),
             folders: VecDeque::new(),
             writes: vec![vec![]; roots],
@@ -262,6 +263,16 @@ impl Engine {
     }
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed) || (self.setup.stop_requested)()
+    }
+    /// The source's warnings into the status: new ones added, ones it no
+    /// longer has removed.
+    fn sync_source_warnings(&mut self) {
+        let now = self.source.warnings();
+        if now == self.warned {
+            return;
+        }
+        let old = std::mem::replace(&mut self.warned, now.clone());
+        self.update(|s| merge_source_warnings(&mut s.warnings, &old, &now));
     }
     fn update(&self, f: impl FnOnce(&mut Status)) {
         let mut s = self.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -318,7 +329,7 @@ impl Engine {
                 }
             }
         }
-        warnings.extend(self.source.warnings());
+        self.sync_source_warnings();
         self.update(|s| {
             s.last_check = Some(total);
             s.last_check_at = source::now_secs();
@@ -574,17 +585,7 @@ impl Engine {
             }
             // Warnings from live watching (e.g. the journal became unreadable)
             // show at once, not only after the next change check.
-            let warnings = self.source.warnings();
-            if warnings.len() != self.warned {
-                self.warned = warnings.len();
-                self.update(|s| {
-                    for w in warnings {
-                        if !s.warnings.contains(&w) {
-                            s.warnings.push(w);
-                        }
-                    }
-                });
-            }
+            self.sync_source_warnings();
             if self.check_now.swap(false, Ordering::Relaxed) {
                 self.catch_up(None, true);
             } else if self.deep_due() {
@@ -662,6 +663,15 @@ impl Engine {
 /// The change journal is used when the setting allows it and the USN
 /// service is running (a stopped service: folders are listed, and Settings
 /// says the service is not running).
+/// `shown` keeps its other warnings; of the source's, those in `now`.
+fn merge_source_warnings(shown: &mut Vec<String>, old: &[String], now: &[String]) {
+    shown.retain(|w| !old.contains(w) || now.contains(w));
+    for w in now {
+        if !shown.contains(w) {
+            shown.push(w.clone());
+        }
+    }
+}
 pub fn journal_wanted(settings: &Settings) -> bool {
     settings.watch_use_journal && crate::usn::state() == crate::usn::State::Running
 }
@@ -763,6 +773,17 @@ impl Drop for Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_warning_the_source_drops_leaves_the_status() {
+        let lost = "Live changes from the change journal unavailable (x)".to_string();
+        let other = "Keyword index unavailable: y".to_string();
+        let mut shown = vec![other.clone()];
+        merge_source_warnings(&mut shown, &[], std::slice::from_ref(&lost));
+        assert_eq!(shown, vec![other.clone(), lost.clone()]);
+        // The journal answers again: only the source's warning goes.
+        merge_source_warnings(&mut shown, std::slice::from_ref(&lost), &[]);
+        assert_eq!(shown, vec![other]);
+    }
     use source::DirectorySource;
 
     fn jpeg(path: &Path, shade: u8) {
