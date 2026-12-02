@@ -5211,10 +5211,12 @@ impl Viewer {
                 .grid_start
                 .min(self.visible.len().saturating_sub(1) / count * count);
         }
-        let ghosts = self
-            .grid_ghosts
-            .as_ref()
-            .filter(|g| g.count == count && !all);
+        // The scrolling grid shows them too, until it is scrolled.
+        let ghosts = self.grid_ghosts.as_ref().filter(|g| {
+            g.count == count
+                && (!all || (g.start == self.grid_start && self.move_grid_scroll == 0.))
+        });
+        let ghosted = ghosts.is_some();
         let deleted: HashSet<PathBuf> = ghosts.map(|g| g.deleted.clone()).unwrap_or_default();
         let ghost_textures = ghosts.map(|g| g.textures.clone()).unwrap_or_default();
         let paths: Vec<_> = match ghosts {
@@ -5309,10 +5311,15 @@ impl Viewer {
             let after = ((-offset).max(0.) / row_height).ceil() as usize;
             let first = self.grid_start.saturating_sub(before * columns);
             let end = (self.grid_start + (l.rows + after) * columns).min(len);
-            first_row = -(((self.grid_start - first) / columns) as isize);
-            ui.set_clip_rect(rect.expand2(Vec2::new(16., 4.)).intersect(clip));
-            let paths: Vec<PathBuf> = self.visible.page(first, end - first);
-            (paths, rect.center() - used / 2. + Vec2::new(0., offset))
+            if ghosted {
+                // Deleted tiles stay marked where they were.
+                (paths, rect.center() - used / 2.)
+            } else {
+                first_row = -(((self.grid_start - first) / columns) as isize);
+                ui.set_clip_rect(rect.expand2(Vec2::new(16., 4.)).intersect(clip));
+                let paths: Vec<PathBuf> = self.visible.page(first, end - first);
+                (paths, rect.center() - used / 2. + Vec2::new(0., offset))
+            }
         } else {
             (paths, rect.center() - used / 2.)
         };
@@ -6990,6 +6997,7 @@ impl Viewer {
                 start.saturating_sub(step)
             };
             if to != start {
+                self.grid_ghosts = None;
                 let moved = (to as f32 - start as f32) / columns as f32;
                 self.move_grid_scroll += moved * self.grid_row_height;
                 self.grid_start = to;
@@ -14937,6 +14945,36 @@ mod tests {
         v.active_selection().clear();
         v.select_paths(all[..2].to_vec());
         assert_eq!(v.delete_selection, all[..2].iter().cloned().collect());
+    }
+    #[test]
+    fn the_scrolling_grid_keeps_deleted_tiles_marked_until_it_scrolls() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let paths: Vec<PathBuf> = (0..12)
+            .map(|n| PathBuf::from(format!("{n:02}.jpg")))
+            .collect();
+        v.visible = paths.clone().into();
+        v.files = paths.clone().into();
+        v.grid = true;
+        v.lib.settings.grid_scroll_on = true;
+        v.lib.settings.grid_round_full = false;
+        v.lib.settings.thumbnail_count = 3;
+        v.grid_columns = 3;
+        v.grid_row_height = 100.;
+        assert!(v.move_grid_all());
+        v.remove_from_view(std::slice::from_ref(&paths[1]));
+        let g = v.grid_ghosts.as_ref().expect("marked like a page");
+        assert!(g.deleted.contains(&paths[1]) && g.start == v.grid_start);
+        // Scrolling on: the list goes on without them.
+        v.visible = paths
+            .iter()
+            .filter(|p| *p != &paths[1])
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        v.grid_page(true);
+        assert!(v.grid_ghosts.is_none());
+        assert_eq!(v.grid_start, 3);
     }
     #[test]
     fn deleted_tiles_stay_until_the_page_changes_and_next_page_skips_nothing() {
