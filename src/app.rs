@@ -2311,6 +2311,9 @@ pub struct Viewer {
     /// The grid's columns and row height last drawn (the Move grid's one
     /// page steps by them).
     grid_columns: usize,
+    /// Rows on screen in the scrolling grid (its tiles may be more than
+    /// the page size: full rows).
+    grid_rows: usize,
     grid_row_height: f32,
     /// Where the image was drawn last frame (the mark goes at its corner).
     image_rect: Option<Rect>,
@@ -2566,6 +2569,7 @@ impl Viewer {
             move_grid: None,
             move_grid_scroll: 0.,
             grid_columns: 1,
+            grid_rows: 0,
             grid_row_height: 0.,
             image_rect: None,
             dialog: None,
@@ -3206,7 +3210,7 @@ impl Viewer {
         let count = self.shown_count();
         if self.grid_ghosts.as_ref().is_none_or(|g| g.count != count) {
             self.grid_ghosts = Some(GridGhosts {
-                page: self.page_paths().0,
+                page: self.ghost_page(),
                 deleted: HashSet::new(),
                 textures: HashMap::new(),
                 start: self.grid_start,
@@ -3244,7 +3248,7 @@ impl Viewer {
             let (page, start, mut deleted, mut textures, above, below) = match ghosts {
                 Some(g) => (g.page, g.start, g.deleted, g.textures, g.above, g.below),
                 None => (
-                    self.page_paths().0,
+                    self.ghost_page(),
                     self.grid_start,
                     HashSet::new(),
                     HashMap::new(),
@@ -3760,6 +3764,9 @@ impl Viewer {
             return;
         }
         if self.lib.settings.confirm_delete {
+            // Their thumbnails are kept now, while they are on screen: the
+            // deleted tiles stay marked with their images after the answer.
+            self.freeze_grid_page(&paths);
             self.dialog = Some(Dialog::Delete(paths));
         } else {
             self.delete(paths);
@@ -5313,6 +5320,7 @@ impl Viewer {
             let columns = l.columns.max(1);
             let row_height = cell.y + GAP;
             self.grid_columns = columns;
+            self.grid_rows = l.rows;
             self.grid_row_height = row_height;
             let len = self.visible.len();
             let last = len.div_ceil(columns).saturating_sub(l.rows) * columns;
@@ -5425,9 +5433,10 @@ impl Viewer {
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                     Color32::WHITE,
                 );
-            } else {
+            } else if !gone {
+                // (A deleted tile without its kept thumbnail shows its mark only.)
                 let failed = self.images.failure(&key).is_some();
-                loaded &= failed || gone;
+                loaded &= failed;
                 painter.text(
                     image_rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -5698,6 +5707,16 @@ impl Viewer {
         }
     }
     /// Page size in use (see `grid_layout::effective`).
+    /// The tiles a marked page keeps: the page, or in the scrolling grid
+    /// every tile on screen (full rows).
+    fn ghost_page(&mut self) -> Vec<PathBuf> {
+        let on_screen = self.grid_rows * self.grid_columns;
+        if self.move_grid_all() && on_screen > 0 {
+            let count = self.grid_count().max(on_screen);
+            return self.visible.page(self.grid_start, count);
+        }
+        self.page_paths().0
+    }
     /// The page size, or the marked page's while only the deletion made it
     /// smaller (a short list fills one page, which shrinks with it): the
     /// tiles keep their size and place, the deleted ones marked.
@@ -12750,7 +12769,7 @@ ui.horizontal(|ui|{if self.hover.button(ui,"Remove",false,true,true){self.lib.hi
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Delete(paths)=>{ui.heading("Move to Recycle Bin?");
 ui.label(format!("{} image(s) and their metadata sidecars will be moved to Recycle Bin.",paths.len()));for line in delete_dialog_lines(&paths){ui.label(line);}ui.horizontal(|ui|{if self.hover.button(ui,"Move to Recycle Bin",false,!self.busy && !self.view_pending,true){self.delete(paths);close=true;}
-if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
+if self.hover.button(ui,"Cancel",false,true,false){if self.grid_ghosts.as_ref().is_some_and(|g|g.deleted.is_empty()){self.grid_ghosts=None;}close=true;}});},
             Dialog::RestoreDeleted(paths)=>{ui.heading("Restore from Recycle Bin?");
 ui.label(format!("{} image(s) deleted last will be moved back to their folders.",paths.len()));for line in delete_dialog_lines(&paths){ui.label(line);}ui.horizontal(|ui|{if self.hover.button(ui,"Restore",false,!self.busy && !self.view_pending,false){self.restore_deleted();close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
@@ -15138,6 +15157,23 @@ mod tests {
         assert!(v.grid_ghosts.is_none(), "its row has left the screen");
         // The list goes on from the page's first image (06, now at 5).
         assert_eq!(v.grid_start, 3);
+        // A page of 10 shown as 3 full rows of 4: the last tiles on screen
+        // are marked too.
+        let mut w = viewer(&ctx);
+        let many: Vec<PathBuf> = (0..20)
+            .map(|n| PathBuf::from(format!("{n:02}.jpg")))
+            .collect();
+        w.visible = many.clone().into();
+        w.grid = true;
+        w.lib.settings.grid_scroll_on = true;
+        w.lib.settings.grid_round_full = false;
+        w.lib.settings.thumbnail_count = 10;
+        w.grid_columns = 4;
+        w.grid_rows = 3;
+        w.remove_from_view(&[many[1].clone(), many[11].clone()]);
+        let g = w.grid_ghosts.as_ref().unwrap();
+        assert_eq!(g.page, many[..12].to_vec());
+        assert!(g.deleted.contains(&many[11]) && g.deleted.contains(&many[1]));
         // Near the end, a short last row: 4 rows of 3 show 03..13 (11).
         let paths: Vec<PathBuf> = (0..14)
             .map(|n| PathBuf::from(format!("{n:02}.jpg")))
@@ -16909,6 +16945,17 @@ mod tests {
         let g = v.grid_ghosts.as_ref().unwrap();
         assert_eq!(g.page, paths[..6].to_vec());
         assert_eq!(g.deleted, gone.iter().cloned().collect());
+        // With a confirmation the page is kept when it opens (its tiles are
+        // on screen then), not after the answer.
+        let mut c = viewer(&ctx);
+        c.visible = paths.clone().into();
+        c.grid = true;
+        c.lib.settings.grid_round_full = false;
+        c.lib.settings.thumbnail_count = 6;
+        c.lib.settings.confirm_delete = true;
+        c.request_delete(gone.to_vec());
+        assert!(matches!(c.dialog, Some(Dialog::Delete(_))));
+        assert_eq!(c.grid_ghosts.as_ref().unwrap().page, paths[..6].to_vec());
         // A deletion that removed nothing leaves no frozen page behind.
         let mut v = viewer(&ctx);
         v.visible = paths.clone().into();
