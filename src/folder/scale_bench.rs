@@ -94,9 +94,10 @@ fn scale_bench_folder_open() {
         );
         assert_eq!(files.len(), count);
 
-        // The worker builds the path set that the UI receives with the list.
+        // The worker indexes its list once; the UI receives it shared.
         let before = bench::live();
         let started = Instant::now();
+        let files: crate::model::Files = files.into();
         let snapshot = FileSnapshot::new(&files);
         report(
             NAME,

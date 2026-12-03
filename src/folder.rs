@@ -50,9 +50,10 @@ pub struct FileSnapshot {
     pub files: model::Files,
 }
 impl FileSnapshot {
-    fn new(paths: &[PathBuf]) -> Self {
+    /// Shares the worker's list (no copy).
+    fn new(files: &model::Files) -> Self {
         Self {
-            files: paths.to_vec().into(),
+            files: files.clone(),
         }
     }
 }
@@ -334,7 +335,7 @@ fn run(
     let mut skipped = 0;
     // Fingerprints from the first listing: the initial pass checks the cache
     // against them without asking the file system for each file again.
-    let (mut files, mut listed, created, skip_note) = match model::scan(&folder, recursive) {
+    let (files, mut listed, created, skip_note) = match model::scan(&folder, recursive) {
         Ok(scanned) => {
             let note = skip_change(&mut skipped, &scanned);
             (scanned.paths, scanned.listed, scanned.created, note)
@@ -344,6 +345,8 @@ fn run(
             return;
         }
     };
+    // One list, shared with the UI: edits here copy it first.
+    let mut files: model::Files = files.into();
     if !current() || !send(Update::Files(FileSnapshot::new(&files))) {
         return;
     }
@@ -430,7 +433,6 @@ fn run(
     for path in &files {
         work.schedule(path.clone(), force, false);
     }
-    let mut known: HashSet<_> = files.iter().cloned().collect();
     let mut progress = Progress {
         total: work.pending.len(),
         ..Default::default()
@@ -476,18 +478,17 @@ fn run(
             // Images that appeared or disappeared, one by one: no listing.
             if !incoming.rescan && !incoming.members.is_empty() {
                 let mut removed = HashSet::new();
-                let mut added = false;
+                let mut new = Vec::new();
                 for path in &incoming.members {
                     let in_scope = path.starts_with(&folder)
                         && (recursive || path.parent() == Some(folder.as_path()));
                     let present = in_scope
                         && model::supported(path)
                         && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
-                    if present && known.insert(path.clone()) {
-                        files.push(path.clone());
+                    if present && !files.contains(path) && !new.contains(path) {
                         work.schedule(path.clone(), true, true);
-                        added = true;
-                    } else if !present && known.remove(path) {
+                        new.push(path.clone());
+                    } else if !present && files.contains(path) && !removed.contains(path) {
                         cached.remove(&keyword_index::key(path));
                         if let Some(db) = &index {
                             let _ = db.remove(&folder, recursive, path);
@@ -495,6 +496,7 @@ fn run(
                         removed.insert(path.clone());
                     }
                 }
+                let added = files.extend(new) > 0;
                 if !removed.is_empty() {
                     files.retain(|p| !removed.contains(p));
                 }
@@ -519,17 +521,16 @@ fn run(
                             send(Update::Warning(note));
                         }
                         let next = scanned.paths.clone();
-                        if next != files {
+                        if next.as_slice() != &files[..] {
                             let valid: HashSet<_> =
                                 next.iter().map(|p| keyword_index::key(p)).collect();
                             cached.retain(|p, _| valid.contains(p));
                             for path in &next {
-                                if !known.contains(path) {
+                                if !files.contains(path) {
                                     work.schedule(path.clone(), true, true);
                                 }
                             }
-                            known = next.iter().cloned().collect();
-                            files = next;
+                            files = next.into();
                             if !send(Update::Files(FileSnapshot::new(&files))) {
                                 return;
                             }
@@ -561,7 +562,7 @@ fn run(
                 }
             } else {
                 for path in incoming.dirty {
-                    if known.contains(&path) {
+                    if files.contains(&path) {
                         work.schedule(path, true, true);
                     }
                 }
@@ -587,7 +588,7 @@ fn run(
             }
         }
         if let Some((path, force)) = work.pop() {
-            if known.contains(&path) {
+            if files.contains(&path) {
                 // Only the initial pass (not forced) uses the listing.
                 let listed = listed.remove(&path).filter(|_| !force);
                 if let Some(item) = index_one(

@@ -1649,6 +1649,41 @@ impl Files {
         inner.paths.push(path);
         true
     }
+    /// Adds the paths not there yet at the end, in their order; the index
+    /// takes them in one merge. Returns how many were added.
+    pub fn extend(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let new: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| !self.contains(p) && seen.insert(p.clone()))
+            .collect();
+        if new.is_empty() {
+            return 0;
+        }
+        let added = new.len();
+        let inner = std::sync::Arc::make_mut(&mut self.0);
+        let first = inner.paths.len() as u32;
+        inner.paths.extend(new);
+        let paths = &inner.paths;
+        let mut fresh: Vec<u32> = (first..paths.len() as u32).collect();
+        fresh.sort_unstable_by(|a, b| paths[*a as usize].cmp(&paths[*b as usize]));
+        let old = std::mem::take(&mut inner.by_path);
+        let mut merged = Vec::with_capacity(old.len() + fresh.len());
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() && j < fresh.len() {
+            if paths[old[i] as usize] <= paths[fresh[j] as usize] {
+                merged.push(old[i]);
+                i += 1;
+            } else {
+                merged.push(fresh[j]);
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&old[i..]);
+        merged.extend_from_slice(&fresh[j..]);
+        inner.by_path = merged;
+        added
+    }
     /// Keeps the paths `keep` accepts, in order (the index is renumbered,
     /// not sorted again).
     pub fn retain(&mut self, mut keep: impl FnMut(&PathBuf) -> bool) {
@@ -2480,6 +2515,15 @@ mod tests {
         files.reorder(|paths| paths.sort());
         assert_eq!(files.to_vec(), vec![path(0), path(2), path(5)]);
         assert_eq!(files.index_of(&path(5)), Some(2));
+        // A batch: new ones at the end, in order, each once; the index merged.
+        assert_eq!(files.extend([path(9), path(1), path(2), path(1)]), 2);
+        assert_eq!(
+            files.to_vec(),
+            vec![path(0), path(2), path(5), path(9), path(1)]
+        );
+        for (i, p) in files.iter().enumerate() {
+            assert_eq!(files.index_of(p), Some(i));
+        }
     }
     use std::collections::HashSet;
     #[test]

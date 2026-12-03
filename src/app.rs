@@ -5316,7 +5316,11 @@ impl Viewer {
             self.grid_row_height = row_height;
             let len = self.visible.len();
             let last = len.div_ceil(columns).saturating_sub(l.rows) * columns;
-            self.grid_start = (self.grid_start / columns * columns).min(last);
+            // A marked page keeps its place (the list may have become
+            // shorter than the page reaches).
+            if ghost_rows.is_none() {
+                self.grid_start = (self.grid_start / columns * columns).min(last);
+            }
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             self.move_grid_scroll *= (1. - dt * 14.).clamp(0., 1.);
             if self.move_grid_scroll.abs() < 0.5 {
@@ -5333,10 +5337,11 @@ impl Viewer {
                 // Deleted tiles stay marked where they were; the rows that
                 // left slide out like the list's own.
                 let up = before.min(above.len() / columns);
-                let down = after.min(below.len() / columns);
+                // The list's last row may be short: it is the last one.
+                let down = after.min(below.len().div_ceil(columns));
                 let mut rows = above[above.len() - up * columns..].to_vec();
                 rows.extend(paths);
-                rows.extend_from_slice(&below[..down * columns]);
+                rows.extend_from_slice(&below[..(down * columns).min(below.len())]);
                 first_row = -(up as isize);
                 ui.set_clip_rect(rect.expand2(Vec2::new(16., 4.)).intersect(clip));
                 (rows, rect.center() - used / 2. + Vec2::new(0., offset))
@@ -7018,7 +7023,9 @@ impl Viewer {
             let last = self.visible.len().div_ceil(columns).saturating_sub(rows) * columns;
             let start = self.grid_start / columns * columns;
             let to = if next {
-                (start + step).min(last)
+                // Never backwards: after a deletion near the end the list can
+                // end before the page shown.
+                (start + step).min(last.max(start))
             } else {
                 start.saturating_sub(step)
             };
@@ -7134,9 +7141,14 @@ impl Viewer {
             else {
                 return false;
             };
+            // The bottom row leaves: a short last row of the list is all of it.
+            let tail = match g.page.len() % columns {
+                0 => columns,
+                short => short,
+            };
             let mut page = self.visible.page(first - columns, columns);
-            page.extend_from_slice(&g.page[..g.page.len() - columns]);
-            let mut below = g.page[g.page.len() - columns..].to_vec();
+            page.extend_from_slice(&g.page[..g.page.len() - tail]);
+            let mut below = g.page[g.page.len() - tail..].to_vec();
             below.extend(std::mem::take(&mut g.below));
             below.truncate(GHOST_ROWS_KEPT * columns);
             g.below = below;
@@ -15116,6 +15128,29 @@ mod tests {
         assert!(v.grid_ghosts.is_none(), "its row has left the screen");
         // The list goes on from the page's first image (06, now at 5).
         assert_eq!(v.grid_start, 3);
+        // Near the end, a short last row: 4 rows of 3 show 03..13 (11).
+        let paths: Vec<PathBuf> = (0..14)
+            .map(|n| PathBuf::from(format!("{n:02}.jpg")))
+            .collect();
+        v.lib.settings.thumbnail_count = 12;
+        v.visible = paths.clone().into();
+        v.grid_start = 3;
+        v.move_grid_scroll = 0.;
+        v.remove_from_view(std::slice::from_ref(&paths[7]));
+        let rest: Vec<PathBuf> = paths.iter().filter(|p| *p != &paths[7]).cloned().collect();
+        v.visible = rest.clone().into();
+        assert_eq!(v.grid_ghosts.as_ref().unwrap().page.len(), 11);
+        // Next at the end: the list now ends earlier; the page does not go back.
+        v.grid_page(true);
+        assert_eq!(v.grid_start, 3);
+        assert!(v.grid_ghosts.is_some());
+        // Up a row: only the short row (12, 13) leaves; 11 stays.
+        v.grid_page(false);
+        let g = v.grid_ghosts.as_ref().unwrap();
+        assert_eq!(v.grid_start, 0);
+        assert_eq!(g.page[..3], paths[0..3]);
+        assert_eq!(g.page[3..], paths[3..12]);
+        assert_eq!(g.below, paths[12..14]);
     }
     #[test]
     fn deleted_tiles_stay_until_the_page_changes_and_next_page_skips_nothing() {
