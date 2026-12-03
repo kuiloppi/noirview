@@ -3203,7 +3203,7 @@ impl Viewer {
         if !self.grid {
             return;
         }
-        let count = self.grid_count();
+        let count = self.shown_count();
         if self.grid_ghosts.as_ref().is_none_or(|g| g.count != count) {
             self.grid_ghosts = Some(GridGhosts {
                 page: self.page_paths().0,
@@ -3239,7 +3239,7 @@ impl Viewer {
             .unwrap_or(0);
         let removed: HashSet<_> = paths.iter().collect();
         if self.grid {
-            let count = self.grid_count();
+            let count = self.shown_count();
             let ghosts = self.grid_ghosts.take().filter(|g| g.count == count);
             let (page, start, mut deleted, mut textures, above, below) = match ghosts {
                 Some(g) => (g.page, g.start, g.deleted, g.textures, g.above, g.below),
@@ -5219,7 +5219,7 @@ impl Viewer {
         }
         // The controls may have changed the page or its size: pick the tiles
         // afterwards so this frame draws (and times) the page now selected.
-        let count = self.grid_count();
+        let count = self.shown_count();
         let all = self.move_grid_all();
         if !all {
             self.grid_start = self
@@ -5698,6 +5698,16 @@ impl Viewer {
         }
     }
     /// Page size in use (see `grid_layout::effective`).
+    /// The page size, or the marked page's while only the deletion made it
+    /// smaller (a short list fills one page, which shrinks with it): the
+    /// tiles keep their size and place, the deleted ones marked.
+    fn shown_count(&self) -> usize {
+        let count = self.grid_count();
+        match &self.grid_ghosts {
+            Some(g) if g.count > count && count == self.visible.len() => g.count,
+            _ => count,
+        }
+    }
     fn grid_count(&self) -> usize {
         crate::grid_layout::effective(
             self.page_size_setting(),
@@ -15151,6 +15161,42 @@ mod tests {
         assert_eq!(g.page[..3], paths[0..3]);
         assert_eq!(g.page[3..], paths[3..12]);
         assert_eq!(g.below, paths[12..14]);
+    }
+    #[test]
+    fn a_short_list_on_one_page_keeps_its_marked_page_after_deletions() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let paths: Vec<PathBuf> = (0..11)
+            .map(|n| PathBuf::from(format!("{n:02}.jpg")))
+            .collect();
+        v.visible = paths.clone().into();
+        v.files = paths.clone().into();
+        v.grid = true;
+        v.lib.settings.grid_round_full = true;
+        v.lib.settings.thumbnail_count = 12;
+        // Rounded to the list: one page of 11.
+        assert_eq!(v.grid_count(), 11);
+        v.remove_from_view(std::slice::from_ref(&paths[4]));
+        let without = |gone: &[usize]| -> VisibleFiles {
+            paths
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !gone.contains(i))
+                .map(|(_, p)| p.clone())
+                .collect::<Vec<_>>()
+                .into()
+        };
+        v.visible = without(&[4]);
+        // The page would shrink to 10: the marked page keeps 11.
+        assert_eq!(v.grid_count(), 10);
+        assert_eq!(v.shown_count(), 11);
+        // A second deletion keeps the first mark.
+        v.remove_from_view(std::slice::from_ref(&paths[7]));
+        v.visible = without(&[4, 7]);
+        let g = v.grid_ghosts.as_ref().unwrap();
+        assert!(g.deleted.contains(&paths[4]) && g.deleted.contains(&paths[7]));
+        assert_eq!(g.page, paths);
+        assert_eq!(v.shown_count(), 11);
     }
     #[test]
     fn deleted_tiles_stay_until_the_page_changes_and_next_page_skips_nothing() {
