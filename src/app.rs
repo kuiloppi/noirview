@@ -104,6 +104,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "grid_random_both",
         "filter_per_view",
         "grid_wheel_pages",
+        "grid_wheel_down_next",
         "grid_page_wrap",
         "grid_position_bar",
         "grid_position_bar_pages",
@@ -856,6 +857,9 @@ struct GridGhosts {
     /// the page, drawn while they slide out (a few rows each).
     above: Vec<PathBuf>,
     below: Vec<PathBuf>,
+    /// The page size setting it was made with: while it is the same, the
+    /// marked page keeps its size although the list's rounding changes.
+    setting: usize,
 }
 /// Rows kept above and below a marked page for its slide.
 const GHOST_ROWS_KEPT: usize = 4;
@@ -3217,6 +3221,7 @@ impl Viewer {
                 count,
                 above: Vec::new(),
                 below: Vec::new(),
+                setting: self.page_size_setting(),
             });
         }
         let keys: Vec<_> = paths
@@ -3272,6 +3277,7 @@ impl Viewer {
                     count,
                     above,
                     below,
+                    setting: self.page_size_setting(),
                 });
             }
         }
@@ -5717,13 +5723,16 @@ impl Viewer {
         }
         self.page_paths().0
     }
-    /// The page size, or the marked page's while only the deletion made it
-    /// smaller (a short list fills one page, which shrinks with it): the
-    /// tiles keep their size and place, the deleted ones marked.
+    /// The page size, or the marked page's while only the list changed it
+    /// (a deletion can end the rounding to a full grid, or shrink a page of
+    /// all the images): the tiles keep their size and place, the deleted
+    /// ones marked.
     fn shown_count(&self) -> usize {
         let count = self.grid_count();
         match &self.grid_ghosts {
-            Some(g) if g.count > count && count == self.visible.len() => g.count,
+            // The list got shorter (a page of all its images, or one no
+            // longer rounded up to a full grid): the marked page stays.
+            Some(g) if g.count != count && g.setting == self.page_size_setting() => g.count,
             _ => count,
         }
     }
@@ -10646,6 +10655,11 @@ impl Viewer {
                 );
                 h.check(
                     ui,
+                    &mut s.grid_wheel_down_next,
+                    "In the grid, scroll down for the next row or page (like a page scrolls)",
+                );
+                h.check(
+                    ui,
                     &mut s.grid_page_wrap,
                     "Grid pages wrap around: back from the first page to the last, on from the last to the first (In order pages)",
                 );
@@ -14171,7 +14185,10 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             && pos
                 .and_then(|p| ctx.layer_id_at(p))
                 .is_some_and(|layer| layer.order == egui::Order::Background);
-        self.wheel.set_up_next(s.wheel_up_next);
+        // The grid's own direction, if chosen: down for the next row / page.
+        let grid_pages = self.grid && !big;
+        self.wheel
+            .set_up_next(s.wheel_up_next && !(grid_pages && s.grid_wheel_down_next));
         let points_per_line = ctx.options(|options| options.line_scroll_speed);
         let steps = ctx.input(|input| {
             self.wheel
@@ -15233,6 +15250,48 @@ mod tests {
         assert!(g.deleted.contains(&paths[4]) && g.deleted.contains(&paths[7]));
         assert_eq!(g.page, paths);
         assert_eq!(v.shown_count(), 11);
+    }
+    #[test]
+    fn the_marked_page_stays_when_a_deletion_ends_the_rounding_to_a_full_grid() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.grid_area = Some(crate::grid_layout::Area {
+            width: 1904.,
+            height: 980.,
+            gap: 12.,
+            caption: 36.,
+        });
+        v.grid = true;
+        v.lib.settings.grid_round_full = true;
+        // A setting that is not a full grid, rounded up to one only while
+        // the list has enough images for it.
+        let area = v.grid_area.unwrap();
+        let setting = (13..60)
+            .find(|n| !crate::grid_layout::is_full(*n, area))
+            .unwrap();
+        let full = crate::grid_layout::round_up(setting, usize::MAX, area);
+        v.lib.settings.thumbnail_count = setting;
+        let paths: Vec<PathBuf> = (0..full)
+            .map(|n| PathBuf::from(format!("{n:03}.jpg")))
+            .collect();
+        v.visible = paths.clone().into();
+        assert_eq!(v.grid_count(), full);
+        let gone = [paths[4].clone(), paths[6].clone(), paths[11].clone()];
+        v.freeze_grid_page(&gone);
+        // The folder watcher reports the first one before the deletion ends:
+        // the list no longer fills the full grid.
+        v.visible = paths
+            .iter()
+            .filter(|p| *p != &gone[0])
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        assert_ne!(v.grid_count(), full);
+        assert_eq!(v.shown_count(), full);
+        v.remove_from_view(&gone);
+        let g = v.grid_ghosts.as_ref().unwrap();
+        assert_eq!(g.page, paths);
+        assert_eq!(g.deleted, gone.iter().cloned().collect());
     }
     #[test]
     fn deleted_tiles_stay_until_the_page_changes_and_next_page_skips_nothing() {

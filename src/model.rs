@@ -737,6 +737,9 @@ pub struct Settings {
     pub grid_presets: Vec<usize>,
     pub confirm_preset_remove: bool,
     pub grid_wheel_pages: bool,
+    /// In the grid, the wheel turned down brings the next row or page (as
+    /// a page scrolls), whatever `wheel_up_next` says for single images.
+    pub grid_wheel_down_next: bool,
     pub show_favorites_button: bool,
     pub thumbnail_cache_mb: usize,
     /// Folder for the thumbnail cache; empty keeps it next to the user data.
@@ -995,6 +998,7 @@ impl Default for Settings {
             grid_presets: Vec::new(),
             confirm_preset_remove: true,
             grid_wheel_pages: true,
+            grid_wheel_down_next: false,
             show_favorites_button: true,
             thumbnail_cache_mb: 512,
             thumbnail_cache_dir: PathBuf::new(),
