@@ -844,7 +844,7 @@ pub fn apply_keywords(
             .map(|m| m.tags != item.tags)
             .unwrap_or(!item.tags.is_empty());
         if differs {
-            lib.photos.entry(item.path).or_default().tags = item.tags;
+            lib.photos.entry(item.path).or_default().tags = item.tags.into();
             changed = true;
         }
     }
@@ -1584,7 +1584,7 @@ mod tests {
             ..old.clone()
         };
         loader.finish_write(&path);
-        lib.photos.entry(path.clone()).or_default().tags = BTreeSet::from(["edited".into()]);
+        lib.photos.entry(path.clone()).or_default().tags = ["edited"].into_iter().collect();
         assert!(!apply_keywords(
             &mut lib,
             &paths,

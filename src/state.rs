@@ -688,7 +688,6 @@ mod tests {
     use super::*;
     use crate::model::PhotoMeta;
     use crossbeam_channel::{unbounded, Receiver};
-    use std::collections::BTreeSet;
 
     fn store(dir: &Path) -> Store {
         Store {
@@ -726,7 +725,7 @@ mod tests {
                 rebound_from: None,
                 favorite: true,
                 elite: true,
-                tags: BTreeSet::from(["night".into(), "日本語".into()]),
+                tags: ["night", "日本語"].into_iter().collect(),
             },
         );
         lib.tags.insert("night".into());

@@ -852,7 +852,13 @@ struct GridGhosts {
     textures: HashMap<PathBuf, (egui::TextureHandle, [u32; 2])>,
     start: usize,
     count: usize,
+    /// The scrolling grid, a row at a time: rows that left above or below
+    /// the page, drawn while they slide out (a few rows each).
+    above: Vec<PathBuf>,
+    below: Vec<PathBuf>,
 }
+/// Rows kept above and below a marked page for its slide.
+const GHOST_ROWS_KEPT: usize = 4;
 /// List length, first and last path, enabled, cache size.
 type PregenKey = (
     usize,
@@ -3205,6 +3211,8 @@ impl Viewer {
                 textures: HashMap::new(),
                 start: self.grid_start,
                 count,
+                above: Vec::new(),
+                below: Vec::new(),
             });
         }
         let keys: Vec<_> = paths
@@ -3233,13 +3241,15 @@ impl Viewer {
         if self.grid {
             let count = self.grid_count();
             let ghosts = self.grid_ghosts.take().filter(|g| g.count == count);
-            let (page, start, mut deleted, mut textures) = match ghosts {
-                Some(g) => (g.page, g.start, g.deleted, g.textures),
+            let (page, start, mut deleted, mut textures, above, below) = match ghosts {
+                Some(g) => (g.page, g.start, g.deleted, g.textures, g.above, g.below),
                 None => (
                     self.page_paths().0,
                     self.grid_start,
                     HashSet::new(),
                     HashMap::new(),
+                    Vec::new(),
+                    Vec::new(),
                 ),
             };
             for p in page.iter().filter(|p| removed.contains(p)) {
@@ -3256,6 +3266,8 @@ impl Viewer {
                     textures,
                     start,
                     count,
+                    above,
+                    below,
                 });
             }
         }
@@ -3492,7 +3504,7 @@ impl Viewer {
                             Ok(tags) => {
                                 self.lib.learn_tags(&tags);
                                 self.lib.rebind_file(&p);
-                                self.lib.photos.entry(p).or_default().tags = tags;
+                                self.lib.photos.entry(p).or_default().tags = tags.into();
                                 count += 1;
                             }
                             Err(e) => errors.push(e),
@@ -4069,9 +4081,12 @@ impl Viewer {
             return;
         };
         if i == 0 {
-            // Image 1: a favorite folder's saved place starts over.
+            // Image 1: a favorite folder's saved place starts over, and so
+            // does the round the "every image has been shown" notice counts.
             self.forget_place();
             self.nav.start_over(&self.visible);
+            self.round_seen.clear();
+            self.round_last = None;
         }
         self.current = Some(p.clone());
         self.lib.last_image = Some(p.clone());
@@ -5212,11 +5227,14 @@ impl Viewer {
                 .min(self.visible.len().saturating_sub(1) / count * count);
         }
         // The scrolling grid shows them too, until it is scrolled.
-        let ghosts = self.grid_ghosts.as_ref().filter(|g| {
-            g.count == count
-                && (!all || (g.start == self.grid_start && self.move_grid_scroll == 0.))
-        });
-        let ghosted = ghosts.is_some();
+        if all {
+            self.settle_ghosts();
+        }
+        let ghosts = self
+            .grid_ghosts
+            .as_ref()
+            .filter(|g| g.count == count && (!all || g.start == self.grid_start));
+        let ghost_rows = ghosts.map(|g| (g.above.clone(), g.below.clone()));
         let deleted: HashSet<PathBuf> = ghosts.map(|g| g.deleted.clone()).unwrap_or_default();
         let ghost_textures = ghosts.map(|g| g.textures.clone()).unwrap_or_default();
         let paths: Vec<_> = match ghosts {
@@ -5311,9 +5329,17 @@ impl Viewer {
             let after = ((-offset).max(0.) / row_height).ceil() as usize;
             let first = self.grid_start.saturating_sub(before * columns);
             let end = (self.grid_start + (l.rows + after) * columns).min(len);
-            if ghosted {
-                // Deleted tiles stay marked where they were.
-                (paths, rect.center() - used / 2.)
+            if let Some((above, below)) = ghost_rows {
+                // Deleted tiles stay marked where they were; the rows that
+                // left slide out like the list's own.
+                let up = before.min(above.len() / columns);
+                let down = after.min(below.len() / columns);
+                let mut rows = above[above.len() - up * columns..].to_vec();
+                rows.extend(paths);
+                rows.extend_from_slice(&below[..down * columns]);
+                first_row = -(up as isize);
+                ui.set_clip_rect(rect.expand2(Vec2::new(16., 4.)).intersect(clip));
+                (rows, rect.center() - used / 2. + Vec2::new(0., offset))
             } else {
                 first_row = -(((self.grid_start - first) / columns) as isize);
                 ui.set_clip_rect(rect.expand2(Vec2::new(16., 4.)).intersect(clip));
@@ -5592,7 +5618,7 @@ impl Viewer {
                     job.append(rest, 0., egui::TextFormat::simple(font.clone(), TAG_YELLOW));
                 }
                 if !m.tags.is_empty() {
-                    let tags = m.tags.iter().cloned().collect::<Vec<_>>().join(" · ");
+                    let tags = m.tags.iter().collect::<Vec<_>>().join(" · ");
                     let gap = if marks.is_empty() { 0. } else { 6. };
                     job.append(&tags, gap, egui::TextFormat::simple(font, GREEN));
                 }
@@ -6324,7 +6350,7 @@ impl Viewer {
                     .lib
                     .photos
                     .get(p)
-                    .map(|m| m.tags.clone())
+                    .map(|m| m.tags.to_set())
                     .unwrap_or_default();
                 (p.clone(), tags)
             })
@@ -6998,13 +7024,10 @@ impl Viewer {
             };
             if to != start {
                 // A row at a time: deleted tiles stay marked until their row
-                // has left the screen (the marked page moves by a row, without
-                // the slide).
-                if step == columns && self.shift_ghost_rows(next, columns, to) {
-                    self.grid_start = to;
-                    return;
+                // has left the screen (the marked page moves by a row).
+                if step != columns || !self.shift_ghost_rows(next, columns, to) {
+                    self.grid_ghosts = None;
                 }
-                self.grid_ghosts = None;
                 let moved = (to as f32 - start as f32) / columns as f32;
                 self.move_grid_scroll += moved * self.grid_row_height;
                 self.grid_start = to;
@@ -7052,6 +7075,25 @@ impl Viewer {
             self.grid_start = self.grid_start.saturating_sub(count);
         }
     }
+    /// Once the slide has ended and no mark is left on the page, the
+    /// scrolling grid shows the list again, from the page's first image.
+    fn settle_ghosts(&mut self) {
+        if self.move_grid_scroll != 0. {
+            return;
+        }
+        let Some(g) = self.grid_ghosts.as_ref() else {
+            return;
+        };
+        if g.start != self.grid_start || g.page.iter().any(|p| g.deleted.contains(p)) {
+            return;
+        }
+        let columns = self.grid_columns.max(1);
+        let first = g.page.iter().find_map(|p| self.visible.position_of_path(p));
+        self.grid_ghosts = None;
+        if let Some(at) = first {
+            self.grid_start = at / columns * columns;
+        }
+    }
     /// The marked page of the scrolling grid a row further: the row that
     /// leaves goes, the next row of the list comes. False when nothing marked
     /// is left on screen (the grid then scrolls as usual).
@@ -7075,6 +7117,12 @@ impl Viewer {
                 .map_or(to + g.page.len() - columns, |at| at + 1);
             let mut page = g.page[columns..].to_vec();
             page.extend(self.visible.page(from, columns));
+            g.above.extend_from_slice(&g.page[..columns]);
+            let keep = GHOST_ROWS_KEPT * columns;
+            if g.above.len() > keep {
+                g.above.drain(..g.above.len() - keep);
+            }
+            g.below.clear();
             page
         } else {
             let Some(first) = g
@@ -7088,13 +7136,21 @@ impl Viewer {
             };
             let mut page = self.visible.page(first - columns, columns);
             page.extend_from_slice(&g.page[..g.page.len() - columns]);
+            let mut below = g.page[g.page.len() - columns..].to_vec();
+            below.extend(std::mem::take(&mut g.below));
+            below.truncate(GHOST_ROWS_KEPT * columns);
+            g.below = below;
+            g.above.clear();
             page
         };
-        g.deleted.retain(|p| page.contains(p));
+        // Marks still on screen, or sliding out.
+        g.deleted
+            .retain(|p| page.contains(p) || g.above.contains(p) || g.below.contains(p));
         if g.deleted.is_empty() {
             return false;
         }
-        g.textures.retain(|p, _| page.contains(p));
+        let deleted = &g.deleted;
+        g.textures.retain(|p, _| deleted.contains(p));
         g.page = page;
         g.start = to;
         self.grid_ghosts = Some(g);
@@ -13083,7 +13139,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     ui.label(if m.tags.is_empty() {
                         "No keywords".into()
                     } else {
-                        m.tags.iter().cloned().collect::<Vec<_>>().join(" · ")
+                        m.tags.iter().collect::<Vec<_>>().join(" · ")
                     });
                     let old = (m.favorite, m.elite);
                     ui.add_enabled_ui(!self.busy && !self.view_pending, |ui| {
@@ -15050,7 +15106,16 @@ mod tests {
         // The next row follows the last image still in the list (06, 07, 08).
         assert_eq!(g.page[3..], paths[6..9]);
         v.grid_page(true);
+        let g = v.grid_ghosts.as_ref().expect("sliding out");
+        assert!(g.above[3..6] == paths[3..6] && g.deleted.contains(&paths[4]));
+        // The slide still running: the marked rows stay.
+        v.settle_ghosts();
+        assert!(v.grid_ghosts.is_some());
+        v.move_grid_scroll = 0.;
+        v.settle_ghosts();
         assert!(v.grid_ghosts.is_none(), "its row has left the screen");
+        // The list goes on from the page's first image (06, now at 5).
+        assert_eq!(v.grid_start, 3);
     }
     #[test]
     fn deleted_tiles_stay_until_the_page_changes_and_next_page_skips_nothing() {
@@ -16043,9 +16108,11 @@ mod tests {
         assert_eq!(rest.len(), 7, "the 6 not shown and the new one");
         assert!(rest.contains(Path::new("/p/new.jpg")));
         assert!(shown.iter().all(|p| !rest.contains(p)));
-        // Go to image 1 starts over.
+        // Go to image 1 starts over, also the round of the notice.
+        w.round_seen.insert(shown[0].clone());
         w.go_to(1);
         assert!(w.favorite_place(&folder).is_none());
+        assert!(w.round_seen.is_empty());
         // Off: nothing is kept or used.
         w.lib.settings.remember_favorite_places = false;
         w.place_recorded = None;

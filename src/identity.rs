@@ -581,7 +581,7 @@ mod tests {
             .entry(a.clone())
             .or_default()
             .tags
-            .insert("new edit".into());
+            .insert("new edit");
         assert!(p.apply(&mut lib).is_err());
     }
     #[test]

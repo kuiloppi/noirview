@@ -87,7 +87,7 @@ pub enum FilterMode {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhotoMeta {
-    pub tags: BTreeSet<String>,
+    pub tags: Tags,
     pub favorite: bool,
     pub elite: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -95,6 +95,112 @@ pub struct PhotoMeta {
     /// Explicit NoirView replacement/move; bind the resulting object on the writer.
     #[serde(skip)]
     pub rebound_from: Option<String>,
+}
+/// An image's keywords: sorted, each once, the words shared between images
+/// (a million tagged images hold a few pointers each, not a tree of strings).
+/// Saved and loaded as a list of words, like the set it replaces.
+#[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Tags(Box<[std::sync::Arc<str>]>);
+/// Every keyword word once.
+static WORDS: std::sync::Mutex<Option<std::collections::HashSet<std::sync::Arc<str>>>> =
+    std::sync::Mutex::new(None);
+fn word(text: &str) -> std::sync::Arc<str> {
+    let mut words = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let words = words.get_or_insert_with(Default::default);
+    if let Some(found) = words.get(text) {
+        return found.clone();
+    }
+    let new: std::sync::Arc<str> = text.into();
+    words.insert(new.clone());
+    new
+}
+impl Tags {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+        self.0.iter().map(|w| &**w)
+    }
+    pub fn contains(&self, tag: &str) -> bool {
+        self.0.binary_search_by(|w| (**w).cmp(tag)).is_ok()
+    }
+    /// Adds `tag`; false when it is there already.
+    pub fn insert(&mut self, tag: impl AsRef<str>) -> bool {
+        let tag = tag.as_ref();
+        let Err(at) = self.0.binary_search_by(|w| (**w).cmp(tag)) else {
+            return false;
+        };
+        let mut words = std::mem::take(&mut self.0).into_vec();
+        words.insert(at, word(tag));
+        self.0 = words.into_boxed_slice();
+        true
+    }
+    pub fn remove(&mut self, tag: &str) -> bool {
+        let Ok(at) = self.0.binary_search_by(|w| (**w).cmp(tag)) else {
+            return false;
+        };
+        let mut words = std::mem::take(&mut self.0).into_vec();
+        words.remove(at);
+        self.0 = words.into_boxed_slice();
+        true
+    }
+    pub fn to_set(&self) -> BTreeSet<String> {
+        self.iter().map(str::to_owned).collect()
+    }
+}
+impl<S: AsRef<str>> FromIterator<S> for Tags {
+    fn from_iter<I: IntoIterator<Item = S>>(iter: I) -> Self {
+        let mut words: Vec<std::sync::Arc<str>> =
+            iter.into_iter().map(|t| word(t.as_ref())).collect();
+        words.sort();
+        words.dedup();
+        Self(words.into_boxed_slice())
+    }
+}
+impl<'a> IntoIterator for &'a Tags {
+    type Item = &'a str;
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, std::sync::Arc<str>>,
+        fn(&'a std::sync::Arc<str>) -> &'a str,
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|w| &**w)
+    }
+}
+impl From<BTreeSet<String>> for Tags {
+    fn from(set: BTreeSet<String>) -> Self {
+        set.iter().collect()
+    }
+}
+impl From<&BTreeSet<String>> for Tags {
+    fn from(set: &BTreeSet<String>) -> Self {
+        set.iter().collect()
+    }
+}
+impl PartialEq<BTreeSet<String>> for Tags {
+    fn eq(&self, other: &BTreeSet<String>) -> bool {
+        self.len() == other.len() && self.iter().zip(other).all(|(a, b)| a == b)
+    }
+}
+impl std::fmt::Debug for Tags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+impl Serialize for Tags {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+impl<'de> Deserialize<'de> for Tags {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Vec::<String>::deserialize(deserializer)?
+            .into_iter()
+            .collect())
+    }
 }
 /// Read access behaves like a map; every mutable access records the affected key.
 /// A save snapshots only these records, never clones the complete collection.
@@ -1470,9 +1576,9 @@ impl Filter {
     pub fn matches(&self, m: &PhotoMeta) -> bool {
         let tags = self.tags.is_empty()
             || match self.mode {
-                FilterMode::All => self.tags.is_subset(&m.tags),
-                FilterMode::Any => !self.tags.is_disjoint(&m.tags),
-                FilterMode::Exclude => self.tags.is_disjoint(&m.tags),
+                FilterMode::All => self.tags.iter().all(|t| m.tags.contains(t)),
+                FilterMode::Any => self.tags.iter().any(|t| m.tags.contains(t)),
+                FilterMode::Exclude => !self.tags.iter().any(|t| m.tags.contains(t)),
             };
         tags && (!self.favorite || m.favorite) && (!self.elite || m.elite)
     }
@@ -2330,6 +2436,25 @@ fn listing_key(path: &Path) -> std::ffi::OsString {
 mod tests {
     use super::*;
     #[test]
+    fn keyword_sets_stay_sorted_shared_and_save_as_lists() {
+        let a: Tags = ["night", "city", "night"].into_iter().collect();
+        assert_eq!(a.iter().collect::<Vec<_>>(), ["city", "night"]);
+        let b: Tags = ["night"].into_iter().collect();
+        // The same word is one allocation for every image.
+        assert!(std::sync::Arc::ptr_eq(&a.0[1], &b.0[0]));
+        let mut c = a.clone();
+        assert!(c.insert("bridge") && !c.insert("city"));
+        assert!(c.contains("bridge") && c.remove("city") && !c.contains("city"));
+        assert_eq!(c.iter().collect::<Vec<_>>(), ["bridge", "night"]);
+        let set: BTreeSet<String> = ["bridge".into(), "night".into()].into();
+        let back: Tags = (&set).into();
+        assert!(c == set && back == c && c.to_set() == set);
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(json, r#"["bridge","night"]"#);
+        assert_eq!(serde_json::from_str::<Tags>(&json).unwrap(), c);
+        assert_eq!(json, serde_json::to_string(&set).unwrap());
+    }
+    #[test]
     fn the_shared_list_keeps_its_index_through_edits_and_views_copy_no_path() {
         let path = |n: usize| PathBuf::from(format!("/p/{n:02}.jpg"));
         let mut files: Files = [3, 1, 2, 0].map(path).into_iter().collect();
@@ -2808,7 +2933,7 @@ mod tests {
         let m = PhotoMeta {
             identity: None,
             rebound_from: None,
-            tags: BTreeSet::from(["night".into(), "city".into()]),
+            tags: ["night", "city"].into_iter().collect(),
             favorite: true,
             elite: false,
         };

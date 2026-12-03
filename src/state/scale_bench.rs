@@ -25,7 +25,7 @@ fn scale_bench_user_state() {
                 lib.photos.insert(
                     bench::virtual_path(index),
                     PhotoMeta {
-                        tags,
+                        tags: tags.into(),
                         favorite,
                         elite: index % 500 == 0,
                         ..Default::default()

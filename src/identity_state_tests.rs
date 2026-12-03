@@ -115,7 +115,7 @@ fn metadata_replacement_rebinds_marks_and_same_object_rebind_does_not_erase_them
         .entry(a.clone())
         .or_default()
         .tags
-        .insert("changed".into());
+        .insert("changed");
     flush(&mut w, &mut lib, &rx);
     let db = store.load().unwrap();
     assert!(db.photos[&a].elite);
@@ -275,11 +275,7 @@ fn the_restricted_reader_plans_like_the_whole_library() {
     let other = dir.path().join("other.jpg");
     fs::write(&other, b"other").unwrap();
     for (path, tag) in [(&b, "target"), (&other, "plain")] {
-        lib.photos
-            .entry(path.clone())
-            .or_default()
-            .tags
-            .insert(tag.into());
+        lib.photos.entry(path.clone()).or_default().tags.insert(tag);
     }
     store.save(&lib).unwrap();
     // Unchanged: nothing to do, the same (empty) plan.

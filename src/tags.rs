@@ -223,7 +223,7 @@ mod tests {
         assert!(lib.create_manual_tag("järvi".into()));
         assert!(!lib.learn_tags(&tags));
         assert!(lib.is_manual_tag("järvi"));
-        lib.photos.entry("photo.jpg".into()).or_default().tags = tags.clone();
+        lib.photos.entry("photo.jpg".into()).or_default().tags = (&tags).into();
         lib.hide_palette_tags(&BTreeSet::from(["järvi".into(), "camera".into()]));
         assert!(lib.tags.is_empty());
         assert!(!lib.is_manual_tag("järvi"));

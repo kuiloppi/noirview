@@ -84,7 +84,7 @@ fn scale_bench_view_lists() {
                 photos.insert(
                     path.clone(),
                     PhotoMeta {
-                        tags,
+                        tags: tags.into(),
                         ..Default::default()
                     },
                 );
