@@ -290,8 +290,15 @@ mod tests {
         }
         let seen_before = nav.seen_paths();
         assert_eq!(seen_before.len(), 11);
-        // Two shown images go, a new one comes: another list.
-        let gone: Vec<PathBuf> = seen_before.keys().take(2).cloned().collect();
+        // Two shown images go (not the one on screen: that would start the
+        // view over), a new one comes: another list.
+        let mut shown: Vec<PathBuf> = seen_before
+            .keys()
+            .filter(|p| Some(*p) != current.as_ref())
+            .cloned()
+            .collect();
+        shown.sort();
+        let gone: Vec<PathBuf> = shown.into_iter().take(2).collect();
         let mut edited: Vec<PathBuf> = paths
             .iter()
             .filter(|p| !gone.contains(p))
