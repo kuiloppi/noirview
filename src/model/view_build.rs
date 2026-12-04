@@ -84,12 +84,15 @@ impl ViewBuild {
                         .as_ref()
                         .is_some_and(|p| self.visible.position_of_path(p).is_some());
                     if !retained {
+                        // The image shown is gone (deleted, moved, filtered
+                        // out): the one at its place is shown. Browsing goes
+                        // on from there with what was already shown this
+                        // round (a deletion does not start Shuffle over).
                         self.preferred = self.visible.path_at(
                             self.fallback
                                 .unwrap_or(0)
                                 .min(self.visible.len().saturating_sub(1)),
                         );
-                        self.reset = true;
                     }
                     self.nav.cycle = previous.cycle;
                     self.nav.history_limit = previous.history_limit;
@@ -379,6 +382,38 @@ mod tests {
         assert!(result.nav.history.is_empty());
     }
     #[test]
+    fn deleting_the_image_shown_keeps_the_shuffle_round() {
+        let paths: Vec<PathBuf> = (0..30).map(|n| format!("{n:02}.jpg").into()).collect();
+        let visible: VisibleFiles = paths.clone().into();
+        let mut nav = Navigator::default();
+        nav.reset(&visible, Some(&paths[0]));
+        let mut current = Some(paths[0].clone());
+        for _ in 0..12 {
+            current = nav.next(&visible, current.as_deref(), Order::Shuffle);
+        }
+        let shown = nav.round_seen();
+        assert_eq!(shown.len(), 13);
+        // The image on screen is deleted.
+        let gone = current.clone().unwrap();
+        let rest: Vec<PathBuf> = paths.iter().filter(|p| **p != gone).cloned().collect();
+        let at = visible.position_of_path(&gone);
+        let built = run(
+            ViewBuild::new(Filter::default(), false, current.clone(), at),
+            &rest,
+            &Photos::default(),
+            &nav,
+        );
+        assert!(!built.reset);
+        let mut kept = built.nav.round_seen();
+        kept.sort();
+        let mut expected: Vec<PathBuf> = shown.into_iter().filter(|p| *p != gone).collect();
+        expected.sort();
+        assert_eq!(
+            kept, expected,
+            "the round goes on without the deleted image"
+        );
+    }
+    #[test]
     fn removed_current_uses_the_old_position_and_single_image_rollover_remains_live() {
         let paths = vec![PathBuf::from("a"), PathBuf::from("c")];
         let mut result = run(
@@ -388,7 +423,8 @@ mod tests {
             &Navigator::default(),
         );
         assert_eq!(result.current, Some("c".into()));
-        assert!(result.reset);
+        // The image at its place is shown; browsing is not started over.
+        assert!(!result.reset);
         assert_eq!(
             result.nav.previous(
                 &result.visible,

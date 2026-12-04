@@ -3315,8 +3315,9 @@ impl Viewer {
             self.forget_place();
         }
         self.view_fallback = Some(old_index);
-        // Not rebuild(): the deleted tiles of this page stay visible.
-        self.schedule_view(true);
+        // Not rebuild(): the deleted tiles of this page stay visible; and
+        // not a reset: the Shuffle round and the history go on.
+        self.schedule_view(false);
         self.changed();
     }
     fn poll(&mut self, ctx: &egui::Context) {
@@ -3923,7 +3924,9 @@ impl Viewer {
     /// so and a new round starts.
     fn count_round(&mut self, path: &Path) {
         use crate::model::Order;
-        if self.grid || self.round_last.as_deref() == Some(path) {
+        // The grid's tiles do not count; its big image does (browsing it
+        // marks the Shuffle round too).
+        if (self.grid && self.grid_viewer.is_none()) || self.round_last.as_deref() == Some(path) {
             return;
         }
         self.round_last = Some(path.to_path_buf());
@@ -6457,7 +6460,8 @@ impl Viewer {
     fn open_grid_viewer(&mut self, path: PathBuf) {
         self.lib.last_image = Some(path.clone());
         self.current = Some(path.clone());
-        self.grid_viewer = Some(path);
+        self.grid_viewer = Some(path.clone());
+        self.count_round(&path);
         self.viewer_press = None;
         self.magnifier.reset();
         self.panel = Panel::None;
@@ -15638,6 +15642,15 @@ mod tests {
             v.count_round(p);
         }
         assert!(v.dialog.is_none());
+        // The grid's tiles do not count, its big image does.
+        v.lib.settings.round_notice = true;
+        v.round_seen.clear();
+        v.round_last = None;
+        v.grid = true;
+        v.count_round(&files[0]);
+        assert!(v.round_seen.is_empty());
+        v.open_grid_viewer(files[1].clone());
+        assert!(v.round_seen.contains(&files[1]));
     }
     #[test]
     fn images_browsed_past_count_for_the_round_without_being_drawn() {
