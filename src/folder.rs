@@ -234,6 +234,63 @@ impl Drop for FolderLoader {
 pub(crate) static TREE_SCANS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
 /// How often an idle folder pass checks that the folder still exists.
 const FOLDER_CHECK: Duration = Duration::from_secs(2);
+/// A file changed this recently may still be being written (an image being
+/// saved by another program): a failed read is tried again before it
+/// counts as unreadable.
+const YOUNG: Duration = Duration::from_secs(30);
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+const RETRIES: u32 = 5;
+/// Reads to try again: path and when.
+#[derive(Default)]
+struct Retries {
+    due: Vec<(PathBuf, Instant)>,
+    tried: HashMap<PathBuf, u32>,
+}
+impl Retries {
+    /// Whether a failed read of `path` is tried again later.
+    fn again(&mut self, path: &Path) -> bool {
+        let young = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < YOUNG);
+        let tried = self.tried.entry(path.to_path_buf()).or_insert(0);
+        if !young || *tried >= RETRIES {
+            self.tried.remove(path);
+            return false;
+        }
+        *tried += 1;
+        if !self.due.iter().any(|(p, _)| p == path) {
+            self.due
+                .push((path.to_path_buf(), Instant::now() + RETRY_AFTER));
+        }
+        true
+    }
+    fn done(&mut self, path: &Path) {
+        self.tried.remove(path);
+    }
+    /// The reads due now.
+    fn take_due(&mut self) -> Vec<PathBuf> {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        self.due.retain(|(p, at)| {
+            if *at <= now {
+                due.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        due
+    }
+    fn next(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.due
+            .iter()
+            .map(|(_, at)| at.saturating_duration_since(now))
+            .min()
+    }
+}
 fn relevant(event: &notify::Event) -> bool {
     if event.need_rescan() {
         return true;
@@ -442,10 +499,25 @@ fn run(
     let mut entries = Vec::new();
     let mut writes = Vec::new();
     let mut indexing = true;
+    let mut retries = Retries::default();
     if !send(Update::Progress(progress)) {
         return;
     }
     while current() {
+        // Images still being written when they were read: again now.
+        let due = retries.take_due();
+        if !due.is_empty() {
+            if !indexing {
+                progress = Progress::default();
+                started = Instant::now();
+                last = started;
+                indexing = true;
+            }
+            for path in due {
+                work.schedule(path, true, true);
+                progress.total += 1;
+            }
+        }
         if changes.delay().is_some_and(|d| d.is_zero()) {
             // Notifications are collected even inside a blocked reader. Reconcile
             // here between reads; new/dirty paths take priority over the initial pass.
@@ -601,6 +673,7 @@ fn run(
                     revisions,
                     &mut read,
                     &mut progress,
+                    &mut retries,
                 ) {
                     entries.push(item);
                 }
@@ -647,7 +720,8 @@ fn run(
         }
         // A folder moved to the Recycle Bin keeps its watch and reports
         // nothing: its absence is checked while waiting.
-        match changes.signal.recv_timeout(FOLDER_CHECK) {
+        let wait = retries.next().map_or(FOLDER_CHECK, |d| d.min(FOLDER_CHECK));
+        match changes.signal.recv_timeout(wait) {
             Ok(_) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 if !folder.exists() {
@@ -758,6 +832,7 @@ fn index_one(
     revisions: &Revisions,
     read: &mut impl FnMut(&Path) -> Result<BTreeSet<String>>,
     progress: &mut Progress,
+    retries: &mut Retries,
 ) -> Option<Keywords> {
     let (revision, generation) = revisions.snapshot(path);
     let key = keyword_index::key(path);
@@ -786,6 +861,7 @@ fn index_one(
             return Ok(None);
         }
         let tags = row.tags.clone();
+        retries.done(path);
         crate::failures::resolved(path, crate::failures::What::Keywords);
         cached.insert(key.clone(), row.clone());
         writes.push((key, row));
@@ -798,6 +874,8 @@ fn index_one(
             revision,
             generation,
         }),
+        // Perhaps still being written: read again shortly, not yet counted.
+        Err(_) if retries.again(path) => None,
         Err(e) => {
             progress.failed += 1;
             crate::failures::record(crate::failures::What::Keywords, path, format!("{e:#}"));
@@ -855,6 +933,35 @@ pub fn apply_keywords(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_read_failing_on_a_file_being_written_is_tried_again_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let young = dir.path().join("new.png");
+        fs::write(&young, b"half").unwrap();
+        let old = dir.path().join("old.png");
+        fs::write(&old, b"bad").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let mut retries = Retries::default();
+        // Just written: again later, a few times, then it counts.
+        for _ in 0..RETRIES {
+            assert!(retries.again(&young));
+        }
+        assert!(!retries.again(&young));
+        assert_eq!(retries.due.len(), 1, "queued once");
+        assert!(retries.take_due().is_empty(), "not yet");
+        assert!(retries.next().is_some());
+        // Unchanged for long: unreadable at once.
+        assert!(!retries.again(&old));
+        // Read after all: its tries start over.
+        assert!(retries.again(&young));
+        retries.done(&young);
+        assert!(!retries.tried.contains_key(&young));
+    }
     #[test]
     fn skipped_entries_are_reported_once_and_again_only_when_their_number_changes() {
         let scanned = |skipped: usize| model::Scanned {
