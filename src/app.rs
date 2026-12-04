@@ -105,6 +105,8 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "filter_per_view",
         "grid_wheel_pages",
         "grid_wheel_down_next",
+        "grid_wheel_sideways",
+        "grid_sideways_left_next",
         "grid_page_wrap",
         "grid_position_bar",
         "grid_position_bar_pages",
@@ -2920,6 +2922,13 @@ impl Viewer {
                     }
                 }
                 Update::Files(paths) => {
+                    // Images came (copied in, restored): the marked page
+                    // would hide them or show deleted ones again.
+                    if self.grid_ghosts.is_some()
+                        && paths.files.iter().any(|p| !self.files.contains(p))
+                    {
+                        self.grid_ghosts = None;
+                    }
                     let first = self.loading;
                     self.loading = false;
                     self.retire
@@ -3212,7 +3221,11 @@ impl Viewer {
             return;
         }
         let count = self.shown_count();
-        if self.grid_ghosts.as_ref().is_none_or(|g| g.count != count) {
+        if self
+            .grid_ghosts
+            .as_ref()
+            .is_none_or(|g| g.count != count || g.start != self.grid_start)
+        {
             self.grid_ghosts = Some(GridGhosts {
                 page: self.ghost_page(),
                 deleted: HashSet::new(),
@@ -3249,7 +3262,11 @@ impl Viewer {
         let removed: HashSet<_> = paths.iter().collect();
         if self.grid {
             let count = self.shown_count();
-            let ghosts = self.grid_ghosts.take().filter(|g| g.count == count);
+            let start = self.grid_start;
+            let ghosts = self
+                .grid_ghosts
+                .take()
+                .filter(|g| g.count == count && g.start == start);
             let (page, start, mut deleted, mut textures, above, below) = match ghosts {
                 Some(g) => (g.page, g.start, g.deleted, g.textures, g.above, g.below),
                 None => (
@@ -7120,33 +7137,23 @@ impl Viewer {
             self.grid_start = self.grid_start.saturating_sub(count);
         }
     }
-    /// Once the slide has ended and no mark is left on the page, the
-    /// scrolling grid shows the list again, from the page's first image.
+    /// The scrolling grid keeps its marked page while it is scrolled row by
+    /// row, also after the marks have left the screen: its rows stay as they
+    /// were laid out at the deletion (going back to the list's own rows
+    /// would move every tile by the images deleted, or show a row again).
+    /// A page left another way (the bar, keys, Go to) is given up.
     fn settle_ghosts(&mut self) {
-        if self.move_grid_scroll != 0. {
-            return;
-        }
-        let Some(g) = self.grid_ghosts.as_ref() else {
-            return;
-        };
-        // Nothing marked yet: the deletion is still running (the page was
-        // kept when it began), so the page stays.
-        if g.start != self.grid_start
-            || g.deleted.is_empty()
-            || g.page.iter().any(|p| g.deleted.contains(p))
+        if self
+            .grid_ghosts
+            .as_ref()
+            .is_some_and(|g| g.start != self.grid_start)
         {
-            return;
-        }
-        let columns = self.grid_columns.max(1);
-        let first = g.page.iter().find_map(|p| self.visible.position_of_path(p));
-        self.grid_ghosts = None;
-        if let Some(at) = first {
-            self.grid_start = at / columns * columns;
+            self.grid_ghosts = None;
         }
     }
     /// The marked page of the scrolling grid a row further: the row that
-    /// leaves goes, the next row of the list comes. False when nothing marked
-    /// is left on screen (the grid then scrolls as usual).
+    /// leaves goes, the next row of the list comes. False at the list's
+    /// start (the grid then scrolls as usual).
     fn shift_ghost_rows(&mut self, next: bool, columns: usize, to: usize) -> bool {
         let Some(mut g) = self
             .grid_ghosts
@@ -7201,9 +7208,6 @@ impl Viewer {
         // Marks still on screen, or sliding out.
         g.deleted
             .retain(|p| page.contains(p) || g.above.contains(p) || g.below.contains(p));
-        if g.deleted.is_empty() {
-            return false;
-        }
         let deleted = &g.deleted;
         g.textures.retain(|p, _| deleted.contains(p));
         g.page = page;
@@ -10663,6 +10667,18 @@ impl Viewer {
                     &mut s.grid_wheel_down_next,
                     "In the grid, scroll down for the next row or page (like a page scrolls)",
                 );
+                h.check(
+                    ui,
+                    &mut s.grid_wheel_sideways,
+                    "Sideways scrolling changes the grid page too (tilted wheel, touchpad, Shift+wheel)",
+                );
+                if s.grid_wheel_sideways {
+                    h.check(
+                        ui,
+                        &mut s.grid_sideways_left_next,
+                        "Scroll left for the next row or page (instead of right)",
+                    );
+                }
                 h.check(
                     ui,
                     &mut s.grid_page_wrap,
@@ -14194,6 +14210,9 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
         let grid_pages = self.grid && !big;
         self.wheel
             .set_up_next(s.wheel_up_next && !(grid_pages && s.grid_wheel_down_next));
+        self.wheel.set_sideways(
+            (grid_pages && s.grid_wheel_sideways).then_some(!s.grid_sideways_left_next),
+        );
         let points_per_line = ctx.options(|options| options.line_scroll_speed);
         let steps = ctx.input(|input| {
             self.wheel
@@ -15171,14 +15190,18 @@ mod tests {
         v.grid_page(true);
         let g = v.grid_ghosts.as_ref().expect("sliding out");
         assert!(g.above[3..6] == paths[3..6] && g.deleted.contains(&paths[4]));
-        // The slide still running: the marked rows stay.
-        v.settle_ghosts();
-        assert!(v.grid_ghosts.is_some());
+        // Its row has left the screen: the rows stay as laid out at the
+        // deletion (06 07 08 / 09 10 11), no row comes back or moves.
         v.move_grid_scroll = 0.;
         v.settle_ghosts();
-        assert!(v.grid_ghosts.is_none(), "its row has left the screen");
-        // The list goes on from the page's first image (06, now at 5).
-        assert_eq!(v.grid_start, 3);
+        let g = v.grid_ghosts.as_ref().expect("rows kept");
+        assert_eq!(v.grid_start, 6);
+        assert_eq!(g.page, paths[6..12]);
+        // Left another way (the bar, keys): given up.
+        v.grid_start = 0;
+        v.settle_ghosts();
+        assert!(v.grid_ghosts.is_none());
+        v.grid_start = 3;
         // A page of 10 shown as 3 full rows of 4: the last tiles on screen
         // are marked too.
         let mut w = viewer(&ctx);

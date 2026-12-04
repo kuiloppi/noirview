@@ -42,7 +42,11 @@ impl Dwell {
 #[derive(Default)]
 pub struct WheelNavigation {
     up_next: bool,
+    /// Sideways scrolling (a tilted wheel, a touchpad, Shift+wheel) steps
+    /// too when set: true when scrolling right is next.
+    sideways: Option<bool>,
     remainder: f64,
+    remainder_x: f64,
     unit: Option<eframe::egui::MouseWheelUnit>,
     pending: std::collections::VecDeque<(bool, u64)>,
 }
@@ -53,10 +57,28 @@ impl WheelNavigation {
             self.up_next = up_next;
         }
     }
+    pub fn set_sideways(&mut self, right_next: Option<bool>) {
+        if self.sideways != right_next {
+            self.reset();
+            self.sideways = right_next;
+        }
+    }
     pub fn reset(&mut self) {
         self.remainder = 0.;
+        self.remainder_x = 0.;
         self.unit = None;
         self.pending.clear();
+    }
+    fn queue(&mut self, next: bool, count: u64) {
+        if let Some((_, queued)) = self
+            .pending
+            .back_mut()
+            .filter(|(direction, _)| *direction == next)
+        {
+            *queued = queued.saturating_add(count);
+        } else {
+            self.pending.push_back((next, count));
+        }
     }
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -81,7 +103,37 @@ impl WheelNavigation {
                     modifiers,
                 } => {
                     // egui treats Shift+wheel as horizontal scrolling.
-                    if modifiers.shift || !delta.y.is_finite() || delta.y == 0. {
+                    let sideways =
+                        modifiers.shift || (delta.x.is_finite() && delta.x.abs() > delta.y.abs());
+                    if sideways {
+                        if let Some(right_next) = self.sideways {
+                            // Positive x moves the content right: scrolling left.
+                            let raw = if delta.x != 0. { delta.x } else { delta.y };
+                            if raw.is_finite() && raw != 0. {
+                                let distance = match unit {
+                                    MouseWheelUnit::Point => {
+                                        f64::from(raw) / f64::from(points_per_line.max(1.))
+                                    }
+                                    MouseWheelUnit::Line | MouseWheelUnit::Page => f64::from(raw),
+                                };
+                                if self.remainder_x != 0.
+                                    && self.remainder_x.signum() != distance.signum()
+                                {
+                                    self.remainder_x = 0.;
+                                }
+                                self.remainder_x += distance;
+                                let whole = self.remainder_x.trunc();
+                                self.remainder_x -= whole;
+                                let count = whole.abs() as u64;
+                                if count > 0 {
+                                    let next = (whole < 0.) == right_next;
+                                    self.queue(next, count);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if !delta.y.is_finite() || delta.y == 0. {
                         continue;
                     }
                     let distance = match unit {
@@ -102,15 +154,7 @@ impl WheelNavigation {
                     let count = whole.abs() as u64;
                     if count > 0 {
                         let next = (whole > 0.) == self.up_next;
-                        if let Some((_, queued)) = self
-                            .pending
-                            .back_mut()
-                            .filter(|(direction, _)| *direction == next)
-                        {
-                            *queued = queued.saturating_add(count);
-                        } else {
-                            self.pending.push_back((next, count));
-                        }
+                        self.queue(next, count);
                     }
                 }
                 _ => {}
@@ -247,6 +291,36 @@ mod tests {
             .steps(&[Event::WindowFocused(false), wheel(Line, 0.5)], true, 40.)
             .is_empty());
         assert_eq!(input.steps(&[wheel(Line, 0.5)], true, 40.), vec![false]);
+    }
+    #[test]
+    fn sideways_scrolling_steps_when_chosen_right_or_left_for_next() {
+        use eframe::egui::{Event, Modifiers, MouseWheelUnit::Line};
+        let sideways = |x: f32| Event::MouseWheel {
+            unit: Line,
+            delta: eframe::egui::vec2(x, 0.),
+            modifiers: Modifiers::NONE,
+        };
+        let shifted = |y: f32| Event::MouseWheel {
+            unit: Line,
+            delta: eframe::egui::vec2(0., y),
+            modifiers: Modifiers::SHIFT,
+        };
+        let mut input = WheelNavigation::default();
+        // Off: nothing.
+        assert!(input.steps(&[sideways(-1.)], true, 1.).is_empty());
+        // Right is next: scrolling right (content moves left, x < 0).
+        input.set_sideways(Some(true));
+        assert_eq!(
+            input.steps(&[sideways(-1.), sideways(1.)], true, 1.),
+            [true, false]
+        );
+        assert_eq!(input.steps(&[shifted(-2.)], true, 1.), [true, true]);
+        // Inverted: left is next.
+        input.set_sideways(Some(false));
+        assert_eq!(input.steps(&[sideways(-1.)], true, 1.), [false]);
+        // Up and down keep their own direction.
+        input.set_up_next(true);
+        assert_eq!(input.steps(&[wheel(Line, 1.)], true, 1.), [true]);
     }
     #[test]
     fn horizontal_and_nonfinite_events_do_not_navigate() {
