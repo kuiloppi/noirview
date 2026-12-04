@@ -247,13 +247,18 @@ struct Retries {
     tried: HashMap<PathBuf, u32>,
 }
 impl Retries {
-    /// Whether a failed read of `path` is tried again later.
-    fn again(&mut self, path: &Path) -> bool {
-        let young = std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < YOUNG);
+    /// Whether a failed read of `path` is tried again later: it was just
+    /// reported by the folder watcher (`noticed`), or written or created in
+    /// the last moments (a copy keeps the original modification time, its
+    /// creation time is new).
+    fn again(&mut self, path: &Path, noticed: bool) -> bool {
+        let recent = |t: std::io::Result<std::time::SystemTime>| {
+            t.ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < YOUNG)
+        };
+        let young = noticed
+            || std::fs::metadata(path).is_ok_and(|m| recent(m.modified()) || recent(m.created()));
         let tried = self.tried.entry(path.to_path_buf()).or_insert(0);
         if !young || *tried >= RETRIES {
             self.tried.remove(path);
@@ -875,7 +880,7 @@ fn index_one(
             generation,
         }),
         // Perhaps still being written: read again shortly, not yet counted.
-        Err(_) if retries.again(path) => None,
+        Err(_) if retries.again(path, force) => None,
         Err(e) => {
             progress.failed += 1;
             crate::failures::record(crate::failures::What::Keywords, path, format!("{e:#}"));
@@ -938,27 +943,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let young = dir.path().join("new.png");
         fs::write(&young, b"half").unwrap();
-        let old = dir.path().join("old.png");
-        fs::write(&old, b"bad").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&old)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
+        // Gone (or long unchanged, which a test cannot make: a new file's
+        // creation time is now): unreadable at once.
+        let old = dir.path().join("gone.png");
         let mut retries = Retries::default();
         // Just written: again later, a few times, then it counts.
         for _ in 0..RETRIES {
-            assert!(retries.again(&young));
+            assert!(retries.again(&young, false));
         }
-        assert!(!retries.again(&young));
+        assert!(!retries.again(&young, false));
         assert_eq!(retries.due.len(), 1, "queued once");
         assert!(retries.take_due().is_empty(), "not yet");
         assert!(retries.next().is_some());
-        // Unchanged for long: unreadable at once.
-        assert!(!retries.again(&old));
+        // Unreadable at once, unless the watcher has just reported it (a
+        // copy keeps its old modification time).
+        assert!(!retries.again(&old, false));
+        assert!(retries.again(&old, true));
         // Read after all: its tries start over.
-        assert!(retries.again(&young));
+        assert!(retries.again(&young, false));
         retries.done(&young);
         assert!(!retries.tried.contains_key(&young));
     }

@@ -2296,7 +2296,10 @@ pub struct Viewer {
     paused: bool,
     slide_suspended: bool,
     last_slide: Instant,
-    delete_float: bool,
+    /// The floating trash button, in the single image view and in the grid
+    /// (each on or off by itself).
+    delete_float_single: bool,
+    delete_float_grid: bool,
     /// A favorite folder being opened: where browsing left it, and whether
     /// one of its images was opened directly (then that image is shown).
     restore_place: Option<(FolderPlace, bool)>,
@@ -2565,7 +2568,8 @@ impl Viewer {
             paused: false,
             slide_suspended: false,
             last_slide: Instant::now(),
-            delete_float: false,
+            delete_float_single: false,
+            delete_float_grid: false,
             restore_place: None,
             place_recorded: None,
             move_float: false,
@@ -2921,31 +2925,7 @@ impl Viewer {
                         self.magnifier.reset();
                     }
                 }
-                Update::Files(paths) => {
-                    // Images came (copied in, restored): the marked page
-                    // would hide them or show deleted ones again.
-                    if self.grid_ghosts.is_some()
-                        && paths.files.iter().any(|p| !self.files.contains(p))
-                    {
-                        self.grid_ghosts = None;
-                    }
-                    let first = self.loading;
-                    self.loading = false;
-                    self.retire
-                        .retire(std::mem::replace(&mut self.files, paths.files));
-                    self.sort_files();
-
-                    if first {
-                        self.rebuild();
-                        self.changed();
-                    } else {
-                        self.refresh_index_filter();
-                        self.changed();
-                    }
-                    self.delete_selection.retain(|p| self.files.contains(p));
-                    self.tag_selection.retain(|p| self.files.contains(p));
-                    self.move_selection.retain(|p| self.files.contains(p));
-                }
+                Update::Files(paths) => self.files_arrived(paths.files),
                 Update::Keywords(entries) => {
                     changed |=
                         folder::apply_keywords(&mut self.lib, &self.files, &self.folders, entries)
@@ -3003,6 +2983,38 @@ impl Viewer {
             }
             self.changed();
         }
+    }
+    /// A new list of the folder's images from the folder worker.
+    fn files_arrived(&mut self, files: crate::model::Files) {
+        // The image shown went (the folder watcher can report a deletion
+        // before it ends): the one at its place follows.
+        if let Some(at) = self
+            .current
+            .as_ref()
+            .filter(|c| !files.contains(c))
+            .and_then(|c| self.visible.position_of_path(c))
+        {
+            self.view_fallback = Some(at);
+        }
+        // Images came (copied in, restored): the marked page would hide
+        // them or show deleted ones again.
+        if self.grid_ghosts.is_some() && files.iter().any(|p| !self.files.contains(p)) {
+            self.grid_ghosts = None;
+        }
+        let first = self.loading;
+        self.loading = false;
+        self.retire
+            .retire(std::mem::replace(&mut self.files, files));
+        self.sort_files();
+        if first {
+            self.rebuild();
+        } else {
+            self.refresh_index_filter();
+        }
+        self.changed();
+        self.delete_selection.retain(|p| self.files.contains(p));
+        self.tag_selection.retain(|p| self.files.contains(p));
+        self.move_selection.retain(|p| self.files.contains(p));
     }
     fn refresh_index_filter(&mut self) {
         self.schedule_view(false);
@@ -3121,6 +3133,12 @@ impl Viewer {
                 std::mem::replace(&mut self.visible, built.visible),
                 std::mem::replace(&mut self.nav, built.nav),
             ));
+            // The image shown is gone (deleted, moved away).
+            let lost = !built.reset
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| self.visible.position_of_path(c).is_none());
             if std::env::var_os("NOIRVIEW_FRAME_TRACE").is_some() {
                 eprintln!(
                     "noirview view ready: visible={}, source={}",
@@ -3129,6 +3147,24 @@ impl Viewer {
                 );
             }
             self.current = built.current;
+            if lost && !self.grid {
+                // Random and Shuffle go on with an image not shown yet this
+                // round, not the one that happens to be at the deleted one's
+                // place in the list.
+                let order = if self.slideshow {
+                    self.lib.settings.slideshow_order
+                } else {
+                    self.lib.settings.order
+                };
+                if matches!(
+                    order,
+                    crate::model::Order::Random | crate::model::Order::Shuffle
+                ) {
+                    if let Some(p) = self.nav.next(&self.visible, self.current.as_deref(), order) {
+                        self.current = Some(p);
+                    }
+                }
+            }
             self.lib.last_image = self.current.clone();
             self.grid_start = if let Some(g) = &self.grid_ghosts {
                 // After a deletion the grid stays on the page the user was on.
@@ -7995,7 +8031,7 @@ impl Viewer {
                 self.folder_button(ui.ctx(), &r);
             }
             FloatingTrash => {
-                let float = self.delete_float;
+                let float = self.delete_float();
                 if b(
                     self,
                     ui,
@@ -8005,7 +8041,7 @@ impl Viewer {
                     float,
                     true,
                 ) {
-                    self.delete_float = !float;
+                    self.set_delete_float(!float);
                 }
             }
             Lock => {
@@ -8842,10 +8878,11 @@ impl Viewer {
                     ui,
                     Icon::Trash,
                     "Show floating trash button",
-                    self.delete_float,
+                    self.delete_float(),
                     self.current.is_some(),
                 ) {
-                    self.delete_float = !self.delete_float;
+                    let on = !self.delete_float();
+                    self.set_delete_float(on);
                 }
             }
             "undo" => {
@@ -9853,8 +9890,23 @@ impl Viewer {
         }
         self.current.clone().into_iter().collect()
     }
+    /// The floating trash button of the view shown (single image or grid).
+    fn delete_float(&self) -> bool {
+        if self.grid {
+            self.delete_float_grid
+        } else {
+            self.delete_float_single
+        }
+    }
+    fn set_delete_float(&mut self, on: bool) {
+        if self.grid {
+            self.delete_float_grid = on;
+        } else {
+            self.delete_float_single = on;
+        }
+    }
     fn floating_delete(&mut self, ctx: &egui::Context) {
-        if !self.delete_float {
+        if !self.delete_float() {
             return;
         }
         let s = self.lib.settings.clone();
@@ -9962,7 +10014,7 @@ impl Viewer {
                     Color32::from_white_alpha((255. * s.delete_opacity) as u8),
                 );
                 if r.clicked() {
-                    self.delete_float = false;
+                    self.set_delete_float(false);
                 }
                 // Restore deleted beside the ×, one button further round.
                 let ring = radius + s.close_size / 2. + CLOSE_GAP;
@@ -15604,6 +15656,47 @@ mod tests {
         v
     }
     #[test]
+    fn deleting_the_image_shown_goes_on_with_one_not_shown_yet() {
+        let ctx = egui::Context::default();
+        for watcher_first in [false, true] {
+            let mut v = browsing_viewer(&ctx, 20);
+            v.lib.settings.order = crate::model::Order::Shuffle;
+            let mut shown = vec![v.current.clone().unwrap()];
+            for _ in 0..9 {
+                v.navigate(true);
+                shown.push(v.current.clone().unwrap());
+            }
+            let gone = v.current.clone().unwrap();
+            if watcher_first {
+                // The folder watcher reports it before the deletion ends.
+                let mut rest = v.files.clone();
+                rest.retain(|p| *p != gone);
+                v.files_arrived(rest);
+            }
+            v.files.retain(|p| *p != gone);
+            v.remove_from_view(std::slice::from_ref(&gone));
+            finish_view(&mut v, &ctx);
+            let now = v.current.clone().unwrap();
+            assert!(
+                !shown.contains(&now),
+                "{now:?} was shown already ({watcher_first})"
+            );
+        }
+        // In order: the image at its place.
+        let mut v = browsing_viewer(&ctx, 20);
+        v.lib.settings.order = crate::model::Order::Sequential;
+        for _ in 0..5 {
+            v.navigate(true);
+        }
+        let all = v.visible.all();
+        let gone = v.current.clone().unwrap();
+        let mut rest = v.files.clone();
+        rest.retain(|p| *p != gone);
+        v.files_arrived(rest);
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.current, Some(all[6].clone()), "not image 1");
+    }
+    #[test]
     fn a_round_notice_comes_once_every_image_has_been_shown() {
         let ctx = egui::Context::default();
         let mut v = browsing_viewer(&ctx, 3);
@@ -16983,7 +17076,8 @@ mod tests {
         finish_view(&mut v, &ctx);
         let f = v.visible.all();
         v.lib.settings.confirm_delete = true;
-        v.delete_float = true;
+        v.delete_float_single = true;
+        v.delete_float_grid = true;
         let frame = |v: &mut Viewer, events: Vec<egui::Event>| {
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
@@ -17094,7 +17188,8 @@ mod tests {
         finish_view(&mut v, &ctx);
         let f = v.visible.all();
         v.lib.settings.confirm_delete = true;
-        v.delete_float = true;
+        v.delete_float_single = true;
+        v.delete_float_grid = true;
         v.grid = true;
         v.grid_viewer = Some(f[2].clone());
         v.current = Some(f[2].clone());
