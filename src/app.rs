@@ -7129,7 +7129,12 @@ impl Viewer {
         let Some(g) = self.grid_ghosts.as_ref() else {
             return;
         };
-        if g.start != self.grid_start || g.page.iter().any(|p| g.deleted.contains(p)) {
+        // Nothing marked yet: the deletion is still running (the page was
+        // kept when it began), so the page stays.
+        if g.start != self.grid_start
+            || g.deleted.is_empty()
+            || g.page.iter().any(|p| g.deleted.contains(p))
+        {
             return;
         }
         let columns = self.grid_columns.max(1);
@@ -15292,6 +15297,26 @@ mod tests {
         let g = v.grid_ghosts.as_ref().unwrap();
         assert_eq!(g.page, paths);
         assert_eq!(g.deleted, gone.iter().cloned().collect());
+        // The scrolling grid, a row at a time: the kept page is not given up
+        // while the deletion runs (nothing is marked yet).
+        v.grid_ghosts = None;
+        v.lib.settings.grid_scroll_on = true;
+        v.lib.settings.grid_scroll_row = true;
+        v.visible = paths.clone().into();
+        v.freeze_grid_page(&gone);
+        v.visible = paths
+            .iter()
+            .filter(|p| *p != &gone[0])
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        v.move_grid_scroll = 0.;
+        v.settle_ghosts();
+        assert!(v.grid_ghosts.is_some(), "kept while the deletion runs");
+        v.remove_from_view(&gone);
+        let g = v.grid_ghosts.as_ref().unwrap();
+        assert_eq!(g.deleted, gone.iter().cloned().collect());
+        assert!(g.page.contains(&gone[0]));
     }
     #[test]
     fn deleted_tiles_stay_until_the_page_changes_and_next_page_skips_nothing() {
