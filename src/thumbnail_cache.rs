@@ -103,6 +103,8 @@ pub struct Stats {
     pub pending: usize,
     pub skipped: u64,
     pub errors: u64,
+    /// The newest write error's text (for Settings).
+    pub last_error: Option<String>,
 }
 /// A watched folder's own share of a cache: browsing other folders never
 /// removes its entries, and without `remove_oldest` nothing is removed from
@@ -175,6 +177,7 @@ struct Core {
     accepting: AtomicBool,
     skipped: AtomicU64,
     errors: AtomicU64,
+    last_error: Mutex<Option<String>>,
     /// Writes stop while the cache's disk has less free space than this.
     keep_free: AtomicU64,
     space: Mutex<Option<(Instant, Option<u64>)>>,
@@ -382,6 +385,7 @@ impl ThumbnailCache {
             accepting: AtomicBool::new(true),
             skipped: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            last_error: Mutex::new(None),
             keep_free: AtomicU64::new(0),
             space: Mutex::new(None),
             pools: Mutex::new(Vec::new()),
@@ -494,7 +498,7 @@ impl ThumbnailCache {
                             .filter_map(|job| match worker.prepare(job) {
                                 Ok(ready) => ready,
                                 Err(error) => {
-                                    worker.errors.fetch_add(1, Ordering::Relaxed);
+                                    worker.failed(1, &error);
                                     if std::env::var_os("NOIRVIEW_IMAGE_TRACE").is_some() {
                                         eprintln!("thumbnail cache write failed: {error:#}");
                                     }
@@ -510,9 +514,7 @@ impl ThumbnailCache {
                                         std::thread::sleep(Duration::from_millis(20 << attempt));
                                     }
                                     Err(error) => {
-                                        worker
-                                            .errors
-                                            .fetch_add(ready.len() as u64, Ordering::Relaxed);
+                                        worker.failed(ready.len() as u64, &error);
                                         if std::env::var_os("NOIRVIEW_IMAGE_TRACE").is_some() {
                                             eprintln!("thumbnail cache write failed: {error:#}");
                                         }
@@ -748,6 +750,7 @@ impl ThumbnailCache {
                 + usize::from(self.core.active.load(Ordering::Relaxed)),
             skipped: self.core.skipped.load(Ordering::Relaxed),
             errors: self.core.errors.load(Ordering::Relaxed),
+            last_error: self.core.last_error.lock().unwrap().clone(),
         }
     }
     pub fn token(&self, source: &Path, kind: Kind) -> Option<Token> {
@@ -878,9 +881,12 @@ impl ThumbnailCache {
         if self.tx.is_none() || self.core.budget.load(Ordering::Relaxed) == 0 {
             return;
         }
-        let Ok(blob) = encode(pixels) else {
-            self.core.errors.fetch_add(1, Ordering::Relaxed);
-            return;
+        let blob = match encode(pixels) {
+            Ok(blob) => blob,
+            Err(error) => {
+                self.core.failed(1, &error);
+                return;
+            }
         };
         let bytes = blob.len();
         let deadline = Instant::now() + patience;
@@ -1028,6 +1034,11 @@ impl Core {
             let dimensions = [row.get::<_,u32>(1)?,row.get::<_,u32>(2)?];
             Ok((row.get::<_,Vec<u8>>(0)?,dimensions))
         }).optional().ok().flatten().filter(|(_,d)| d.iter().all(|n| *n>0))
+    }
+    /// Counts failed writes and keeps the newest reason.
+    fn failed(&self, count: u64, error: &anyhow::Error) {
+        self.errors.fetch_add(count, Ordering::Relaxed);
+        *self.last_error.lock().unwrap() = Some(format!("{error:#}"));
     }
     fn writer<'a>(&self, connection: &'a mut Option<Connection>) -> Result<&'a mut Connection> {
         if connection.is_none() {

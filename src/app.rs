@@ -2167,6 +2167,8 @@ pub struct Viewer {
     /// Images shown in the image view in this round (round notice), the
     /// last one counted and the order it counts for.
     round_seen: HashSet<PathBuf>,
+    /// Cache write errors already in the diagnostic log (thumbnails, first views).
+    cache_errors_logged: [u64; 2],
     round_last: Option<PathBuf>,
     round_order: Option<crate::model::Order>,
     /// The round notice on screen (text, since).
@@ -2492,6 +2494,7 @@ impl Viewer {
             goto_text: String::new(),
             goto_focus: false,
             round_seen: HashSet::new(),
+            cache_errors_logged: [0; 2],
             round_last: None,
             round_order: None,
             preview_origin: None,
@@ -3972,7 +3975,13 @@ impl Viewer {
         } else {
             self.lib.settings.order
         };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
         if self.round_order != Some(order) {
+            if !self.round_seen.is_empty() {
+                self.log_line(&format!(
+                    "round: the order is now {order:?}, the count starts over"
+                ));
+            }
             self.round_order = Some(order);
             self.round_seen.clear();
         }
@@ -3985,25 +3994,48 @@ impl Viewer {
             || self.visible.len() < 2
             || self.visible.position_of_path(path).is_none()
         {
+            self.log_line(&format!(
+                "round: {name} not counted ({})",
+                if order == Order::Random {
+                    "Random order"
+                } else if self.visible.len() < 2 {
+                    "fewer than two images"
+                } else {
+                    "not in the list shown"
+                }
+            ));
             return;
         }
-        self.round_seen.insert(path.to_path_buf());
-        // Images deleted or filtered out meanwhile do not count.
-        if self.round_seen.len() >= self.visible.len()
-            && self
-                .round_seen
+        let new = self.round_seen.insert(path.to_path_buf());
+        // Images deleted or filtered out meanwhile do not count (checked
+        // only when the set could be complete: a large folder's set is big).
+        let seen = if self.round_seen.len() >= self.visible.len() {
+            self.round_seen
                 .iter()
                 .filter(|p| self.visible.position_of_path(p).is_some())
                 .count()
-                >= self.visible.len()
-        {
+        } else {
+            self.round_seen.len()
+        };
+        self.log_line(&format!(
+            "round: {name} {} · {seen} / {} seen ({order:?}{})",
+            if new { "counted" } else { "already counted" },
+            self.visible.len(),
+            if self.grid { ", grid's big image" } else { "" }
+        ));
+        if seen >= self.visible.len() {
             let n = self.visible.len();
             self.round_seen.clear();
             self.round_seen.insert(path.to_path_buf());
-            if self.lib.settings.round_notice_dialog {
-                if self.dialog.is_none() {
-                    self.dialog = Some(Dialog::RoundDone(n));
-                }
+            // Another window open (a confirmation, say): the notice comes as
+            // a note instead of being lost.
+            let dialog = self.lib.settings.round_notice_dialog && self.dialog.is_none();
+            self.log_line(&format!(
+                "round: all {n} shown, notice {}; a new round begins with {name}",
+                if dialog { "as a window" } else { "as a note" }
+            ));
+            if dialog {
+                self.dialog = Some(Dialog::RoundDone(n));
             } else {
                 self.round_fade_out = None;
                 self.round_message = Some((
@@ -4156,6 +4188,7 @@ impl Viewer {
             self.nav.start_over(&self.visible);
             self.round_seen.clear();
             self.round_last = None;
+            self.log_line("round: Go to image 1, the count starts over");
         }
         self.current = Some(p.clone());
         self.lib.last_image = Some(p.clone());
@@ -12197,6 +12230,9 @@ impl Viewer {
                         cache.skipped, cache.errors
                     ));
                 }
+                if let Some(error) = &cache.last_error {
+                    ui.colored_label(RED, format!("Thumbnail cache, last write error: {error}"));
+                }
                 h.note(
                     ui,
                     if s.thumbnail_cache_dir.as_os_str().is_empty() {
@@ -13979,6 +14015,25 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
     }
     /// Full watched-folder shares and a low disk, asked one at a time.
     fn cache_alerts(&mut self) {
+        // Write errors go to the diagnostic log with their reason.
+        for (i, cache) in [
+            self.images.disk_cache.clone(),
+            self.images.proxy_cache.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stats = cache.stats();
+            if stats.errors > self.cache_errors_logged[i] {
+                self.cache_errors_logged[i] = stats.errors;
+                self.log_line(&format!(
+                    "{} cache: {} write errors this session; last: {}",
+                    ["thumbnail", "first-view"][i],
+                    stats.errors,
+                    stats.last_error.unwrap_or_default()
+                ));
+            }
+        }
         for (cache, first_views) in [
             (self.images.disk_cache.clone(), false),
             (self.images.proxy_cache.clone(), true),
