@@ -16,13 +16,21 @@ pub struct Generation {
     pub positive: String,
     pub negative: String,
     pub seed: Option<String>,
+    /// The prompt is a template (Dynamic Prompts without its result saved):
+    /// `{a|b}` choices, not the text the image was made with.
+    pub positive_template: bool,
+    pub negative_template: bool,
 }
 impl Generation {
     /// Positive and negative prompt, then the seed, for the clipboard.
     pub fn clipboard(&self) -> String {
+        let template = |t: bool| if t { " (template)" } else { "" };
         let mut out = format!(
-            "Positive prompt:\n{}\n\nNegative prompt:\n{}",
-            self.positive, self.negative
+            "Positive prompt{}:\n{}\n\nNegative prompt{}:\n{}",
+            template(self.positive_template),
+            self.positive,
+            template(self.negative_template),
+            self.negative
         );
         if let Some(seed) = &self.seed {
             out.push_str(&format!("\n\nSeed: {seed}"));
@@ -59,11 +67,16 @@ pub fn from_texts(texts: &BTreeMap<String, String>) -> Option<Generation> {
     let workflow = texts
         .get("workflow")
         .and_then(|t| serde_json::from_str::<Value>(t).ok());
+    let dynamic = texts
+        .get("dynamicprompts")
+        .and_then(|t| serde_json::from_str::<Value>(t).ok());
     if let Some(found) = texts
         .get("prompt")
         .and_then(|t| serde_json::from_str::<Value>(t).ok())
         .map(|graph| with_titles(graph, workflow.as_ref()))
+        .map(|graph| with_dynamic_prompts(graph, dynamic.as_ref()))
         .and_then(|graph| from_graph(&graph))
+        .map(unmark_templates)
     {
         return Some(found);
     }
@@ -198,6 +211,7 @@ pub fn from_parameters(text: &str) -> Option<Generation> {
         positive: positive.trim().to_string(),
         negative: negative.trim().to_string(),
         seed,
+        ..Default::default()
     })
 }
 
@@ -243,6 +257,66 @@ impl Side {
     }
 }
 
+/// Marks a Dynamic Prompts template whose result was not saved, through
+/// the graph walk to the prompt it ends up in.
+const TEMPLATE_MARK: &str = "\u{1}template\u{1}";
+/// Dynamic Prompts nodes (`DPCombinatorialGenerator`, `DPRandomGenerator`,
+/// `DPJinja`, …) output a text made from the template in their `text`. With
+/// *save_to_metadata* the image has a `dynamicprompts` text: each node's id
+/// with the text it really gave. That text replaces the template; without
+/// it the template is kept and marked as one.
+fn with_dynamic_prompts(mut graph: Value, dynamic: Option<&Value>) -> Value {
+    let used = |id: &str| -> Option<String> {
+        let value = dynamic?.get(id)?;
+        match value {
+            Value::String(s) => Some(s.clone()),
+            // A list of the texts of one run: the image's is the only one.
+            Value::Array(items) if items.len() == 1 => items[0].as_str().map(str::to_owned),
+            _ => None,
+        }
+    };
+    let Some(nodes) = graph.as_object_mut() else {
+        return graph;
+    };
+    for (id, node) in nodes.iter_mut() {
+        let class = node
+            .get("class_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let dynamic_node = class.starts_with("DP") || dynamic.is_some_and(|d| d.get(id).is_some());
+        if !dynamic_node {
+            continue;
+        }
+        let Some(inputs) = node.get_mut("inputs").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        match used(id) {
+            Some(text) => {
+                inputs.insert("text".into(), Value::String(text));
+            }
+            None => {
+                if let Some(Value::String(template)) = inputs.get("text") {
+                    let marked = format!("{TEMPLATE_MARK}{template}");
+                    inputs.insert("text".into(), Value::String(marked));
+                }
+            }
+        }
+    }
+    graph
+}
+/// The marks of unsaved templates become the template flags.
+fn unmark_templates(mut found: Generation) -> Generation {
+    if found.positive.contains(TEMPLATE_MARK) {
+        found.positive = found.positive.replace(TEMPLATE_MARK, "");
+        found.positive_template = true;
+    }
+    if found.negative.contains(TEMPLATE_MARK) {
+        found.negative = found.negative.replace(TEMPLATE_MARK, "");
+        found.negative_template = true;
+    }
+    found
+}
 struct Node<'a> {
     class: &'a str,
     title: &'a str,
@@ -739,6 +813,7 @@ pub fn from_graph(graph: &Value) -> Option<Generation> {
             positive: positive.join("\n"),
             negative: negative.join("\n"),
             seed,
+            ..Default::default()
         };
         if found.positive.is_empty() {
             fallback = fallback.or(Some(found).filter(|f| !f.is_empty()));
@@ -780,6 +855,7 @@ fn whole_graph(graph: &Graph) -> Option<Generation> {
         positive: prefer_user(positive).join("\n"),
         negative: negative.join("\n"),
         seed,
+        ..Default::default()
     };
     (!found.is_empty()).then_some(found)
 }
@@ -787,6 +863,38 @@ fn whole_graph(graph: &Graph) -> Option<Generation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dynamic_prompts_give_the_text_used_or_a_marked_template() {
+        let graph = r#"{
+            "3": {"class_type": "KSampler", "inputs": {"seed": 42, "positive": ["6", 0], "negative": ["7", 0]}},
+            "5": {"class_type": "DPCombinatorialGenerator", "inputs": {"text": "A samurai holding a {katana|knife|axe}", "max_images": 3}},
+            "8": {"class_type": "DPRandomGenerator", "inputs": {"text": "{blurry|ugly}", "seed": 7}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"text": ["5", 0], "clip": ["4", 1]}},
+            "7": {"class_type": "CLIPTextEncode", "inputs": {"text": ["8", 0], "clip": ["4", 1]}}
+        }"#;
+        let texts = |dynamic: Option<&str>| {
+            let mut t = BTreeMap::from([("prompt".to_string(), graph.to_string())]);
+            if let Some(d) = dynamic {
+                t.insert("dynamicprompts".into(), d.into());
+            }
+            from_texts(&t).unwrap()
+        };
+        // Saved: each node's own text, by its id (not the first value).
+        let g = texts(Some(r#"{"8": "ugly", "5": "A samurai holding a katana"}"#));
+        assert_eq!(g.positive, "A samurai holding a katana");
+        assert_eq!(g.negative, "ugly");
+        assert!(!g.positive_template && !g.negative_template);
+        assert_eq!(g.seed.as_deref(), Some("42"));
+        // Not saved: the template, marked as one.
+        let g = texts(None);
+        assert_eq!(g.positive, "A samurai holding a {katana|knife|axe}");
+        assert!(g.positive_template && g.negative_template);
+        assert!(g.clipboard().contains("Positive prompt (template):"));
+        // Only one saved: the other stays a template.
+        let g = texts(Some(r#"{"5": ["A samurai holding a knife"]}"#));
+        assert_eq!(g.positive, "A samurai holding a knife");
+        assert!(!g.positive_template && g.negative_template);
+    }
     use serde_json::json;
 
     fn png_with(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {

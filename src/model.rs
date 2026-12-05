@@ -694,6 +694,9 @@ pub struct Settings {
     /// The big image opened from the grid can be browsed (wheel, keys,
     /// edges); the grid page follows behind it.
     pub grid_viewer_browse: bool,
+    /// The grid's big image browses in the grid's page order (In order,
+    /// Random, Shuffle) instead of the single image view's.
+    pub grid_viewer_grid_order: bool,
     /// The grid page's title: the first and last image name (or the first
     /// and "…"), with the folder and the number of images if chosen.
     pub grid_caption_range: bool,
@@ -927,6 +930,7 @@ impl Default for Settings {
             grid_scroll_row: false,
             preview_close_move_px: 0.,
             grid_viewer_browse: false,
+            grid_viewer_grid_order: false,
             grid_caption_range: true,
             grid_caption_folder: false,
             grid_caption_count: false,

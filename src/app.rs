@@ -157,6 +157,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "selection_toast_width",
         "selection_toast_height",
         "grid_viewer_browse",
+        "grid_viewer_grid_order",
         "grid_hold_ms",
         "magnify_on_move",
         "magnify_at_once",
@@ -3199,6 +3200,19 @@ impl Viewer {
             self.schedule_view(false);
         }
     }
+    /// The order browsing follows now: the slideshow's, the grid's page
+    /// order in its big image (if chosen), or the single image view's.
+    fn browse_order(&self) -> crate::model::Order {
+        let s = &self.lib.settings;
+        if self.slideshow {
+            s.slideshow_order
+        } else if self.grid_viewer.is_some() && self.move_grid.is_none() && s.grid_viewer_grid_order
+        {
+            s.grid_page_order
+        } else {
+            s.order
+        }
+    }
     fn navigate(&mut self, next: bool) {
         self.sync_history_limit();
         // The grid's big-image view shows one chosen image, unless it can be
@@ -3208,11 +3222,7 @@ impl Viewer {
         {
             return;
         }
-        let order = if self.slideshow {
-            self.lib.settings.slideshow_order
-        } else {
-            self.lib.settings.order
-        };
+        let order = self.browse_order();
         // An image shown some other way (Go to, the grid, recently viewed):
         // browsing goes on from it.
         if let Some(c) = &self.current {
@@ -3970,11 +3980,7 @@ impl Viewer {
         }
         self.round_last = Some(path.to_path_buf());
         self.images_shown += 1;
-        let order = if self.slideshow {
-            self.lib.settings.slideshow_order
-        } else {
-            self.lib.settings.order
-        };
+        let order = self.browse_order();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         if self.round_order != Some(order) {
             if !self.round_seen.is_empty() {
@@ -8655,15 +8661,30 @@ impl Viewer {
                 egui::ScrollArea::vertical()
                     .max_height(480.)
                     .show(ui, |ui| {
+                        let titled = |name: &str, template: bool| {
+                            if template {
+                                format!(
+                                    "{name} (template: the text used was not saved in the image)"
+                                )
+                            } else {
+                                name.to_string()
+                            }
+                        };
                         for (title, text) in [
-                            ("Positive prompt", g.positive.clone()),
-                            ("Negative prompt", g.negative.clone()),
+                            (
+                                titled("Positive prompt", g.positive_template),
+                                g.positive.clone(),
+                            ),
+                            (
+                                titled("Negative prompt", g.negative_template),
+                                g.negative.clone(),
+                            ),
                         ] {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(ui.available_width(), button_height(ui)),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.strong(title);
+                                    ui.strong(&title);
                                     if self
                                         .hover
                                         .button(ui, "Copy", false, !text.is_empty(), false)
@@ -11111,6 +11132,13 @@ impl Viewer {
                     &mut s.grid_viewer_browse,
                     "Browse images in the big image opened from the grid (the grid page follows)",
                 );
+                if s.grid_viewer_browse {
+                    h.check(
+                        ui,
+                        &mut s.grid_viewer_grid_order,
+                        "…in the grid's page order (instead of the single image view's order)",
+                    );
+                }
                 h.slider(
                     ui,
                     &mut s.grid_hold_ms,
@@ -15750,6 +15778,32 @@ mod tests {
         v.files_arrived(rest);
         finish_view(&mut v, &ctx);
         assert_eq!(v.current, Some(all[6].clone()), "not image 1");
+    }
+    #[test]
+    fn the_grids_big_image_can_browse_in_the_grids_page_order() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 30);
+        v.lib.settings.order = crate::model::Order::Shuffle;
+        v.lib.settings.grid_page_order = crate::model::Order::Sequential;
+        v.lib.settings.grid_viewer_browse = true;
+        v.lib.settings.grid_viewer_grid_order = true;
+        v.grid = true;
+        let all = v.visible.all();
+        v.open_grid_viewer(all[4].clone());
+        for expected in &all[5..9] {
+            v.navigate(true);
+            assert_eq!(v.current.as_ref(), Some(expected), "in order");
+        }
+        // Off: the single image view's order (Shuffle) again.
+        v.lib.settings.grid_viewer_grid_order = false;
+        assert_eq!(v.browse_order(), crate::model::Order::Shuffle);
+        v.close_grid_viewer();
+        v.lib.settings.grid_viewer_grid_order = true;
+        assert_eq!(
+            v.browse_order(),
+            crate::model::Order::Shuffle,
+            "only in the big image"
+        );
     }
     #[test]
     fn a_round_notice_comes_once_every_image_has_been_shown() {
