@@ -81,6 +81,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "round_notice_images",
         "round_notice_fade",
         "round_notice_fade_ms",
+        "round_notice_image_only",
         "round_notice_place",
         "round_notice_color",
         "edges",
@@ -4038,7 +4039,15 @@ impl Viewer {
             let dialog = self.lib.settings.round_notice_dialog && self.dialog.is_none();
             self.log_line(&format!(
                 "round: all {n} shown, notice {}; a new round begins with {name}",
-                if dialog { "as a window" } else { "as a note" }
+                if dialog {
+                    "as a window"
+                } else if self.image_only() && !self.lib.settings.round_notice_image_only {
+                    "hidden (fullscreen shows only the image)"
+                } else if self.lib.settings.round_notice_dialog {
+                    "as a note (another window was open)"
+                } else {
+                    "as a note (set to a note in Settings)"
+                }
             ));
             if dialog {
                 self.dialog = Some(Dialog::RoundDone(n));
@@ -6023,7 +6032,7 @@ impl Viewer {
         } else {
             (1., left)
         };
-        if self.image_only() {
+        if self.image_only() && !s.round_notice_image_only {
             return;
         }
         let (align, offset) = match s.round_notice_place.as_str() {
@@ -10662,6 +10671,11 @@ impl Viewer {
                             h.slider(ui, &mut s.round_notice_fade_ms, 50..=2000, "Fade (ms)");
                         });
                     });
+                    h.check(
+                        ui,
+                        &mut s.round_notice_image_only,
+                        "Also in fullscreen showing only the image",
+                    );
                     ui.horizontal_wrapped(|ui| {
                         h.note(ui, "Notice place");
                         for (value, label) in
@@ -15916,6 +15930,38 @@ mod tests {
         v.count_round(&files[0]);
         frame(&mut v);
         assert!(v.round_message.is_none());
+    }
+    #[test]
+    fn the_round_notice_shows_in_fullscreen_showing_only_the_image() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 3);
+        v.lib.settings.order = crate::model::Order::Sequential;
+        v.fullscreen = true;
+        v.lib.settings.fullscreen_image_only = true;
+        let files = v.files.clone();
+        for p in &files {
+            v.count_round(p);
+        }
+        let shown = |v: &mut Viewer| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| v.draw_round_message(ctx));
+            ctx.memory(|m| m.area_rect(Id::new("round_message")).is_some())
+        };
+        assert!(shown(&mut v), "shown by default");
+        let ctx2 = egui::Context::default();
+        let mut w = browsing_viewer(&ctx2, 3);
+        w.lib.settings.order = crate::model::Order::Sequential;
+        w.fullscreen = true;
+        w.lib.settings.fullscreen_image_only = true;
+        w.lib.settings.round_notice_image_only = false;
+        for p in &files {
+            w.count_round(p);
+        }
+        let _ = ctx2.run(egui::RawInput::default(), |ctx| w.draw_round_message(ctx));
+        assert!(
+            ctx2.memory(|m| m.area_rect(Id::new("round_message")).is_none()),
+            "hidden when turned off"
+        );
+        assert!(w.round_message.is_some());
     }
     #[test]
     fn after_go_to_browsing_back_shows_the_previous_image_in_order() {

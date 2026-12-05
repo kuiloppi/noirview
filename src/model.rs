@@ -605,6 +605,9 @@ pub struct Settings {
     /// The round notice fades in and out over this many milliseconds.
     pub round_notice_fade: bool,
     pub round_notice_fade_ms: u32,
+    /// The round notice (as a note) also in fullscreen showing only the
+    /// image.
+    pub round_notice_image_only: bool,
     /// Which way the pointer must move to close the hover preview: "any",
     /// "up", "down", "left" or "right".
     pub preview_close_move_dir: String,
@@ -883,6 +886,7 @@ impl Default for Settings {
             round_notice_images: 0,
             round_notice_fade: false,
             round_notice_fade_ms: 300,
+            round_notice_image_only: true,
             preview_close_move_dir: "any".into(),
             path_forward_slashes: false,
             image_title_folder: false,
