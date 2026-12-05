@@ -178,6 +178,8 @@ struct Core {
     skipped: AtomicU64,
     errors: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// The file was checked for damage this session (once, when first opened).
+    checked: AtomicBool,
     /// Writes stop while the cache's disk has less free space than this.
     keep_free: AtomicU64,
     space: Mutex<Option<(Instant, Option<u64>)>>,
@@ -386,6 +388,7 @@ impl ThumbnailCache {
             skipped: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             last_error: Mutex::new(None),
+            checked: AtomicBool::new(false),
             keep_free: AtomicU64::new(0),
             space: Mutex::new(None),
             pools: Mutex::new(Vec::new()),
@@ -1057,6 +1060,29 @@ impl Core {
         *self.last_error.lock().unwrap() = Some(format!("{error:#}"));
     }
     fn writer<'a>(&self, connection: &'a mut Option<Connection>) -> Result<&'a mut Connection> {
+        // Once a session, before the first write: a damaged file (copied
+        // while NoirView was writing it, a crash, a disk fault) is started
+        // anew instead of failing every write.
+        if connection.is_none() && !self.checked.swap(true, Ordering::Relaxed) {
+            if let Some(root) = &self.root {
+                let path = root.join(DATABASE);
+                let sound = !path.exists()
+                    || Connection::open(&path).is_ok_and(|c| {
+                        c.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+                            .is_ok_and(|answer| answer == "ok")
+                    });
+                if !sound {
+                    *self.reader.lock().unwrap() = None;
+                    let renewed = self.remove_database();
+                    *self.last_error.lock().unwrap() = Some(match renewed {
+                        Ok(()) => "the cache file was damaged and has been started anew".into(),
+                        Err(e) => {
+                            format!("the cache file is damaged and could not be removed: {e:#}")
+                        }
+                    });
+                }
+            }
+        }
         if connection.is_none() {
             let root = self.root.as_ref().unwrap();
             fs::create_dir_all(root)?;

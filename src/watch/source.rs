@@ -99,7 +99,42 @@ fn path_of(bytes: Vec<u8>) -> PathBuf {
     unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(bytes) }.into()
 }
 impl StateDb {
+    /// Opens the watcher's state; a damaged file (copied while the
+    /// background watcher was writing it, a crash) is removed and started
+    /// anew: the next check lists the folders once.
     pub fn open(path: &Path) -> Result<Self> {
+        let sound = Self::open_as_is(path).and_then(|db| {
+            let answer: String = db
+                .connection
+                .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+            anyhow::ensure!(answer == "ok", "damaged: {answer}");
+            Ok(db)
+        });
+        match sound {
+            Ok(db) => Ok(db),
+            Err(e)
+                if {
+                    let text = format!("{e:#}");
+                    text.contains("damaged")
+                        || text.contains("malformed")
+                        || text.contains("not a database")
+                } =>
+            {
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut name = path.as_os_str().to_owned();
+                    name.push(suffix);
+                    match std::fs::remove_file(PathBuf::from(name)) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e).context("The watcher state is damaged"),
+                    }
+                }
+                Self::open_as_is(path)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn open_as_is(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -453,6 +488,15 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_damaged_watcher_state_is_started_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("watch-state.sqlite3");
+        std::fs::write(&path, vec![0x5au8; 8192]).unwrap();
+        let state = StateDb::open(&path).expect("started anew");
+        state.set_fact("x", "1").unwrap();
+        assert_eq!(state.fact("x").as_deref(), Some("1"));
+    }
 
     fn folder(path: &Path, subfolders: bool) -> WatchedFolder {
         WatchedFolder {

@@ -142,12 +142,48 @@ fn cached(entry: crate::catalog::Entry) -> CachedKeywords {
 }
 impl KeywordIndex {
     /// The catalog beside an old keyword index path.
+    /// Opens the catalog; once a session it is checked first, and a damaged
+    /// one (copied while NoirView was writing it, a crash, a disk fault) is
+    /// removed: the keywords are read from the images again.
+    fn open_sound(catalog_path: &Path) -> Result<crate::catalog::Catalog> {
+        static CHECKED: std::sync::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> =
+            std::sync::Mutex::new(None);
+        let first = CHECKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(catalog_path.to_path_buf());
+        let opened = crate::catalog::Catalog::open(catalog_path);
+        let damaged = match &opened {
+            Ok(catalog) => first && !catalog.sound(),
+            Err(e) => {
+                format!("{e:#}").contains("malformed")
+                    || format!("{e:#}").contains("not a database")
+            }
+        };
+        if !damaged {
+            return opened.context("Cannot open keyword index");
+        }
+        drop(opened);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = catalog_path.as_os_str().to_owned();
+            name.push(suffix);
+            match std::fs::remove_file(std::path::PathBuf::from(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(anyhow::Error::from(e))
+                        .context("The keyword index is damaged and could not be removed")
+                }
+            }
+        }
+        crate::catalog::Catalog::open(catalog_path).context("Cannot open keyword index")
+    }
     pub fn catalog_path(path: &Path) -> std::path::PathBuf {
         path.with_file_name("catalog.sqlite3")
     }
     pub fn open(path: &Path) -> Result<Self> {
-        let mut catalog = crate::catalog::Catalog::open(&Self::catalog_path(path))
-            .context("Cannot open keyword index")?;
+        let mut catalog = Self::open_sound(&Self::catalog_path(path))?;
         catalog.set_reader_revision(READER_REVISION)?;
         // Upgrade: the old cache's rows once, so no image is read again. A
         // missing or unreadable old file just means a cold first pass.
@@ -330,6 +366,14 @@ impl Drop for KeywordIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_damaged_keyword_index_is_started_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keyword-index.sqlite3");
+        std::fs::write(KeywordIndex::catalog_path(&path), vec![0x5au8; 8192]).unwrap();
+        let index = KeywordIndex::open(&path).expect("started anew");
+        assert!(index.catalog.borrow().sound());
+    }
     use std::time::SystemTime;
     fn row(path: &Path, tags: &[&str]) -> (Vec<u8>, CachedKeywords) {
         (

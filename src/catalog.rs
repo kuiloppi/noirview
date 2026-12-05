@@ -660,6 +660,12 @@ impl Catalog {
     /// Move the write-ahead log into the database file and wait for the disk.
     /// Call at a natural pause, such as the end of an indexing pass; closing the
     /// last connection does the same.
+    /// Whether the database file is sound (SQLite's quick check).
+    pub fn sound(&self) -> bool {
+        self.connection
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+            .is_ok_and(|answer| answer == "ok")
+    }
     pub fn checkpoint(&self) -> Result<()> {
         self.connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
