@@ -513,6 +513,22 @@ impl ThumbnailCache {
                                     Err(error) if attempt < 3 && busy(&error) => {
                                         std::thread::sleep(Duration::from_millis(20 << attempt));
                                     }
+                                    // A damaged cache file (a crash, a disk
+                                    // fault) is of no use: it is started anew
+                                    // and the entries are stored again.
+                                    Err(error) if attempt < 3 && damaged(&error) => {
+                                        connection = None;
+                                        *worker.reader.lock().unwrap() = None;
+                                        let renewed = worker.remove_database();
+                                        *worker.last_error.lock().unwrap() = Some(match renewed {
+                                            Ok(()) => format!(
+                                                "the cache file was damaged and has been started anew ({error:#})"
+                                            ),
+                                            Err(e) => format!(
+                                                "the cache file is damaged ({error:#}) and could not be removed: {e:#}"
+                                            ),
+                                        });
+                                    }
                                     Err(error) => {
                                         worker.failed(ready.len() as u64, &error);
                                         if std::env::var_os("NOIRVIEW_IMAGE_TRACE").is_some() {
@@ -1442,6 +1458,15 @@ impl Core {
         Ok(())
     }
 }
+/// The cache file is damaged (not a database, or a broken one).
+fn damaged(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+            matches!(e, rusqlite::Error::SqliteFailure(code, _)
+                if matches!(code.code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase))
+        })
+    })
+}
 fn busy(error: &anyhow::Error) -> bool {
     error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
         matches!(e, rusqlite::Error::SqliteFailure(code, _)
@@ -1647,6 +1672,24 @@ mod tests {
         for path in &paths {
             assert!(cache.contains(&cache.token(path, Kind::Thumbnail).unwrap()));
         }
+    }
+    #[test]
+    fn a_damaged_cache_file_is_started_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("thumbnails");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(DATABASE), vec![0x5au8; 64 * 1024]).unwrap();
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let a = source(dir.path(), "a");
+        let token = cache.token(&a, Kind::Thumbnail).unwrap();
+        cache.store(token, &pixels(), [80, 120]);
+        cache.flush();
+        assert!(cache.contains(&cache.token(&a, Kind::Thumbnail).unwrap()));
+        assert_eq!(cache.stats().errors, 0);
+        assert!(cache
+            .stats()
+            .last_error
+            .is_some_and(|e| e.contains("started anew")));
     }
     #[test]
     fn earlier_versions_and_removed_images_leave_the_cache() {
