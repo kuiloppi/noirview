@@ -660,11 +660,11 @@ impl Catalog {
     /// Move the write-ahead log into the database file and wait for the disk.
     /// Call at a natural pause, such as the end of an indexing pass; closing the
     /// last connection does the same.
-    /// Whether the database file is sound (SQLite's quick check).
+    /// Whether the database file is sound (SQLite's quick check). Only a
+    /// finding of damage says no: a check that could not run (the file
+    /// busy in another NoirView process) says nothing.
     pub fn sound(&self) -> bool {
-        self.connection
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-            .is_ok_and(|answer| answer == "ok")
+        damage_found(&self.connection) != Some(true)
     }
     pub fn checkpoint(&self) -> Result<()> {
         self.connection
@@ -955,6 +955,25 @@ impl Pending {
         catalog.store(&self.rows)?;
         self.oldest = None;
         Ok(std::mem::take(&mut self.rows).len())
+    }
+}
+
+/// SQLite's quick check of a database: `Some(true)` when it finds damage
+/// (or the file is not a database), `Some(false)` when sound, `None` when
+/// the check could not run (busy or locked by another process, an I/O
+/// error): then nothing may be removed.
+pub fn damage_found(connection: &Connection) -> Option<bool> {
+    match connection.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)) {
+        Ok(answer) => Some(answer != "ok"),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) =>
+        {
+            Some(true)
+        }
+        Err(_) => None,
     }
 }
 

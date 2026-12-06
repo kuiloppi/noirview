@@ -103,11 +103,13 @@ impl StateDb {
     /// background watcher was writing it, a crash) is removed and started
     /// anew: the next check lists the folders once.
     pub fn open(path: &Path) -> Result<Self> {
+        // Only a finding of damage: a check that could not run (another
+        // NoirView process busy with the file) opens it as it is.
         let sound = Self::open_as_is(path).and_then(|db| {
-            let answer: String = db
-                .connection
-                .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-            anyhow::ensure!(answer == "ok", "damaged: {answer}");
+            anyhow::ensure!(
+                crate::catalog::damage_found(&db.connection) != Some(true),
+                "damaged"
+            );
             Ok(db)
         });
         match sound {

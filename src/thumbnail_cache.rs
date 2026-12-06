@@ -1066,12 +1066,18 @@ impl Core {
         if connection.is_none() && !self.checked.swap(true, Ordering::Relaxed) {
             if let Some(root) = &self.root {
                 let path = root.join(DATABASE);
-                let sound = !path.exists()
-                    || Connection::open(&path).is_ok_and(|c| {
-                        c.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-                            .is_ok_and(|answer| answer == "ok")
-                    });
-                if !sound {
+                // Only a finding of damage: a check another NoirView process
+                // keeps busy (its background watcher writing) is no reason
+                // to empty the cache.
+                let damaged = path.exists()
+                    && match Connection::open(&path) {
+                        Ok(c) => {
+                            let _ = c.busy_timeout(Duration::from_secs(2));
+                            crate::catalog::damage_found(&c) == Some(true)
+                        }
+                        Err(e) => damaged(&anyhow::Error::from(e)),
+                    };
+                if damaged {
                     *self.reader.lock().unwrap() = None;
                     let renewed = self.remove_database();
                     *self.last_error.lock().unwrap() = Some(match renewed {
@@ -1716,6 +1722,51 @@ mod tests {
             .stats()
             .last_error
             .is_some_and(|e| e.contains("started anew")));
+    }
+    #[test]
+    fn a_cache_busy_in_another_process_is_not_taken_for_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("thumbnails");
+        let a = source(dir.path(), "a");
+        let b = source(dir.path(), "b");
+        {
+            let cache = ThumbnailCache::new(Some(root.clone()), 64);
+            cache.store(
+                cache.token(&a, Kind::Thumbnail).unwrap(),
+                &pixels(),
+                [80, 120],
+            );
+            cache.flush();
+        }
+        // Another NoirView process holds the file a moment (its watcher
+        // writing) just as this one checks it.
+        let (held, hold) = std::sync::mpsc::channel();
+        let other = {
+            let path = root.join(DATABASE);
+            std::thread::spawn(move || {
+                let c = Connection::open(path).unwrap();
+                c.execute_batch(
+                    "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; UPDATE thumbnails SET used=used;",
+                )
+                .unwrap();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+                c.execute_batch("COMMIT;").unwrap();
+            })
+        };
+        hold.recv().unwrap();
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        cache.store(
+            cache.token(&b, Kind::Thumbnail).unwrap(),
+            &pixels(),
+            [80, 120],
+        );
+        cache.flush();
+        other.join().unwrap();
+        // Nothing was emptied: the image stored before is still there.
+        assert!(cache.contains(&cache.token(&a, Kind::Thumbnail).unwrap()));
+        assert!(cache.contains(&cache.token(&b, Kind::Thumbnail).unwrap()));
+        assert!(cache.stats().last_error.is_none());
     }
     #[test]
     fn earlier_versions_and_removed_images_leave_the_cache() {
