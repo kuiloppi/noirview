@@ -20,6 +20,15 @@ pub struct Generation {
     /// `{a|b}` choices, not the text the image was made with.
     pub positive_template: bool,
     pub negative_template: bool,
+    /// The index input of the Combinatorial Prompts node behind the prompt
+    /// (which combination it picked).
+    pub combination: Option<String>,
+    /// The save branch the image came from (its `filename_prefix`), when the
+    /// graph saves more than one.
+    pub branch: Option<String>,
+    /// The branch could not be told from the file name: the other branches'
+    /// data (this one is the first branch's).
+    pub branches: Vec<Generation>,
 }
 impl Generation {
     /// Positive and negative prompt, then the seed, for the clipboard.
@@ -35,7 +44,35 @@ impl Generation {
         if let Some(seed) = &self.seed {
             out.push_str(&format!("\n\nSeed: {seed}"));
         }
+        if let Some(index) = &self.combination {
+            out.push_str(&format!("\nCombination index: {index}"));
+        }
+        if let Some(branch) = &self.branch {
+            out = format!("Branch: {branch}\n\n{out}");
+        }
+        for other in &self.branches {
+            out.push_str("\n\n---\n\n");
+            out.push_str(&other.clipboard());
+        }
         out
+    }
+    /// The same prompts and seed (whichever branch).
+    fn same_data(&self, other: &Generation) -> bool {
+        (
+            &self.positive,
+            &self.negative,
+            &self.seed,
+            self.positive_template,
+            self.negative_template,
+            &self.combination,
+        ) == (
+            &other.positive,
+            &other.negative,
+            &other.seed,
+            other.positive_template,
+            other.negative_template,
+            &other.combination,
+        )
     }
     fn is_empty(&self) -> bool {
         self.positive.is_empty() && self.negative.is_empty() && self.seed.is_none()
@@ -48,6 +85,23 @@ const MAX_TEXT: u32 = 16 << 20;
 const MAX_SCAN: u64 = 4 << 20;
 
 pub fn read(path: &Path) -> Option<Generation> {
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+    from_texts_named(&file_texts(path)?, name.as_deref())
+}
+
+/// The generation text entries of an image (`prompt`, `dynamicprompts`,
+/// `parameters`…; not the large `workflow`), as stored, for a bug report.
+pub fn raw_metadata(path: &Path) -> Option<String> {
+    let texts = file_texts(path)?;
+    let out: Vec<String> = texts
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("workflow"))
+        .map(|(k, v)| format!("[{k}]\n{v}"))
+        .collect();
+    (!out.is_empty()).then(|| out.join("\n\n"))
+}
+
+fn file_texts(path: &Path) -> Option<BTreeMap<String, String>> {
     let mut file = File::open(path).ok()?;
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic).ok()?;
@@ -59,30 +113,89 @@ pub fn read(path: &Path) -> Option<Generation> {
         file.take(MAX_SCAN).read_to_end(&mut head).ok()?;
         embedded_texts(&head)
     };
-    from_texts(&texts)
+    Some(texts)
 }
 
 /// Generation parameters from text entries (keyword → text).
+#[cfg(test)]
 pub fn from_texts(texts: &BTreeMap<String, String>) -> Option<Generation> {
-    let workflow = texts
-        .get("workflow")
-        .and_then(|t| serde_json::from_str::<Value>(t).ok());
-    let dynamic = texts
-        .get("dynamicprompts")
-        .and_then(|t| serde_json::from_str::<Value>(t).ok());
-    if let Some(found) = texts
-        .get("prompt")
-        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+    from_texts_named(texts, None)
+}
+
+/// A text entry by its keyword, ignoring case, `_`, `-` and spaces.
+fn entry<'a>(texts: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    let plain = |k: &str| {
+        k.chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    texts
+        .get(key)
+        .or_else(|| texts.iter().find(|(k, _)| plain(k) == key).map(|(_, v)| v))
+        .map(String::as_str)
+}
+
+/// JSON as Python writes it: `NaN` and `Infinity` (not JSON) become null;
+/// JSON kept as a JSON string is opened.
+fn lenient_json(text: &str) -> Option<Value> {
+    let value = serde_json::from_str::<Value>(text).ok().or_else(|| {
+        let mut out = String::with_capacity(text.len());
+        let (mut in_string, mut escaped) = (false, false);
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            if in_string {
+                out.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+            if c == '"' {
+                in_string = true;
+            }
+            if let Some(word) = ["-Infinity", "Infinity", "NaN"]
+                .into_iter()
+                .find(|w| rest.starts_with(w))
+            {
+                out.push_str("null");
+                rest = &rest[word.len()..];
+                continue;
+            }
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+        serde_json::from_str::<Value>(&out).ok()
+    })?;
+    match value {
+        Value::String(inner) => serde_json::from_str(&inner).ok(),
+        v => Some(v),
+    }
+}
+
+/// `name`: the image's file name without the extension, to tell which save
+/// branch it came from.
+pub fn from_texts_named(
+    texts: &BTreeMap<String, String>,
+    name: Option<&str>,
+) -> Option<Generation> {
+    let workflow = entry(texts, "workflow").and_then(lenient_json);
+    let dynamic = entry(texts, "dynamicprompts").and_then(lenient_json);
+    if let Some(found) = entry(texts, "prompt")
+        .and_then(lenient_json)
         .map(|graph| with_titles(graph, workflow.as_ref()))
         .map(|graph| with_dynamic_prompts(graph, dynamic.as_ref()))
-        .and_then(|graph| from_graph(&graph))
-        .map(unmark_templates)
+        .and_then(|graph| from_graph_named(&graph, name))
     {
         return Some(found);
     }
-    texts
-        .get("parameters")
-        .and_then(|t| from_parameters(t))
+    entry(texts, "parameters")
+        .and_then(from_parameters)
         .filter(|g| !g.is_empty())
 }
 
@@ -266,15 +379,18 @@ const TEMPLATE_MARK: &str = "\u{1}template\u{1}";
 /// with the text it really gave. That text replaces the template; without
 /// it the template is kept and marked as one.
 fn with_dynamic_prompts(mut graph: Value, dynamic: Option<&Value>) -> Value {
-    let used = |id: &str| -> Option<String> {
-        let value = dynamic?.get(id)?;
+    fn text_of(value: &Value) -> Option<String> {
         match value {
             Value::String(s) => Some(s.clone()),
             // A list of the texts of one run: the image's is the only one.
-            Value::Array(items) if items.len() == 1 => items[0].as_str().map(str::to_owned),
+            Value::Array(items) if items.len() == 1 => text_of(&items[0]),
+            Value::Object(fields) => ["text", "prompt", "positive", "populated_text", "value"]
+                .iter()
+                .find_map(|k| fields.get(*k).and_then(text_of)),
             _ => None,
         }
-    };
+    }
+    let used = |id: &str| -> Option<String> { text_of(dynamic?.get(id)?) };
     let Some(nodes) = graph.as_object_mut() else {
         return graph;
     };
@@ -293,6 +409,13 @@ fn with_dynamic_prompts(mut graph: Value, dynamic: Option<&Value>) -> Value {
         };
         match used(id) {
             Some(text) => {
+                // The text used replaces every template field (a node may
+                // keep its template in `prompt` or `template`).
+                for key in ["prompt", "template", "wildcard_text", "populated_text"] {
+                    if inputs.get(key).is_some_and(Value::is_string) {
+                        inputs.remove(key);
+                    }
+                }
                 inputs.insert("text".into(), Value::String(text));
             }
             None => {
@@ -747,73 +870,133 @@ fn numeric_id(id: &str) -> (u64, &str) {
 }
 
 /// The first sampler of a ComfyUI API graph (by node id), its prompts and seed.
+#[cfg(test)]
 pub fn from_graph(graph: &Value) -> Option<Generation> {
-    let graph = graph.as_object()?;
+    from_graph_named(graph, None).map(unmark_templates)
+}
+
+/// Save nodes (`SaveImage` and the like): id, file name prefix (its last
+/// path part) and the images link.
+fn save_nodes(graph: &Graph) -> Vec<(String, String, Value)> {
+    let mut ids: Vec<&String> = graph.keys().collect();
+    ids.sort_by(|a, b| numeric_id(a).cmp(&numeric_id(b)));
+    ids.into_iter()
+        .filter_map(|id| {
+            let inputs = graph[id].get("inputs")?.as_object()?;
+            let prefix = inputs.get("filename_prefix")?.as_str()?;
+            let images = inputs.get("images").filter(|l| is_link(l))?;
+            let last = prefix.rsplit(['/', '\\']).next().unwrap_or(prefix);
+            Some((id.clone(), last.to_string(), images.clone()))
+        })
+        .collect()
+}
+
+/// ComfyUI names its files `<prefix>_00042_.png`.
+fn saved_by(name: &str, prefix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let rest = rest.strip_prefix('_').unwrap_or(rest);
+    let rest = rest.strip_suffix('_').unwrap_or(rest);
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The sampler nearest behind a link (through VAE Decode, upscalers,
+/// refiners…).
+fn sampler_behind(graph: &Graph, link: &Value) -> Option<String> {
+    let behind = upstream(graph, Some(link));
+    let class = |id: &str| {
+        graph[id]
+            .get("class_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let has = |id: &str, key: &str| {
+        graph[id]
+            .get("inputs")
+            .and_then(|i| i.get(key))
+            .is_some_and(is_link)
+    };
+    let usable = |id: &&String| from_sampler(graph, id).is_some_and(|g| !g.positive.is_empty());
+    behind
+        .iter()
+        .filter(|id| has(id, "guider") || (class(id).contains("Sampler") && has(id, "positive")))
+        .find(usable)
+        .or_else(|| {
+            behind
+                .iter()
+                .filter(|id| is_sampler(graph, id))
+                .find(usable)
+        })
+        .cloned()
+}
+
+fn is_sampler(graph: &Graph, id: &str) -> bool {
+    let Some(inputs) = graph[id].get("inputs").and_then(Value::as_object) else {
+        return false;
+    };
+    let class = graph[id]
+        .get("class_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    class.contains("Sampler")
+        || ["seed", "noise_seed", "noise"]
+            .iter()
+            .any(|k| inputs.contains_key(*k))
+}
+
+/// With several save branches: the one named like the file, else each
+/// branch's data (one, when they all agree).
+pub fn from_graph_named(graph: &Value, name: Option<&str>) -> Option<Generation> {
+    let graph_map = graph.as_object()?;
+    let saves = save_nodes(graph_map);
+    if !saves.is_empty() {
+        let named: Vec<_> = name
+            .map(|name| {
+                let fits: Vec<_> = saves.iter().filter(|(_, p, _)| saved_by(name, p)).collect();
+                // The longest prefix: `x_First` does not take `x_FirstAndRefined`.
+                let longest = fits.iter().map(|(_, p, _)| p.len()).max().unwrap_or(0);
+                fits.into_iter()
+                    .filter(|(_, p, _)| p.len() == longest)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let told = !named.is_empty();
+        let candidates: Vec<_> = if told { named } else { saves.iter().collect() };
+        let mut found: Vec<Generation> = vec![];
+        for (_, prefix, images) in candidates {
+            let Some(sampler) = sampler_behind(graph_map, images) else {
+                continue;
+            };
+            let Some(mut g) = from_sampler(graph_map, &sampler).map(unmark_templates) else {
+                continue;
+            };
+            g.branch = (saves.len() > 1).then(|| prefix.clone());
+            if !found.iter().any(|f| f.same_data(&g)) {
+                found.push(g);
+            }
+        }
+        if found.len() == 1 && !told {
+            // Every branch agrees: no branch to name.
+            found[0].branch = None;
+        }
+        if !found.is_empty() {
+            let mut first = found.remove(0);
+            first.branches = found;
+            return Some(first);
+        }
+    }
+    let graph = graph_map;
     let mut ids: Vec<&String> = graph.keys().collect();
     ids.sort_by(|a, b| numeric_id(a).cmp(&numeric_id(b)));
     let mut fallback = None;
     for id in ids {
-        let Some(inputs) = graph[id].get("inputs").and_then(Value::as_object) else {
-            continue;
-        };
         // Only samplers: guiders and ControlNet nodes also take prompts.
-        let class = graph[id]
-            .get("class_type")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let sampler = class.contains("Sampler")
-            || ["seed", "noise_seed", "noise"]
-                .iter()
-                .any(|k| inputs.contains_key(*k));
-        if !sampler {
+        if !is_sampler(graph, id) {
             continue;
         }
-        // SamplerCustomAdvanced: the guider holds the prompts, the noise the seed.
-        let guider = inputs
-            .get("guider")
-            .and_then(|g| node(graph, g))
-            .map(|g| g.inputs);
-        let source = guider.unwrap_or(inputs);
-        let Some(positive_link) = source
-            .get("positive")
-            .or_else(|| source.get("conditioning"))
-        else {
+        let Some(found) = from_sampler(graph, id).map(unmark_templates) else {
             continue;
-        };
-        if !is_link(positive_link) {
-            continue;
-        }
-        let mut positive = vec![];
-        texts(graph, positive_link, Side::Positive, 0, &mut positive);
-        let mut negative = vec![];
-        if let Some(link) = source.get("negative") {
-            texts(graph, link, Side::Negative, 0, &mut negative);
-        }
-        // Unknown nodes (MOSS-Image, prompt enhancers…): take the prompt
-        // fields of the nodes behind each side instead.
-        if positive.is_empty() || negative.is_empty() {
-            let behind_positive = upstream(graph, Some(positive_link));
-            let behind_negative = upstream(graph, source.get("negative"));
-            if positive.is_empty() {
-                positive = side_fields(graph, &behind_positive, &behind_negative, false);
-            }
-            if negative.is_empty() {
-                negative = side_fields(graph, &behind_negative, &behind_positive, true);
-            }
-        }
-        let seed_source = inputs
-            .get("noise")
-            .and_then(|n| node(graph, n))
-            .map_or(inputs, |n| n.inputs);
-        let seed = ["seed", "noise_seed"]
-            .iter()
-            .find_map(|k| seed_source.get(*k))
-            .and_then(|v| scalar(graph, v, &SEED_KEYS, 0));
-        let found = Generation {
-            positive: positive.join("\n"),
-            negative: negative.join("\n"),
-            seed,
-            ..Default::default()
         };
         if found.positive.is_empty() {
             fallback = fallback.or(Some(found).filter(|f| !f.is_empty()));
@@ -821,7 +1004,79 @@ pub fn from_graph(graph: &Value) -> Option<Generation> {
         }
         return Some(found);
     }
-    fallback.or_else(|| whole_graph(graph))
+    fallback
+        .or_else(|| whole_graph(graph))
+        .map(unmark_templates)
+}
+
+/// The seed behind a sampler or noise node: `seed` / `noise_seed` (through
+/// links), else through its `noise` link (CoupledInitialization,
+/// RandomNoise…).
+fn seed_of(graph: &Graph, inputs: &Map<String, Value>, depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    ["seed", "noise_seed"]
+        .iter()
+        .find_map(|k| inputs.get(*k))
+        .and_then(|v| scalar(graph, v, &SEED_KEYS, 0))
+        .or_else(|| {
+            let noise = inputs.get("noise").and_then(|n| node(graph, n))?;
+            seed_of(graph, noise.inputs, depth + 1)
+        })
+}
+
+/// One sampler's prompts and seed.
+fn from_sampler(graph: &Graph, id: &str) -> Option<Generation> {
+    let inputs = graph[id].get("inputs").and_then(Value::as_object)?;
+    // SamplerCustomAdvanced: the guider holds the prompts, the noise the seed.
+    let guider = inputs
+        .get("guider")
+        .and_then(|g| node(graph, g))
+        .map(|g| g.inputs);
+    let source = guider.unwrap_or(inputs);
+    let positive_link = source
+        .get("positive")
+        .or_else(|| source.get("conditioning"))?;
+    if !is_link(positive_link) {
+        return None;
+    }
+    let mut positive = vec![];
+    texts(graph, positive_link, Side::Positive, 0, &mut positive);
+    let mut negative = vec![];
+    if let Some(link) = source.get("negative") {
+        texts(graph, link, Side::Negative, 0, &mut negative);
+    }
+    let behind_positive = upstream(graph, Some(positive_link));
+    // Unknown nodes (MOSS-Image, prompt enhancers…): take the prompt
+    // fields of the nodes behind each side instead.
+    if positive.is_empty() || negative.is_empty() {
+        let behind_negative = upstream(graph, source.get("negative"));
+        if positive.is_empty() {
+            positive = side_fields(graph, &behind_positive, &behind_negative, false);
+        }
+        if negative.is_empty() {
+            negative = side_fields(graph, &behind_negative, &behind_positive, true);
+        }
+    }
+    // The Combinatorial Prompts node's index: which combination it gave.
+    let combination = behind_positive.iter().find_map(|id| {
+        let node = &graph[id];
+        let class = node.get("class_type").and_then(Value::as_str)?;
+        let dynamic =
+            class.starts_with("DP") || class.to_ascii_lowercase().contains("combinatorial");
+        let index = node.get("inputs")?.get("index")?;
+        dynamic
+            .then(|| scalar(graph, index, &SEED_KEYS, 0))
+            .flatten()
+    });
+    Some(Generation {
+        positive: positive.join("\n"),
+        negative: negative.join("\n"),
+        seed: seed_of(graph, inputs, 0),
+        combination,
+        ..Default::default()
+    })
 }
 
 /// No usable sampler: prompt fields of every node, negative by name.
@@ -894,6 +1149,103 @@ mod tests {
         let g = texts(Some(r#"{"5": ["A samurai holding a knife"]}"#));
         assert_eq!(g.positive, "A samurai holding a knife");
         assert!(!g.positive_template && g.negative_template);
+    }
+    /// MOSS-Image with Coupled Initialization, Combinatorial Prompts and
+    /// Kandinsky: two save branches with their own noise.
+    const MOSS: &str = r#"{
+        "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "moss.safetensors"}},
+        "31": {"class_type": "DPCombinatorialGenerator", "inputs": {"text": "On a wooden table lies a {brass key|red apple|pocket watch}", "index": 4071, "max_images": 1, "strength": NaN}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": ["31", 0], "clip": ["4", 1]}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry, lowres", "clip": ["4", 1]}},
+        "20": {"class_type": "CFGGuider", "inputs": {"positive": ["6", 0], "negative": ["7", 0], "cfg": 4.5, "model": ["4", 0]}},
+        "40": {"class_type": "CoupledInitialization", "inputs": {"seed": 1125899906842624123, "positive": ["6", 0], "model": ["4", 0]}},
+        "41": {"class_type": "RandomNoise", "inputs": {"noise_seed": 5}},
+        "50": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["41", 0], "guider": ["20", 0], "latent_image": ["40", 1]}},
+        "51": {"class_type": "VAEDecode", "inputs": {"samples": ["50", 0], "vae": ["4", 2]}},
+        "52": {"class_type": "SaveImage", "inputs": {"images": ["51", 0], "filename_prefix": "render_First"}},
+        "60": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["40", 0], "guider": ["20", 0], "latent_image": ["40", 1]}},
+        "61": {"class_type": "VAEDecode", "inputs": {"samples": ["60", 0], "vae": ["4", 2]}},
+        "62": {"class_type": "KandinskyRefine", "inputs": {"image": ["61", 0], "seed": 3, "strength": 0.3}},
+        "63": {"class_type": "SaveImage", "inputs": {"images": ["62", 0], "filename_prefix": "out/render_FirstAndRefined"}},
+        "70": {"class_type": "PreviewImage", "inputs": {"images": ["51", 0]}}
+    }"#;
+    fn moss(dynamic: Option<&str>, name: Option<&str>) -> Generation {
+        let mut t = BTreeMap::from([("prompt".to_string(), MOSS.to_string())]);
+        if let Some(d) = dynamic {
+            t.insert("dynamicprompts".into(), d.into());
+        }
+        from_texts_named(&t, name).unwrap()
+    }
+    #[test]
+    fn the_save_branch_named_like_the_file_gives_its_own_seed_and_the_text_used() {
+        let saved = Some(r#"{"31": "On a wooden table lies a brass key"}"#);
+        let g = moss(saved, Some("render_FirstAndRefined_00042_"));
+        assert_eq!(g.positive, "On a wooden table lies a brass key");
+        assert!(!g.positive_template);
+        assert_eq!(g.negative, "blurry, lowres");
+        // The Coupled Initialization seed, every digit (not the index, not
+        // Kandinsky's).
+        assert_eq!(g.seed.as_deref(), Some("1125899906842624123"));
+        assert_eq!(g.combination.as_deref(), Some("4071"));
+        assert_eq!(g.branch.as_deref(), Some("render_FirstAndRefined"));
+        assert!(g.branches.is_empty());
+        // The other branch: its RandomNoise seed (`render_First` is
+        // not taken for `…FirstAndRefined`, nor the other way round).
+        let g = moss(saved, Some("render_First_00012_"));
+        assert_eq!(g.seed.as_deref(), Some("5"));
+        assert_eq!(g.branch.as_deref(), Some("render_First"));
+        // A renamed file: each branch's data.
+        let g = moss(saved, Some("renamed"));
+        let seeds: Vec<_> = std::iter::once(&g)
+            .chain(&g.branches)
+            .map(|b| (b.branch.clone().unwrap(), b.seed.clone().unwrap()))
+            .collect();
+        assert_eq!(
+            seeds,
+            [
+                ("render_First".to_string(), "5".to_string()),
+                (
+                    "render_FirstAndRefined".to_string(),
+                    "1125899906842624123".to_string()
+                )
+            ]
+        );
+        assert!(g.clipboard().contains("Branch: render_FirstAndRefined"));
+        // Not saved: the template, marked.
+        let g = moss(None, Some("render_FirstAndRefined_00042_"));
+        assert!(g.positive_template);
+        assert!(g.positive.contains("{brass key|red apple|pocket watch}"));
+        // Kept as a JSON string, under another spelling of the key.
+        let mut t = BTreeMap::from([("prompt".to_string(), MOSS.to_string())]);
+        t.insert(
+            "dynamic_prompts".into(),
+            serde_json::to_string(r#"{"31": {"prompt": "On a wooden table lies a brass key"}}"#)
+                .unwrap(),
+        );
+        let g = from_texts_named(&t, Some("render_FirstAndRefined_00042_")).unwrap();
+        assert_eq!(g.positive, "On a wooden table lies a brass key");
+    }
+    #[test]
+    fn a_plain_ksampler_graph_with_one_save_node_reads_as_before() {
+        let mut graph = basic_graph();
+        graph["8"] = json!({"class_type": "VAEDecode", "inputs": {"samples": ["3", 0]}});
+        graph["9"] = json!({"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "ComfyUI"}});
+        let t = BTreeMap::from([("prompt".to_string(), graph.to_string())]);
+        let g = from_texts_named(&t, Some("ComfyUI_00001_")).unwrap();
+        assert_eq!(g.positive, "a cat on a sofa");
+        assert_eq!(g.seed.as_deref(), Some("156680208700286"));
+        assert_eq!((g.branch.as_deref(), g.branches.len()), (None, 0));
+        // KSamplerAdvanced keeps its seed in noise_seed.
+        graph["3"]["class_type"] = json!("KSamplerAdvanced");
+        let seed = graph["3"]["inputs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("seed")
+            .unwrap();
+        graph["3"]["inputs"]["noise_seed"] = seed;
+        let t = BTreeMap::from([("prompt".to_string(), graph.to_string())]);
+        let g = from_texts_named(&t, Some("renamed")).unwrap();
+        assert_eq!(g.seed.as_deref(), Some("156680208700286"));
     }
     use serde_json::json;
 

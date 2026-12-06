@@ -8662,9 +8662,16 @@ impl Viewer {
                 );
                 let Some(g) = generation else {
                     ui.label("No prompt or seed found in this image.");
-                    if self.hover.button(ui, "Close", false, true, false) {
-                        close = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if self.hover.button(ui, "Copy metadata", false, true, false) {
+                            if let Some(raw) = crate::comfy::raw_metadata(&path) {
+                                copied = Some((raw, "Generation metadata copied".into()));
+                            }
+                        }
+                        if self.hover.button(ui, "Close", false, true, false) {
+                            close = true;
+                        }
+                    });
                     return;
                 };
                 egui::ScrollArea::vertical()
@@ -8673,57 +8680,81 @@ impl Viewer {
                         let titled = |name: &str, template: bool| {
                             if template {
                                 format!(
-                                    "{name} (template: the text used was not saved in the image)"
+                                    "{name} template (the prompt used was not saved in the image)"
                                 )
                             } else {
                                 name.to_string()
                             }
                         };
-                        for (title, text) in [
-                            (
-                                titled("Positive prompt", g.positive_template),
-                                g.positive.clone(),
-                            ),
-                            (
-                                titled("Negative prompt", g.negative_template),
-                                g.negative.clone(),
-                            ),
-                        ] {
+                        let all: Vec<&crate::comfy::Generation> =
+                            std::iter::once(&g).chain(g.branches.iter()).collect();
+                        if all.len() > 1 {
+                            ui.label(
+                                RichText::new(
+                                    "The branch this image came from could not be told from its file name: each branch's data.",
+                                )
+                                .color(MUTED),
+                            );
+                        }
+                        for g in all {
+                            if let Some(branch) = &g.branch {
+                                ui.heading(format!("Branch {branch}"));
+                            }
+                            for (title, text) in [
+                                (
+                                    titled("Positive prompt", g.positive_template),
+                                    g.positive.clone(),
+                                ),
+                                (
+                                    titled("Negative prompt", g.negative_template),
+                                    g.negative.clone(),
+                                ),
+                            ] {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width(), button_height(ui)),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.strong(&title);
+                                        if self
+                                            .hover
+                                            .button(ui, "Copy", false, !text.is_empty(), false)
+                                        {
+                                            copied =
+                                                Some((text.clone(), format!("{title} copied")));
+                                        }
+                                    },
+                                );
+                                ui.label(if text.is_empty() {
+                                    "—".to_owned()
+                                } else {
+                                    text
+                                });
+                                ui.separator();
+                            }
                             ui.allocate_ui_with_layout(
                                 Vec2::new(ui.available_width(), button_height(ui)),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.strong(&title);
+                                    ui.strong("Seed");
+                                    let seed = g.seed.clone().unwrap_or_default();
+                                    ui.label(if seed.is_empty() { "—" } else { &seed });
                                     if self
                                         .hover
-                                        .button(ui, "Copy", false, !text.is_empty(), false)
+                                        .button(ui, "Copy", false, !seed.is_empty(), false)
                                     {
-                                        copied = Some((text.clone(), format!("{title} copied")));
+                                        copied =
+                                            Some((seed.clone(), format!("Seed {seed} copied")));
                                     }
                                 },
                             );
-                            ui.label(if text.is_empty() {
-                                "—".to_owned()
-                            } else {
-                                text
-                            });
+                            if let Some(index) = &g.combination {
+                                ui.horizontal(|ui| {
+                                    ui.strong("Combination index");
+                                    ui.label(index);
+                                });
+                            }
                             ui.separator();
                         }
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), button_height(ui)),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.strong("Seed");
-                                let seed = g.seed.clone().unwrap_or_default();
-                                ui.label(if seed.is_empty() { "—" } else { &seed });
-                                if self
-                                    .hover
-                                    .button(ui, "Copy", false, !seed.is_empty(), false)
-                                {
-                                    copied = Some((seed.clone(), format!("Seed {seed} copied")));
-                                }
-                            },
-                        );
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -8732,6 +8763,11 @@ impl Viewer {
                         .button(ui, "Copy prompt(s) and seed", false, true, false)
                     {
                         copied = Some((g.clipboard(), "Prompt and seed copied".into()));
+                    }
+                    if self.hover.button(ui, "Copy metadata", false, true, false) {
+                        if let Some(raw) = crate::comfy::raw_metadata(&path) {
+                            copied = Some((raw, "Generation metadata copied".into()));
+                        }
                     }
                     if self.hover.button(ui, "Close", false, true, false) {
                         close = true;
