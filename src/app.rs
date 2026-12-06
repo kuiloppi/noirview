@@ -2141,7 +2141,7 @@ pub struct Viewer {
     prompt_follows: bool,
     /// Move selected mode in the grid: clicks choose images to move.
     move_mode: bool,
-    move_selection: HashSet<PathBuf>,
+    move_selection: crate::model::Selection,
     move_hold: Option<(Instant, bool)>,
     /// Widths of the grid's controls (icon style, item) from the last frame:
     /// what fits on the line is known before drawing it.
@@ -2235,8 +2235,8 @@ pub struct Viewer {
     grid_jump_to: Option<PathBuf>,
     grid: bool,
     tag_mode: bool,
-    delete_selection: HashSet<PathBuf>,
-    tag_selection: HashSet<PathBuf>,
+    delete_selection: crate::model::Selection,
+    tag_selection: crate::model::Selection,
     grid_start: usize,
     /// Tile area of the last drawn grid, used by the page-size rounding.
     grid_area: Option<crate::grid_layout::Area>,
@@ -2276,7 +2276,7 @@ pub struct Viewer {
     preview_close: Option<Instant>,
     sort_request: u64,
     /// Selection removed by Normal mode, Clear or Select all: (trash, tags).
-    last_selection: Option<(HashSet<PathBuf>, HashSet<PathBuf>)>,
+    last_selection: Option<(crate::model::Selection, crate::model::Selection)>,
     /// Selection button that flashes as feedback.
     flash_button: Option<(&'static str, Instant)>,
     /// Random / Shuffle grid pages.
@@ -2482,7 +2482,7 @@ impl Viewer {
             prompt_window: None,
             prompt_follows: false,
             move_mode: false,
-            move_selection: HashSet::new(),
+            move_selection: Default::default(),
             move_hold: None,
             grid_item_widths: HashMap::new(),
             grid_overflow: false,
@@ -2532,8 +2532,8 @@ impl Viewer {
             grid_jump_to: None,
             grid: false,
             tag_mode: false,
-            delete_selection: HashSet::new(),
-            tag_selection: HashSet::new(),
+            delete_selection: Default::default(),
+            tag_selection: Default::default(),
             grid_start: 0,
             grid_area: None,
             pregen_key: None,
@@ -3008,8 +3008,11 @@ impl Viewer {
         }
         let first = self.loading;
         self.loading = false;
+        // The selections move to the new list first, so the old one is
+        // dropped off the UI thread with the list itself.
+        let old_selected = self.rekey_selections_to(&files);
         self.retire
-            .retire(std::mem::replace(&mut self.files, files));
+            .retire((std::mem::replace(&mut self.files, files), old_selected));
         self.sort_files();
         if first {
             self.rebuild();
@@ -3017,9 +3020,37 @@ impl Viewer {
             self.refresh_index_filter();
         }
         self.changed();
-        self.delete_selection.retain(|p| self.files.contains(p));
-        self.tag_selection.retain(|p| self.files.contains(p));
-        self.move_selection.retain(|p| self.files.contains(p));
+    }
+    /// The selections over `files` (by path; images not in it leave them);
+    /// the lists they referred to until now.
+    fn rekey_selections_to(&mut self, files: &crate::model::Files) -> Vec<crate::model::Files> {
+        let mut old = vec![];
+        for selection in [
+            &mut self.delete_selection,
+            &mut self.tag_selection,
+            &mut self.move_selection,
+        ] {
+            old.extend(selection.rekey(files));
+        }
+        if let Some((trash, tags)) = &mut self.last_selection {
+            old.extend(trash.rekey(files));
+            old.extend(tags.rekey(files));
+        }
+        old
+    }
+    /// The selections follow the shown list (sorted, an image added or
+    /// gone): one bit per image of it.
+    fn rekey_selections(&mut self) {
+        // While a folder loads its list is empty or partial: the first
+        // list that arrives moves them.
+        if self.loading || !self.retire.available() {
+            return;
+        }
+        let files = self.files.clone();
+        let old = self.rekey_selections_to(&files);
+        if !old.is_empty() {
+            self.retire.retire(old);
+        }
     }
     fn refresh_index_filter(&mut self) {
         self.schedule_view(false);
@@ -3070,7 +3101,7 @@ impl Viewer {
         let set = match (self.filter.marked, self.filter.chosen) {
             (false, false) => return None,
             (true, false) => marked(),
-            (false, true) => self.move_selection.clone(),
+            (false, true) => self.move_selection.iter().cloned().collect(),
             (true, true) => marked()
                 .into_iter()
                 .filter(|p| self.move_selection.contains(p))
@@ -3791,7 +3822,7 @@ impl Viewer {
             let paths: Vec<_> = if self.grid {
                 self.tag_selection
                     .iter()
-                    .filter(|p| !self.delete_selection.contains(*p))
+                    .filter(|p| !self.delete_selection.contains(p))
                     .cloned()
                     .collect()
             } else {
@@ -6617,7 +6648,7 @@ impl Viewer {
             Duration::from_millis(s.grid_hold_ms)
         }
     }
-    fn active_selection(&mut self) -> &mut HashSet<PathBuf> {
+    fn active_selection(&mut self) -> &mut crate::model::Selection {
         if self.tag_mode {
             &mut self.tag_selection
         } else {
@@ -6635,9 +6666,22 @@ impl Viewer {
                 .filter(|p| !tagging || !marked.contains(p)),
         );
     }
+    /// Every shown image into the active selection, without copying the
+    /// list (a huge folder: a bit per image).
+    fn select_all_shown(&mut self) {
+        let files = self.files.clone();
+        let (selection, trash) = if self.tag_mode {
+            (&mut self.tag_selection, Some(&self.delete_selection))
+        } else {
+            (&mut self.delete_selection, None)
+        };
+        let _old = selection.rekey(&files);
+        // Images marked for deletion cannot receive tags.
+        selection.add_shown(&self.visible, trash);
+    }
     /// Right-click menu of a grid tile. Favorite/Elite apply to the active
     /// selection when the clicked image belongs to it, otherwise to that image.
-    fn grid_context_menu(&mut self, response: &egui::Response, path: &PathBuf) {
+    fn grid_context_menu(&mut self, response: &egui::Response, path: &Path) {
         let selection = if self.tag_mode {
             &self.tag_selection
         } else {
@@ -6646,7 +6690,7 @@ impl Viewer {
         let targets: Vec<PathBuf> = if selection.contains(path) {
             selection.iter().cloned().collect()
         } else {
-            vec![path.clone()]
+            vec![path.to_path_buf()]
         };
         let suffix = if targets.len() > 1 {
             format!(" ({})", targets.len())
@@ -6671,7 +6715,7 @@ impl Viewer {
                 .hover
                 .button(ui, "Move this image to Recycle Bin", false, idle, true)
             {
-                self.request_delete(vec![path.clone()]);
+                self.request_delete(vec![path.to_path_buf()]);
                 ui.close_menu();
             }
             let marked = self.delete_selection.len();
@@ -7852,7 +7896,7 @@ impl Viewer {
                 ) {
                     self.remember_selection();
                     self.active_selection().clear();
-                    self.select_paths(self.visible.all());
+                    self.select_all_shown();
                     let n = self.active_selection().len();
                     self.selection_feedback(
                         "select_folder",
@@ -7893,12 +7937,14 @@ impl Viewer {
                     if let Some((trash, tags)) = self.last_selection.take() {
                         let n = trash.len() + tags.len();
                         self.delete_selection = trash
-                            .into_iter()
+                            .iter()
                             .filter(|p| self.visible.position_of_path(p).is_some())
+                            .cloned()
                             .collect();
                         self.tag_selection = tags
-                            .into_iter()
+                            .iter()
                             .filter(|p| self.visible.position_of_path(p).is_some())
+                            .cloned()
                             .collect();
                         if !self.tag_selection.is_empty() && !self.tag_mode {
                             self.tag_mode = true;
@@ -14567,6 +14613,7 @@ impl eframe::App for Viewer {
         if self.startup_frame(ctx) {
             return;
         }
+        self.rekey_selections();
         // After the window's size changes draw once more: the graphics
         // driver can show a frame of the old size (seen on Windows as a
         // transparent strip and clicks below the buttons).
@@ -15201,7 +15248,9 @@ mod tests {
         v.toggle_grid_normal();
         assert!(v.delete_selection.is_empty());
         assert_eq!(
-            v.last_selection.as_ref().map(|s| s.0.clone()),
+            v.last_selection
+                .as_ref()
+                .map(|s| s.0.iter().cloned().collect()),
             Some(HashSet::from([a.clone()]))
         );
     }
@@ -15326,7 +15375,45 @@ mod tests {
         // "view" after "folder": only the page remains selected.
         v.active_selection().clear();
         v.select_paths(all[..2].to_vec());
-        assert_eq!(v.delete_selection, all[..2].iter().cloned().collect());
+        assert_eq!(
+            v.delete_selection,
+            all[..2].iter().cloned().collect::<HashSet<_>>()
+        );
+    }
+    #[test]
+    fn select_all_marks_every_shown_image_and_tags_skip_those_to_delete() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let paths: Vec<PathBuf> = (0..6).map(|n| PathBuf::from(format!("{n}.jpg"))).collect();
+        let files: crate::model::Files = paths.clone().into();
+        // Shown: every other image, in reverse.
+        let mut visible = crate::model::VisibleFiles::over(files.clone());
+        for i in [4, 2, 0] {
+            visible.push(i);
+        }
+        v.files = files;
+        v.visible = visible;
+        v.rekey_selections();
+        v.select_all_shown();
+        let shown = HashSet::from([paths[0].clone(), paths[2].clone(), paths[4].clone()]);
+        assert_eq!(v.delete_selection, shown);
+        // Tags: the images to delete are left out.
+        v.delete_selection.clear();
+        v.delete_selection.insert(paths[2].clone());
+        v.tag_mode = true;
+        v.select_all_shown();
+        assert_eq!(
+            v.tag_selection,
+            HashSet::from([paths[0].clone(), paths[4].clone()])
+        );
+        // A selection over another list (not yet moved) gives the same.
+        v.tag_selection = crate::model::Selection::default();
+        v.delete_selection = [paths[2].clone()].into_iter().collect();
+        v.select_all_shown();
+        assert_eq!(
+            v.tag_selection,
+            HashSet::from([paths[0].clone(), paths[4].clone()])
+        );
     }
     #[test]
     fn the_scrolling_grid_keeps_deleted_tiles_marked_until_it_scrolls() {

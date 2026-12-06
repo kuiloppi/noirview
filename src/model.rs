@@ -1739,6 +1739,199 @@ impl Files {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }
+/// A set of the open folder's images (a grid selection): one bit per place
+/// in the `Files` it refers to, so selecting every image of a huge folder
+/// costs a bit per image instead of a copied path. Paths not in that list
+/// are kept by path. `rekey` moves it to a new list (by path; images no
+/// longer there leave the selection).
+#[derive(Clone, Default)]
+pub struct Selection {
+    files: Files,
+    bits: Vec<u64>,
+    count: usize,
+    others: std::collections::HashSet<PathBuf>,
+}
+impl Selection {
+    pub fn len(&self) -> usize {
+        self.count + self.others.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn clear(&mut self) {
+        self.bits.clear();
+        self.count = 0;
+        self.others.clear();
+    }
+    fn bit(&self, place: usize) -> bool {
+        self.bits
+            .get(place / 64)
+            .is_some_and(|w| w & (1 << (place % 64)) != 0)
+    }
+    pub fn contains(&self, path: &Path) -> bool {
+        match self.files.index_of(path) {
+            Some(place) => self.bit(place),
+            None => self.others.contains(path),
+        }
+    }
+    /// False when it was there already.
+    pub fn insert(&mut self, path: PathBuf) -> bool {
+        if self.files.index_of(&path).is_none() {
+            return self.others.insert(path);
+        }
+        self.add(&path)
+    }
+    /// `insert` without a copy of a path in the list.
+    pub fn add(&mut self, path: &Path) -> bool {
+        let Some(place) = self.files.index_of(path) else {
+            return self.others.insert(path.to_path_buf());
+        };
+        self.fit();
+        let word = &mut self.bits[place / 64];
+        let mask = 1 << (place % 64);
+        if *word & mask != 0 {
+            return false;
+        }
+        *word |= mask;
+        self.count += 1;
+        true
+    }
+    /// False when it was not there.
+    pub fn remove(&mut self, path: &Path) -> bool {
+        let Some(place) = self.files.index_of(path) else {
+            return self.others.remove(path);
+        };
+        let Some(word) = self.bits.get_mut(place / 64) else {
+            return false;
+        };
+        let mask = 1 << (place % 64);
+        if *word & mask == 0 {
+            return false;
+        }
+        *word &= !mask;
+        self.count -= 1;
+        true
+    }
+    /// Every shown image, except those in `except` (images marked for
+    /// deletion cannot receive tags): by place when both are over the
+    /// shown list, without looking up paths.
+    pub fn add_shown(&mut self, visible: &VisibleFiles, except: Option<&Selection>) {
+        let by_place = self.files.same(&visible.files)
+            && except.is_none_or(|e| e.files.same(&visible.files) && e.others.is_empty());
+        if !by_place {
+            for path in visible.iter() {
+                if except.is_none_or(|e| !e.contains(path)) {
+                    self.add(path);
+                }
+            }
+            return;
+        }
+        self.fit();
+        for place in visible.order.iter().map(|p| *p as usize) {
+            if except.is_some_and(|e| e.bit(place)) {
+                continue;
+            }
+            let word = &mut self.bits[place / 64];
+            let mask = 1 << (place % 64);
+            if *word & mask == 0 {
+                *word |= mask;
+                self.count += 1;
+            }
+        }
+    }
+    /// Bits for the whole list, allocated once (one bit per image).
+    fn fit(&mut self) {
+        let words = self.files.len().div_ceil(64);
+        if self.bits.len() < words {
+            self.bits.reserve_exact(words - self.bits.len());
+            self.bits.resize(words, 0);
+        }
+    }
+    fn places(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bits.iter().enumerate().flat_map(|(i, word)| {
+            let mut w = *word;
+            std::iter::from_fn(move || {
+                (w != 0).then(|| {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    i * 64 + bit
+                })
+            })
+        })
+    }
+    /// The selected paths: in the list's order, then any outside it.
+    pub fn iter(&self) -> impl Iterator<Item = &PathBuf> + '_ {
+        self.places()
+            .map(|place| &self.files[place])
+            .chain(self.others.iter())
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&PathBuf) -> bool) {
+        let gone: Vec<usize> = self
+            .places()
+            .filter(|place| !keep(&self.files[*place]))
+            .collect();
+        for place in gone {
+            self.bits[place / 64] &= !(1 << (place % 64));
+            self.count -= 1;
+        }
+        self.others.retain(|p| keep(p));
+    }
+    /// The same selection over `files`: images not in it leave. The list
+    /// it referred to until now is returned (to be dropped off the UI
+    /// thread), or nothing when `files` is that list already.
+    pub fn rekey(&mut self, files: &Files) -> Option<Files> {
+        if self.files.same(files) && self.others.is_empty() {
+            return None;
+        }
+        let kept: Vec<usize> = self.iter().filter_map(|p| files.index_of(p)).collect();
+        let old = std::mem::replace(&mut self.files, files.clone());
+        self.clear();
+        if !kept.is_empty() {
+            self.fit();
+        }
+        for place in kept {
+            if self.bits[place / 64] & (1 << (place % 64)) == 0 {
+                self.bits[place / 64] |= 1 << (place % 64);
+                self.count += 1;
+            }
+        }
+        Some(old)
+    }
+    /// Heap bytes of the bits (for measurements).
+    #[cfg(test)]
+    pub fn bits_bytes(&self) -> usize {
+        self.bits.capacity() * 8
+    }
+}
+impl Extend<PathBuf> for Selection {
+    fn extend<I: IntoIterator<Item = PathBuf>>(&mut self, iter: I) {
+        for path in iter {
+            self.insert(path);
+        }
+    }
+}
+impl FromIterator<PathBuf> for Selection {
+    fn from_iter<I: IntoIterator<Item = PathBuf>>(iter: I) -> Self {
+        let mut s = Selection::default();
+        s.extend(iter);
+        s
+    }
+}
+impl PartialEq for Selection {
+    fn eq(&self, other: &Selection) -> bool {
+        self.len() == other.len() && self.iter().all(|p| other.contains(p))
+    }
+}
+impl PartialEq<std::collections::HashSet<PathBuf>> for Selection {
+    fn eq(&self, other: &std::collections::HashSet<PathBuf>) -> bool {
+        self.len() == other.len() && other.iter().all(|p| self.contains(p))
+    }
+}
+impl std::fmt::Debug for Selection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
 /// Membership in the open folder's images.
 pub trait Members {
     fn has(&self, path: &Path) -> bool;
@@ -1826,6 +2019,10 @@ impl VisibleFiles {
     }
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+    /// The shown paths, borrowed, in order.
+    pub fn iter(&self) -> impl Iterator<Item = &PathBuf> + '_ {
+        self.order.iter().map(|i| &self.files[*i as usize])
     }
     pub fn path_at(&self, position: usize) -> Option<PathBuf> {
         self.order
@@ -2488,6 +2685,53 @@ fn listing_key(path: &Path) -> std::ffi::OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_selection_is_a_bit_per_image_and_follows_a_new_list_by_path() {
+        let paths: Vec<PathBuf> = (0..100_000)
+            .map(|i| PathBuf::from(format!("/f/{i:06}.png")))
+            .collect();
+        let files: Files = paths.clone().into();
+        let mut s = Selection::default();
+        assert_eq!(s.rekey(&files).map(|f| f.len()), Some(0));
+        // Select all: one bit per image.
+        s.extend(paths.iter().cloned());
+        assert_eq!(s.len(), 100_000);
+        assert!(s.bits_bytes() <= 100_000 / 8 + 8, "{}", s.bits_bytes());
+        assert!(!s.insert(paths[5].clone()));
+        assert!(s.remove(&paths[5]) && !s.remove(&paths[5]) && !s.contains(&paths[5]));
+        s.clear();
+        for i in [7, 3, 99_999] {
+            assert!(s.insert(paths[i].clone()));
+        }
+        // A path outside the list is kept by path.
+        assert!(s.insert(PathBuf::from("/elsewhere/x.png")));
+        let listed: Vec<_> = s.iter().cloned().collect();
+        assert_eq!(
+            listed[..3],
+            [paths[3].clone(), paths[7].clone(), paths[99_999].clone()]
+        );
+        assert_eq!(s.len(), 4);
+        // Sorted the other way and one image gone: the same images stay
+        // selected, the gone one and the outsider leave.
+        let mut other = files.clone();
+        other.reorder(|p| p.reverse());
+        other.retain(|p| *p != paths[7]);
+        assert!(s.rekey(&other).is_some());
+        assert_eq!(
+            s,
+            std::collections::HashSet::from([paths[3].clone(), paths[99_999].clone()])
+        );
+        assert_eq!(
+            s.iter().next(),
+            Some(&paths[99_999]),
+            "the new list's order"
+        );
+        assert!(s.rekey(&other).is_none(), "already over that list");
+        s.retain(|p| *p != paths[3]);
+        assert_eq!(s.len(), 1);
+        let collected: Selection = [paths[1].clone()].into_iter().collect();
+        assert!(collected.contains(&paths[1]) && collected.len() == 1);
+    }
     #[test]
     fn keyword_sets_stay_sorted_shared_and_save_as_lists() {
         let a: Tags = ["night", "city", "night"].into_iter().collect();

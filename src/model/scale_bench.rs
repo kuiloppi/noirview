@@ -180,5 +180,41 @@ fn scale_bench_view_lists() {
             "MiB",
         );
         assert_eq!(page.len(), 12.min(count));
+
+        // "Select all (folder)": a bit per image over the list, against the
+        // path set it replaced.
+        let before = bench::live();
+        let started = Instant::now();
+        let mut selection = Selection::default();
+        selection.rekey(&files);
+        selection.add_shown(&all.visible, None);
+        report(NAME, count, "select_all_time", ms(started.elapsed()), "ms");
+        report(
+            NAME,
+            count,
+            "select_all_heap",
+            mib(bench::live() - before),
+            "MiB",
+        );
+        assert_eq!(selection.len(), count);
+        drop(selection);
+        let before = bench::live();
+        let started = Instant::now();
+        let old: std::collections::HashSet<PathBuf> = all.visible.iter().cloned().collect();
+        report(
+            NAME,
+            count,
+            "select_all_path_set_time",
+            ms(started.elapsed()),
+            "ms",
+        );
+        report(
+            NAME,
+            count,
+            "select_all_path_set_heap",
+            mib(bench::live() - before),
+            "MiB",
+        );
+        assert_eq!(old.len(), count);
     }
 }
