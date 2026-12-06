@@ -30,6 +30,20 @@ impl Library {
         }
         changed
     }
+    /// `learn_tags` for an image's shared keyword words.
+    pub fn learn_words(&mut self, tags: &crate::model::Tags) -> bool {
+        let before = self.tags.len();
+        for tag in tags.iter() {
+            if !self.tags.contains(tag) && !self.hidden_tags.contains(tag) {
+                self.tags.insert(tag.to_string());
+            }
+        }
+        let changed = self.tags.len() != before;
+        if changed {
+            self.tag_revision = self.tag_revision.wrapping_add(1);
+        }
+        changed
+    }
     pub fn hide_palette_tags(&mut self, selected: &BTreeSet<String>) -> bool {
         let mut changed = false;
         for tag in selected {

@@ -41,7 +41,7 @@ fn scale_bench_catalog() {
                             modified_ns: Some(1_700_000_000_000_000_000 + index as i64),
                         },
                         sidecar: None,
-                        tags: bench::tags(index),
+                        tags: bench::tags(index).into(),
                     },
                 )
             })

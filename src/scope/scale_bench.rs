@@ -31,7 +31,7 @@ fn scale_bench_scope() {
                             modified_ns: Some(1),
                         },
                         sidecar: None,
-                        tags: bench::tags(index),
+                        tags: bench::tags(index).into(),
                     },
                 )
             })

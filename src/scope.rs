@@ -584,7 +584,7 @@ mod tests {
                 let mut expected = 0;
                 for (path, entry) in &rows {
                     let matches = filter.matches(&PhotoMeta {
-                        tags: (&entry.tags).into(),
+                        tags: entry.tags.clone(),
                         ..Default::default()
                     });
                     expected += usize::from(matches);
@@ -692,7 +692,7 @@ mod tests {
         let mut photos = crate::model::Photos::default();
         for (at, (path, entry)) in rows.iter().enumerate() {
             let record = photos.entry(path.clone()).or_default();
-            record.tags = (&entry.tags).into();
+            record.tags = entry.tags.clone();
             record.favorite = at % 3 == 0;
             record.elite = at % 4 == 0;
         }

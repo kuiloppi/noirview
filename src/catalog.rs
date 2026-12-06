@@ -60,7 +60,7 @@ impl Stamp {
 pub struct Entry {
     pub image: Stamp,
     pub sidecar: Option<Stamp>,
-    pub tags: BTreeSet<String>,
+    pub tags: crate::model::Tags,
 }
 impl Entry {
     /// Both timestamps are known, so equality with a fresh stamp proves "unchanged".
@@ -114,8 +114,22 @@ fn below(folder: &Path) -> (Vec<u8>, Vec<u8>) {
     *high.last_mut().unwrap() += 1;
     (low, high)
 }
-fn encode_tags(tags: &BTreeSet<String>) -> Result<String> {
-    Ok(serde_json::to_string(tags)?)
+fn encode_tags(tags: &crate::model::Tags) -> Result<String> {
+    // Sorted words, the same list a `BTreeSet<String>` writes.
+    Ok(serde_json::to_string(&tags.iter().collect::<Vec<_>>())?)
+}
+/// The stored list as shared words, borrowing the text where no word needs
+/// unescaping (a folder's cache is read a million rows at a time).
+fn decode_shared(text: &str) -> Result<crate::model::Tags> {
+    if text == "[]" {
+        return Ok(crate::model::Tags::default());
+    }
+    match serde_json::from_str::<Vec<&str>>(text) {
+        Ok(words) => Ok(words.into_iter().collect()),
+        Err(_) => Ok(serde_json::from_str::<Vec<String>>(text)?
+            .into_iter()
+            .collect()),
+    }
 }
 fn decode_tags(text: &str) -> Result<BTreeSet<String>> {
     if text == "[]" {
@@ -296,13 +310,13 @@ impl Catalog {
                     |r| r.get(0),
                 )?;
                 unlink.execute([image])?;
-                for tag in &entry.tags {
+                for tag in entry.tags.iter() {
                     let keyword = match self.keyword_ids.get(tag) {
                         Some(id) => *id,
                         None => {
                             add_keyword.execute([tag])?;
                             let id: i64 = keyword_id.query_row([tag], |r| r.get(0))?;
-                            self.keyword_ids.insert(tag.clone(), id);
+                            self.keyword_ids.insert(tag.to_owned(), id);
                             id
                         }
                     };
@@ -512,7 +526,7 @@ impl Catalog {
                             }),
                             None => None,
                         },
-                        tags: decode_tags(&row.get::<_, String>(6)?)?,
+                        tags: decode_shared(row.get_ref(6)?.as_str()?)?,
                     },
                 );
             }
@@ -608,7 +622,7 @@ impl Catalog {
                         size: size as u64,
                         modified_ns: sidecar_modified,
                     }),
-                    tags: decode_tags(&tags)?,
+                    tags: decode_shared(&tags)?,
                 })
             },
         )
@@ -786,7 +800,7 @@ impl Catalog {
                 else {
                     continue;
                 };
-                let Ok(tags) = decode_tags(&row.get::<_, String>(2)?) else {
+                let Ok(tags) = decode_shared(&row.get::<_, String>(2)?) else {
                     continue;
                 };
                 let entry = Entry {
@@ -1060,6 +1074,23 @@ mod tests {
         // The keyword-id cache was reset with the deletion.
         c.store(&[(path.clone(), entry(12, &["night"]))]).unwrap();
         assert_eq!(c.ids_with_keyword("night").unwrap(), vec![id]);
+    }
+    #[test]
+    fn keywords_needing_escapes_come_back_as_the_same_shared_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        let mut c = catalog(dir.path());
+        let odd = entry(1, &["say \"hi\"", "back\\slash", "line\nbreak", "plain"]);
+        c.store(&[(path.clone(), odd.clone())]).unwrap();
+        let back = c.get(&path).unwrap().unwrap();
+        assert_eq!(back, odd);
+        assert!(back.tags.contains("say \"hi\""));
+        assert!(back.tags.contains("plain"));
+        // The stored text is the list a set of strings writes.
+        assert_eq!(
+            encode_tags(&odd.tags).unwrap(),
+            serde_json::to_string(&odd.tags.iter().collect::<BTreeSet<_>>()).unwrap()
+        );
     }
     #[test]
     fn retain_remove_and_clear_respect_the_scope() {
@@ -1347,7 +1378,7 @@ mod tests {
                 for p in [&plain, &with_sidecar] {
                     let row = CachedKeywords {
                         stamp: Fingerprint::capture(p).unwrap(),
-                        tags: BTreeSet::from(["moss".to_string()]),
+                        tags: BTreeSet::from(["moss".to_string()]).into(),
                     };
                     c.execute(
                         "INSERT INTO keyword_index VALUES(?1,?2,?3,?4,?5)",

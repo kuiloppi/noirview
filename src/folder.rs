@@ -31,7 +31,7 @@ const BATCH: usize = 64;
 #[derive(Clone, Debug)]
 pub struct Keywords {
     pub path: PathBuf,
-    pub tags: BTreeSet<String>,
+    pub tags: crate::model::Tags,
     pub revision: u64,
     pub generation: u64,
 }
@@ -841,7 +841,7 @@ fn index_one(
 ) -> Option<Keywords> {
     let (revision, generation) = revisions.snapshot(path);
     let key = keyword_index::key(path);
-    let result = (|| -> Result<Option<BTreeSet<String>>> {
+    let result = (|| -> Result<Option<crate::model::Tags>> {
         if !revision.is_multiple_of(2) {
             return Ok(None);
         }
@@ -921,14 +921,14 @@ pub fn apply_keywords(
         if !paths.has(&item.path) || !loader.accepts(&item) {
             continue;
         }
-        changed |= lib.learn_tags(&item.tags);
+        changed |= lib.learn_words(&item.tags);
         let differs = lib
             .photos
             .get(&item.path)
             .map(|m| m.tags != item.tags)
             .unwrap_or(!item.tags.is_empty());
         if differs {
-            lib.photos.entry(item.path).or_default().tags = item.tags.into();
+            lib.photos.entry(item.path).or_default().tags = item.tags;
             changed = true;
         }
     }
@@ -1237,7 +1237,7 @@ mod tests {
                     keyword_index::key(p),
                     CachedKeywords {
                         stamp: keyword_index::Fingerprint::capture(p).unwrap(),
-                        tags: BTreeSet::from(["moss".to_string()]),
+                        tags: BTreeSet::from(["moss".to_string()]).into(),
                     },
                 )
             })
@@ -1325,7 +1325,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(tags, Some(BTreeSet::from(["new".into()])));
+        assert_eq!(tags, Some(["new"].into_iter().collect()));
         let reads: Vec<_> = read_rx.try_iter().collect();
         assert_eq!(reads.first(), Some(&paths[1]));
         assert!(
@@ -1421,7 +1421,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(fresh, Some(BTreeSet::from(["new".into()])));
+        assert_eq!(fresh, Some(["new"].into_iter().collect()));
     }
     #[test]
     fn overflow_reconciles_files_and_keywords_after_a_blocked_initial_read() {
@@ -1468,7 +1468,7 @@ mod tests {
         }
         let old = Keywords {
             path: paths[0].clone(),
-            tags: BTreeSet::from(["old".into()]),
+            tags: BTreeSet::from(["old".into()]).into(),
             revision: 0,
             generation: 0,
         };
@@ -1678,7 +1678,7 @@ mod tests {
         let mut lib = Library::default();
         let old = Keywords {
             path: path.clone(),
-            tags: BTreeSet::from(["old".into()]),
+            tags: BTreeSet::from(["old".into()]).into(),
             revision: 0,
             generation: 0,
         };
@@ -1704,7 +1704,7 @@ mod tests {
         assert!(lib.photos[&path].tags.contains("edited"));
         let fresh = Keywords {
             path: path.clone(),
-            tags: BTreeSet::from(["external edit".into()]),
+            tags: BTreeSet::from(["external edit".into()]).into(),
             revision: 2,
             generation: 0,
         };

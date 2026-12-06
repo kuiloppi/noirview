@@ -153,8 +153,24 @@ impl Tags {
 }
 impl<S: AsRef<str>> FromIterator<S> for Tags {
     fn from_iter<I: IntoIterator<Item = S>>(iter: I) -> Self {
-        let mut words: Vec<std::sync::Arc<str>> =
-            iter.into_iter().map(|t| word(t.as_ref())).collect();
+        // One lock for the image's words, not one per word (a folder's
+        // keyword cache is read a million images at a time).
+        let mut shared = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared.get_or_insert_with(Default::default);
+        let mut words: Vec<std::sync::Arc<str>> = iter
+            .into_iter()
+            .map(|t| {
+                let text = t.as_ref();
+                match shared.get(text) {
+                    Some(found) => found.clone(),
+                    None => {
+                        let new: std::sync::Arc<str> = text.into();
+                        shared.insert(new.clone());
+                        new
+                    }
+                }
+            })
+            .collect();
         words.sort();
         words.dedup();
         Self(words.into_boxed_slice())

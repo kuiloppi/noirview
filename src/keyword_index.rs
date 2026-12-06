@@ -63,7 +63,8 @@ impl Fingerprint {
 #[derive(Clone, Debug)]
 pub struct CachedKeywords {
     pub stamp: Fingerprint,
-    pub tags: BTreeSet<String>,
+    /// Shared words (a million rows hold pointers, not a tree of strings).
+    pub tags: crate::model::Tags,
 }
 /// The image check shared by the viewer and the folder watcher: a stored row
 /// is current for a file whose directory listing shows the state it was read
@@ -84,7 +85,7 @@ pub fn read_verified(
     }
     Ok(Some(CachedKeywords {
         stamp: before,
-        tags,
+        tags: tags.into(),
     }))
 }
 pub fn key(path: &Path) -> Vec<u8> {
@@ -112,7 +113,7 @@ fn depth(recursive: bool) -> crate::catalog::Depth {
     }
 }
 impl Fingerprint {
-    fn to_entry(&self, tags: BTreeSet<String>) -> crate::catalog::Entry {
+    fn to_entry(&self, tags: crate::model::Tags) -> crate::catalog::Entry {
         let stamp = |s: &FileStamp| crate::catalog::Stamp {
             size: s.len,
             modified_ns: s.modified.as_deref().and_then(|m| m.parse::<i64>().ok()),
@@ -299,7 +300,7 @@ impl KeywordIndex {
                         size: 0,
                         modified_ns: None,
                     },
-                    |l| l.to_entry(BTreeSet::new()).image,
+                    |l| l.to_entry(Default::default()).image,
                 );
                 let created = created.get(path).and_then(|t| crate::catalog::nanos(*t));
                 (path.clone(), image, created)
@@ -328,7 +329,7 @@ impl KeywordIndex {
             let Some((identity, stamp)) = stored.get(&key(path)) else {
                 continue;
             };
-            let now = fingerprint.to_entry(BTreeSet::new()).image;
+            let now = fingerprint.to_entry(Default::default()).image;
             let born = created.get(path).and_then(|t| crate::catalog::nanos(*t));
             if now.modified_ns.is_some()
                 && now == *stamp
@@ -431,7 +432,7 @@ mod tests {
                         key(&image),
                         CachedKeywords {
                             stamp: stamp.clone(),
-                            tags: tags.clone(),
+                            tags: tags.clone().into(),
                         },
                     )],
                 )
@@ -565,7 +566,7 @@ mod tests {
             },
         ];
         for stamp in stamps {
-            let back = Fingerprint::from_entry(&stamp.to_entry(BTreeSet::new()));
+            let back = Fingerprint::from_entry(&stamp.to_entry(Default::default()));
             assert_eq!(back, stamp);
             assert_eq!(back.reusable(), stamp.reusable());
         }
@@ -577,7 +578,7 @@ mod tests {
             },
             sidecar: None,
         };
-        assert!(!Fingerprint::from_entry(&far.to_entry(BTreeSet::new())).reusable());
+        assert!(!Fingerprint::from_entry(&far.to_entry(Default::default())).reusable());
     }
     #[test]
     fn stored_rows_are_seen_by_the_next_read_before_they_are_written() {
@@ -619,7 +620,7 @@ mod tests {
                     key(p),
                     CachedKeywords {
                         stamp: Fingerprint::capture(p).unwrap(),
-                        tags: BTreeSet::from(["moss".to_string()]),
+                        tags: BTreeSet::from(["moss".to_string()]).into(),
                     },
                 )
             })
