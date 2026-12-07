@@ -17,9 +17,22 @@ pub fn slice(input: bool) -> (Duration, usize) {
     }
 }
 
+/// Images one filter step takes: the records are met in path order, so each
+/// costs about one comparison, and per-image steps would make the frame's step
+/// ceiling the limit.
+const FILTER_STEP: usize = 256;
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FILTER_STEP: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(FILTER_STEP) };
+}
+
 #[derive(Clone, Copy)]
 enum Phase {
+    /// Which images match, in path order beside the records.
     Filter,
+    /// The matching images, in list order.
+    Keep,
     History,
     Pool,
     Seen,
@@ -33,6 +46,11 @@ pub struct ViewBuild {
     phase: Phase,
     cursor: usize,
     before: usize,
+    /// By place: matches the filter.
+    matched: Vec<bool>,
+    /// Images per filter, pool and seen step (`FILTER_STEP`; a test watching a build part
+    /// way sets fewer with `TEST_FILTER_STEP`).
+    pub(crate) filter_step: usize,
     visible: VisibleFiles,
     nav: Navigator,
 }
@@ -57,28 +75,68 @@ impl ViewBuild {
             phase: Phase::Filter,
             cursor: 0,
             before: 0,
+            matched: Vec::new(),
+            #[cfg(not(test))]
+            filter_step: FILTER_STEP,
+            #[cfg(test)]
+            filter_step: TEST_FILTER_STEP.with(|step| step.get()),
             visible: VisibleFiles::default(),
             nav: Navigator::default(),
         }
     }
     pub fn step(&mut self, files: &Files, photos: &Photos, previous: &Navigator) -> bool {
         match self.phase {
-            Phase::Filter => {
+            Phase::Filter | Phase::Keep if !self.visible.files().same(files) => {
                 // The view keeps places in this very list: another list
                 // (edited meanwhile) starts the filtering again.
-                if !self.visible.files().same(files) {
-                    self.visible = VisibleFiles::over(files.clone());
+                self.visible = VisibleFiles::over(files.clone());
+                self.matched.clear();
+                self.phase = Phase::Filter;
+                self.cursor = 0;
+            }
+            Phase::Filter => {
+                let order = files.places_by_path();
+                if self.matched.len() != files.len() {
+                    self.matched = vec![!self.filter.active(); files.len()];
+                    if !self.filter.active() {
+                        // Everything is shown: no record is needed.
+                        self.cursor = order.len();
+                    }
+                }
+                let chunk = &order[self.cursor.min(order.len())..];
+                let chunk = &chunk[..chunk.len().min(self.filter_step)];
+                if let Some(first) = chunk.first() {
+                    use std::ops::Bound;
+                    let first = files.get(*first as usize).expect("place in the list");
+                    let mut records = photos
+                        .range::<Path, _>((Bound::Included(first.as_path()), Bound::Unbounded))
+                        .peekable();
+                    let none = PhotoMeta::default();
+                    for &place in chunk {
+                        let path = files.get(place as usize).expect("place in the list");
+                        while records.next_if(|(at, _)| at.as_path() < path).is_some() {}
+                        let meta = records
+                            .next_if(|(at, _)| at.as_path() == path)
+                            .map_or(&none, |(_, meta)| meta);
+                        self.matched[place as usize] = self.filter.matches_path(path, meta);
+                    }
+                    self.cursor += chunk.len();
+                } else {
+                    self.phase = Phase::Keep;
                     self.cursor = 0;
                 }
-                if let Some(path) = files.get(self.cursor) {
-                    if self
-                        .filter
-                        .matches_path(path, photos.get(path).unwrap_or(&PhotoMeta::default()))
-                    {
-                        self.visible.push(self.cursor);
+            }
+            Phase::Keep => {
+                if self.cursor < self.matched.len() {
+                    let end = (self.cursor + self.filter_step).min(self.matched.len());
+                    for place in self.cursor..end {
+                        if self.matched[place] {
+                            self.visible.push(place);
+                        }
                     }
-                    self.cursor += 1;
+                    self.cursor = end;
                 } else {
+                    self.matched = Vec::new();
                     let retained = self
                         .preferred
                         .as_ref()
@@ -129,17 +187,30 @@ impl ViewBuild {
                 }
             }
             Phase::Pool => {
-                if let Some(p) = self.visible.path_ref(self.cursor) {
-                    self.nav.remaining.push(self.cursor);
-                    self.nav.slots.push(self.cursor);
-                    if !self.reset {
-                        if let (Some(cycle), Some(place)) =
-                            (previous.seen_cycle(p), self.visible.place_at(self.cursor))
-                        {
-                            self.nav.seen.insert(place, cycle);
+                if self.cursor < self.visible.len() {
+                    let end = (self.cursor + self.filter_step).min(self.visible.len());
+                    // Over the same list a place is the same image: no lookup.
+                    let same = previous.files.same(self.visible.files());
+                    for at in self.cursor..end {
+                        self.nav.remaining.push(at);
+                        self.nav.slots.push(at);
+                        if !self.reset {
+                            let Some(place) = self.visible.place_at(at) else {
+                                continue;
+                            };
+                            let cycle = if same {
+                                previous.seen.get(&place).copied()
+                            } else {
+                                self.visible
+                                    .path_ref(at)
+                                    .and_then(|p| previous.seen_cycle(p))
+                            };
+                            if let Some(cycle) = cycle {
+                                self.nav.seen.insert(place, cycle);
+                            }
                         }
                     }
-                    self.cursor += 1;
+                    self.cursor = end;
                 } else {
                     self.nav.remaining_len = self.visible.len();
                     self.phase = Phase::Seen;
@@ -147,11 +218,16 @@ impl ViewBuild {
                 }
             }
             Phase::Seen => {
-                if let Some(place) = self.visible.place_at(self.cursor) {
-                    if self.nav.seen.get(&place) == Some(&self.nav.cycle) {
-                        self.nav.remove_candidate(self.cursor);
+                if self.cursor < self.visible.len() {
+                    let end = (self.cursor + self.filter_step).min(self.visible.len());
+                    for at in self.cursor..end {
+                        if let Some(place) = self.visible.place_at(at) {
+                            if self.nav.seen.get(&place) == Some(&self.nav.cycle) {
+                                self.nav.remove_candidate(at);
+                            }
+                        }
                     }
-                    self.cursor += 1;
+                    self.cursor = end;
                 } else {
                     self.phase = Phase::Done;
                 }
@@ -482,6 +558,66 @@ mod tests {
             retire.pump();
             assert!(std::time::Instant::now() < end);
             std::thread::yield_now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn filtering_beside_the_records_in_path_order_matches_each_image_alone() {
+        // A list not in path order, records for some images (and for images
+        // not in the list), in folders that sort differently as text.
+        let paths: Vec<PathBuf> = (0..997)
+            .map(|n| PathBuf::from(format!("r/{}/{}.jpg", n % 7, (n * 389) % 997)))
+            .chain([PathBuf::from("r/a b/x.jpg"), PathBuf::from("r/a/b/x.jpg")])
+            .collect();
+        let files: Files = paths.clone().into();
+        let mut photos = Photos::default();
+        for (n, path) in paths.iter().enumerate() {
+            if n % 3 == 0 {
+                let meta = photos.entry(path.clone()).or_default();
+                meta.favorite = n % 2 == 0;
+                meta.tags = [format!("k{}", n % 5)].into_iter().collect();
+            }
+        }
+        photos
+            .entry("q/not listed.jpg".into())
+            .or_default()
+            .favorite = true;
+        photos.entry("r/zz.jpg".into()).or_default().favorite = true;
+        let filters = [
+            Filter::default(),
+            Filter {
+                favorite: true,
+                ..Default::default()
+            },
+            Filter {
+                tags: ["k2".to_string(), "k4".to_string()].into(),
+                mode: FilterMode::Any,
+                ..Default::default()
+            },
+            Filter {
+                tags: ["k1".to_string()].into(),
+                mode: FilterMode::Exclude,
+                ..Default::default()
+            },
+        ];
+        for filter in filters {
+            let expected: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| filter.matches_path(p, photos.get(*p).unwrap_or(&PhotoMeta::default())))
+                .cloned()
+                .collect();
+            for step in [1, 7, FILTER_STEP] {
+                let mut build = ViewBuild::new(filter.clone(), true, None, None);
+                build.filter_step = step;
+                while !build.step(&files, &photos, &Navigator::default()) {}
+                let built = build.finish();
+                assert_eq!(built.visible.as_slice(), expected, "step {step}");
+            }
         }
     }
 }

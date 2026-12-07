@@ -25,6 +25,14 @@ const RED: Color32 = Color32::from_rgb(243, 101, 121);
 const HEART_RED: Color32 = Color32::from_rgb(235, 70, 80);
 /// Move selected mode: the Move button's mark and the chosen tiles' borders.
 const MOVE_BLUE: Color32 = Color32::from_rgb(90, 160, 255);
+/// Keyword reading shorter than this (a just written file read again) shows
+/// no note.
+const INDEX_SHOWN_AFTER: Duration = Duration::from_millis(600);
+/// How long *(paused)* stays after background caching last paused.
+const PAUSED_HELD: Duration = Duration::from_millis(1500);
+fn paused_shown(paused_at: Option<Instant>, now: Instant) -> bool {
+    paused_at.is_some_and(|at| now.saturating_duration_since(at) < PAUSED_HELD)
+}
 /// Settings' pages, in the column at the left.
 const SETTINGS_PAGES: &[&str] = &[
     "Image view",
@@ -342,6 +350,8 @@ enum Event {
     WatchOwner(Option<std::fs::File>),
     RestoreChoice(PathBuf),
     Tagged(Vec<(PathBuf, Result<BTreeSet<String>, String>)>),
+    /// Keywords written to this many of the images being tagged.
+    TagProgress(usize),
     KeywordsRead {
         request: u64,
         path: PathBuf,
@@ -2088,6 +2098,14 @@ pub struct Viewer {
     rx: Receiver<Event>,
     folders: FolderLoader,
     index_progress: Option<Progress>,
+    /// When the current keyword reading began: a pass shorter than
+    /// `INDEX_SHOWN_AFTER` (the re-read of a file just written) is not shown.
+    index_since: Instant,
+    /// Keywords being saved: written so far and all.
+    tag_saving: Option<(usize, usize)>,
+    /// When background caching was last seen paused (the note stays a while,
+    /// so short pauses do not make it blink).
+    pregen_paused_at: Option<Instant>,
     last_index: Option<Progress>,
     loading: bool,
     busy: bool,
@@ -2449,6 +2467,9 @@ impl Viewer {
                 move || ctx.request_repaint()
             }),
             index_progress: None,
+            index_since: Instant::now(),
+            tag_saving: None,
+            pregen_paused_at: None,
             last_index: None,
             loading: false,
             busy: false,
@@ -2935,7 +2956,12 @@ impl Viewer {
                     changed |=
                         folder::apply_keywords(&mut self.lib, &self.files, &self.folders, entries)
                 }
-                Update::Progress(progress) => self.index_progress = Some(progress),
+                Update::Progress(progress) => {
+                    if self.index_progress.is_none() {
+                        self.index_since = Instant::now();
+                    }
+                    self.index_progress = Some(progress)
+                }
                 Update::Complete(progress) => {
                     self.index_progress = None;
                     self.last_index = Some(progress);
@@ -3603,8 +3629,14 @@ impl Viewer {
                         Err(message) => self.dialog = Some(Dialog::Error(message)),
                     }
                 }
+                Event::TagProgress(done) => {
+                    if let Some((written, _)) = &mut self.tag_saving {
+                        *written = done;
+                    }
+                }
                 Event::Tagged(results) => {
                     self.busy = false;
+                    self.tag_saving = None;
                     let mut count = 0;
                     let mut errors = vec![];
                     for (p, r) in results {
@@ -3811,6 +3843,41 @@ impl Viewer {
             });
         });
     }
+    /// The bottom-left note of work under way, and whether keyword reading
+    /// can be stopped from it.
+    fn busy_status(&self, ctx: &egui::Context) -> Option<(String, bool)> {
+        let indexing = self.index_progress.filter(|_| {
+            let shown_at = self.index_since + INDEX_SHOWN_AFTER;
+            let now = Instant::now();
+            if now < shown_at {
+                ctx.request_repaint_after(shown_at - now);
+            }
+            self.loading || now >= shown_at
+        });
+        let progress = |text: &str| match indexing {
+            Some(p) => format!("{text} {} / {} · {} cached", p.done, p.total, p.cached),
+            None => text.to_owned(),
+        };
+        let text = if self.backup_busy {
+            "Saving backup…".to_owned()
+        } else if self.loading {
+            progress("Reading folder…")
+        } else if self.view_pending {
+            "Updating view…".to_owned()
+        } else if let Some((done, total)) = self.tag_saving {
+            // Written images are read again by the folder's watch: part of this.
+            format!("Saving keywords {done} / {total}…")
+        } else if self.busy {
+            "Working…".to_owned()
+        } else if indexing.is_some() {
+            progress("Indexing keywords…")
+        } else {
+            return None;
+        };
+        let stoppable = self.loading
+            || (indexing.is_some() && !self.busy && !self.backup_busy && !self.view_pending);
+        Some((text, stoppable))
+    }
     fn save_tags(&mut self, replace: Option<(PathBuf, BTreeSet<String>)>) {
         if self.busy || self.view_pending {
             return;
@@ -3841,11 +3908,18 @@ impl Viewer {
             self.folders.begin_write(path);
         }
         self.busy = true;
+        self.tag_saving = Some((0, entries.len()));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let mut reported = Instant::now();
             let results = entries
                 .into_iter()
-                .map(|(p, tags)| {
+                .enumerate()
+                .map(|(at, (p, tags))| {
+                    if reported.elapsed() >= Duration::from_millis(100) {
+                        reported = Instant::now();
+                        let _ = tx.send(Event::TagProgress(at));
+                    }
                     let r = (|| -> anyhow::Result<_> {
                         let tags = if replacing {
                             tags
@@ -8239,10 +8313,15 @@ impl Viewer {
             } else if p.done < p.total {
                 // Progress advances in the background; refresh it gently.
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
-                let paused = if crate::pregen::quiet() {
-                    ""
-                } else {
+                let now = Instant::now();
+                if !crate::pregen::quiet() {
+                    self.pregen_paused_at = Some(now);
+                }
+                let paused = if paused_shown(self.pregen_paused_at, now) {
+                    ui.ctx().request_repaint_after(PAUSED_HELD);
                     " (paused)"
+                } else {
+                    ""
                 };
                 let what = if self
                     .visible
@@ -8256,12 +8335,12 @@ impl Viewer {
                 let (text, widest) = if compact {
                     (
                         format!("· cache {}%{paused}", p.done * 100 / p.total.max(1)),
-                        format!("· cache 100%{paused}"),
+                        "· cache 100% (paused)".to_owned(),
                     )
                 } else {
                     (
                         format!("· caching {what} {} / {}{paused}", p.done, p.total),
-                        format!("· caching {what} {} / {}{paused}", p.total, p.total),
+                        format!("· caching {what} {} / {} (paused)", p.total, p.total),
                     )
                 };
                 fixed_label(ui, text, widest)
@@ -14693,47 +14772,29 @@ impl eframe::App for Viewer {
         // Toolbar/page/settings actions can change demand during UI construction.
         // Publish the whole batch atomically, with foreground before prefetch.
         self.image_demand(ctx);
-        if self.busy
-            || self.backup_busy
-            || self.loading
-            || self.view_pending
-            || self.index_progress.is_some()
-        {
+        if let Some((text, stoppable)) = self.busy_status(ctx) {
             egui::Area::new(Id::new("busy"))
                 .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(20., -20.))
                 .order(egui::Order::Tooltip)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(if self.backup_busy {
-                            "Saving backup…"
-                        } else if self.loading {
-                            "Reading folder…"
-                        } else if self.view_pending {
-                            "Updating view…"
-                        } else if self.busy {
-                            "Working…"
-                        } else {
-                            "Indexing keywords…"
-                        });
-                        if let Some(progress) = self.index_progress {
-                            ui.label(format!(
-                                "{} / {} · {} cached",
-                                progress.done, progress.total, progress.cached
-                            ));
-                        }
-                        if (self.loading || self.index_progress.is_some())
-                            && self
-                                .hover
-                                .button(ui, "Stop indexing", false, !self.busy, false)
-                        {
-                            self.folders.cancel();
-                            if self.loading {
-                                self.view_pending = false;
+                    // On a frame of its own: readable over any image.
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(text);
+                            if stoppable
+                                && self
+                                    .hover
+                                    .button(ui, "Stop indexing", false, !self.busy, false)
+                            {
+                                self.folders.cancel();
+                                if self.loading {
+                                    self.view_pending = false;
+                                }
+                                self.loading = false;
+                                self.index_progress = None;
                             }
-                            self.loading = false;
-                            self.index_progress = None;
-                        }
+                        });
                     });
                 });
         }
@@ -15660,6 +15721,42 @@ mod tests {
         assert!(v.delete_selection.is_empty());
     }
     #[test]
+    fn saving_keywords_shows_its_own_progress_and_short_rereads_show_nothing() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let reread = Progress {
+            done: 0,
+            total: 1,
+            ..Default::default()
+        };
+        // A just written file read again: no note while it is short.
+        v.index_progress = Some(reread);
+        v.index_since = Instant::now();
+        assert_eq!(v.busy_status(&ctx), None);
+        v.index_since = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            v.busy_status(&ctx),
+            Some(("Indexing keywords… 0 / 1 · 0 cached".to_owned(), true))
+        );
+        // Saving: its own count, not the re-reads it causes.
+        v.busy = true;
+        v.tag_saving = Some((0, 1000));
+        v.tx.send(Event::TagProgress(250)).unwrap();
+        v.poll(&ctx);
+        assert_eq!(
+            v.busy_status(&ctx),
+            Some(("Saving keywords 250 / 1000…".to_owned(), false))
+        );
+        v.tx.send(Event::Tagged(vec![])).unwrap();
+        v.poll(&ctx);
+        assert_eq!(v.tag_saving, None);
+        // *(paused)* stays a moment after the last pause, so it does not blink.
+        let now = Instant::now();
+        assert!(paused_shown(Some(now - Duration::from_millis(500)), now));
+        assert!(!paused_shown(Some(now - PAUSED_HELD), now));
+        assert!(!paused_shown(None, now));
+    }
+    #[test]
     fn grid_tag_mode_ends_with_its_palette_unless_kept_by_setting() {
         let ctx = egui::Context::default();
         for keep in [false, true] {
@@ -16416,6 +16513,8 @@ mod tests {
     }
     #[test]
     fn viewer_replaces_partial_filter_and_rejects_old_image_actions_until_commit() {
+        // One image per filter step, so a frame leaves the build part way.
+        crate::model::view_build::TEST_FILTER_STEP.with(|step| step.set(1));
         let ctx = egui::Context::default();
         let mut v = viewer(&ctx);
         v.files = (0..12_000).map(|n| format!("{n}.jpg").into()).collect();
@@ -18589,6 +18688,8 @@ mod tests {
     }
     #[test]
     fn changing_history_limit_restarts_a_partial_view_without_losing_current_image() {
+        // One image per step, so a frame leaves the build part way.
+        crate::model::view_build::TEST_FILTER_STEP.with(|step| step.set(1));
         let ctx = egui::Context::default();
         let mut v = viewer(&ctx);
         v.files = (0..5000).map(|n| format!("{n}.jpg").into()).collect();

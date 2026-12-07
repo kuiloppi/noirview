@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod scale_bench;
-mod view_build;
+pub(crate) mod view_build;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1663,6 +1663,10 @@ impl Deref for Files {
     }
 }
 impl Files {
+    /// Every place, in path order (the order `Photos` keeps its records in).
+    pub fn places_by_path(&self) -> &[u32] {
+        &self.0.by_path
+    }
     /// The place of `path` in the list.
     pub fn index_of(&self, path: &Path) -> Option<usize> {
         self.0
