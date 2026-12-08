@@ -2845,7 +2845,7 @@ impl Viewer {
         self.open_request(folder, false, Some(image));
     }
     fn open_request(&mut self, path: PathBuf, force: bool, image: Option<PathBuf>) {
-        if self.busy {
+        if self.busy || self.wait_for_keywords() {
             return;
         }
         self.folders.cancel();
@@ -3090,6 +3090,7 @@ impl Viewer {
             || self.closing
             || self.restoring
             || self.busy
+            || self.tag_saving.is_some()
             || !self.persist_allowed
         {
             return;
@@ -3279,10 +3280,7 @@ impl Viewer {
         // The grid's big-image view shows one chosen image, unless it can be
         // browsed (the grid page follows behind it).
         let big = self.grid_viewer.is_some();
-        if self.visible.is_empty()
-            || self.work_blocks_browsing()
-            || self.view_pending
-            || (big && !self.big_browse())
+        if self.visible.is_empty() || self.busy || self.view_pending || (big && !self.big_browse())
         {
             return;
         }
@@ -3443,7 +3441,7 @@ impl Viewer {
                     if self.closing || self.restoring || token != self.identity_token {
                         continue;
                     }
-                    if self.busy {
+                    if self.busy || self.tag_saving.is_some() {
                         self.identity_pending = true;
                         self.identity_token = self.identity_token.wrapping_add(1);
                         continue;
@@ -3643,7 +3641,6 @@ impl Viewer {
                     }
                 }
                 Event::Tagged(results) => {
-                    self.busy = false;
                     self.tag_saving = None;
                     let mut count = 0;
                     let mut errors = vec![];
@@ -3853,10 +3850,15 @@ impl Viewer {
             });
         });
     }
-    /// Work that changes the list (deleting, moving, restoring) stops
-    /// browsing until it ends; saving keywords does not.
-    fn work_blocks_browsing(&self) -> bool {
-        self.busy && self.tag_saving.is_none()
+    /// Saving keywords leaves NoirView free to use; only work on the same
+    /// files (deleting, moving, restoring, another save, another folder or
+    /// library) waits for it. True (and said) when that work must wait.
+    fn wait_for_keywords(&mut self) -> bool {
+        if self.tag_saving.is_some() {
+            self.notify("Wait until the keywords are saved");
+            return true;
+        }
+        false
     }
     /// The bottom-left note of work under way, and whether keyword reading
     /// can be stopped from it.
@@ -3890,11 +3892,15 @@ impl Viewer {
             return None;
         };
         let stoppable = self.loading
-            || (indexing.is_some() && !self.busy && !self.backup_busy && !self.view_pending);
+            || (indexing.is_some()
+                && self.tag_saving.is_none()
+                && !self.busy
+                && !self.backup_busy
+                && !self.view_pending);
         Some((text, stoppable))
     }
     fn save_tags(&mut self, replace: Option<(PathBuf, BTreeSet<String>)>) {
-        if self.busy || self.view_pending {
+        if self.busy || self.view_pending || self.wait_for_keywords() {
             return;
         }
         let replacing = replace.is_some();
@@ -3922,7 +3928,6 @@ impl Viewer {
         for (path, _) in &entries {
             self.folders.begin_write(path);
         }
-        self.busy = true;
         self.tag_saving = Some((0, entries.len()));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -3954,7 +3959,7 @@ impl Viewer {
         });
     }
     fn request_delete(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() || self.busy || self.view_pending {
+        if paths.is_empty() || self.busy || self.view_pending || self.wait_for_keywords() {
             return;
         }
         if self.lib.settings.confirm_delete {
@@ -3967,7 +3972,7 @@ impl Viewer {
         }
     }
     fn delete(&mut self, paths: Vec<PathBuf>) {
-        if self.view_pending {
+        if self.view_pending || self.wait_for_keywords() {
             return;
         }
         self.busy = true;
@@ -4001,7 +4006,7 @@ impl Viewer {
     }
     /// Moves the last deletion back from the Recycle Bin.
     fn restore_deleted(&mut self) {
-        if self.busy || self.view_pending {
+        if self.busy || self.view_pending || self.wait_for_keywords() {
             return;
         }
         let Some(deletion) = &self.lib.last_deletion else {
@@ -4620,6 +4625,9 @@ impl Viewer {
         }
     }
     fn restore_backup(&mut self, path: PathBuf) {
+        if self.wait_for_keywords() {
+            return;
+        }
         let Some(writer) = &mut self.writer else {
             return;
         };
@@ -5022,7 +5030,7 @@ impl Viewer {
             || self.keyword_editor.is_some()
             || self.keyword_loading.is_some()
             || self.new_tag_open
-            || self.work_blocks_browsing()
+            || self.busy
             || self.view_pending
             || ctx.memory(|m| m.any_popup_open());
         if blocked {
@@ -5790,11 +5798,7 @@ impl Viewer {
                     egui::FontId::proportional(14.),
                     Color32::WHITE,
                 );
-            } else if response.clicked()
-                && !self.work_blocks_browsing()
-                && !self.view_pending
-                && self.grid_normal
-            {
+            } else if response.clicked() && !self.busy && !self.view_pending && self.grid_normal {
                 self.open_grid_viewer(path.clone());
             } else if response.clicked() && !self.busy && !self.view_pending {
                 if self.move_mode {
@@ -13475,7 +13479,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         }
     }
     fn start_move(&mut self, items: Vec<MoveItem>, policy: Conflict) {
-        if self.view_pending {
+        if self.view_pending || self.wait_for_keywords() {
             return;
         }
         self.busy = true;
@@ -15758,7 +15762,6 @@ mod tests {
             Some(("Indexing keywords… 0 / 1 · 0 cached".to_owned(), true))
         );
         // Saving: its own count, not the re-reads it causes.
-        v.busy = true;
         v.tag_saving = Some((0, 1000));
         v.tx.send(Event::TagProgress(250)).unwrap();
         v.poll(&ctx);
@@ -16063,13 +16066,22 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = browsing_viewer(&ctx, 40);
         let first = v.current.clone();
-        // Deleting or moving stops browsing; saving keywords does not.
+        // Deleting or moving stops browsing; saving keywords does not, but
+        // work on the same files waits for it.
         v.busy = true;
         v.navigate(true);
         assert_eq!(v.current, first);
+        v.busy = false;
         v.tag_saving = Some((0, 40));
         v.navigate(true);
         assert_ne!(v.current, first);
+        let shown = v.current.clone().unwrap();
+        v.request_delete(vec![shown.clone()]);
+        assert!(v.dialog.is_none() && v.files.contains(&shown));
+        assert!(v
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.starts_with("Wait until")));
         // Saved with a filter on: the matches are refreshed, the grid page
         // and the history stay.
         v.filter = Filter {

@@ -17,6 +17,41 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How often failed files are looked at again.
+const FAILURE_RECHECK: Duration = Duration::from_secs(2);
+/// A file changed this recently before its read failed may have been
+/// unfinished.
+const STILL_WRITTEN: Duration = Duration::from_secs(10);
+/// An image that could not be read, and its file as it was then.
+struct Failed {
+    error: String,
+    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    young: bool,
+}
+fn file_stamp(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()))
+}
+impl Failed {
+    fn new(path: &std::path::Path, error: String) -> Self {
+        let stamp = file_stamp(path);
+        let young = stamp
+            .and_then(|(_, modified)| modified)
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < STILL_WRITTEN);
+        Self {
+            error,
+            stamp,
+            young,
+        }
+    }
+    /// The file changed since, or was still new when it failed.
+    fn worth_retrying(&self, path: &std::path::Path) -> bool {
+        self.young || file_stamp(path) != self.stamp
+    }
+}
+
 /// Thumbnail decoders: half the hardware threads, between 2 and 6. Each one may
 /// hold a reduced JPEG decode's working memory (bounded per job).
 /// `NOIRVIEW_THUMBNAIL_WORKERS` overrides the count for measurements.
@@ -124,7 +159,9 @@ pub struct Images {
     pregen: Option<Arc<crate::pregen::Pregen>>,
     processing: Option<Processing>,
     pub textures: HashMap<Key, Texture>,
-    failures: HashMap<Key, String>,
+    failures: HashMap<Key, Failed>,
+    /// When the failed files were last looked at again (`recheck_failures`).
+    failures_checked: Instant,
     pub revision: u64,
     tick: u64,
     pub warning: Option<String>,
@@ -429,6 +466,7 @@ impl Images {
             processing: None,
             textures: HashMap::new(),
             failures: HashMap::new(),
+            failures_checked: Instant::now(),
             revision: 0,
             tick: 0,
             warning: None,
@@ -446,6 +484,13 @@ impl Images {
         self.failures.clear();
         self.warning = None;
         self.prefetch.clear();
+    }
+    /// A failed image is read again when its file changed since, or when it
+    /// was still being written as it failed (a generator saving it, a copy):
+    /// it is asked for again the next time it is shown or prefetched.
+    fn recheck_failures(&mut self) {
+        self.failures
+            .retain(|key, failed| !failed.worth_retrying(&key.path));
     }
     pub fn invalidate_paths(&mut self, paths: &[PathBuf]) {
         let paths: HashSet<_> = paths.iter().cloned().collect();
@@ -632,6 +677,10 @@ impl Images {
     }
     pub fn poll(&mut self, ctx: &egui::Context, s: &Settings, keep: &HashSet<Key>) {
         self.tick += 1;
+        if self.failures_checked.elapsed() >= FAILURE_RECHECK {
+            self.failures_checked = Instant::now();
+            self.recheck_failures();
+        }
         let start = Instant::now();
         let mut uploaded = 0usize;
         const UPLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -705,8 +754,13 @@ impl Images {
                             } else {
                                 crate::failures::What::Image
                             };
-                            crate::failures::record(what, &key.path, &error);
-                            self.failures.insert(key.clone(), error);
+                            let failed = Failed::new(&key.path, error);
+                            // A file still being written is not reported:
+                            // it is read again (and reported if it fails then).
+                            if !failed.young {
+                                crate::failures::record(what, &key.path, &failed.error);
+                            }
+                            self.failures.insert(key.clone(), failed);
                         }
                     }
                 }
@@ -837,7 +891,7 @@ impl Images {
         self.failures.retain(|k, _| !k.thumb && !k.preview);
     }
     pub fn failure(&self, key: &Key) -> Option<&str> {
-        self.failures.get(key).map(|s| s.as_str())
+        self.failures.get(key).map(|f| f.error.as_str())
     }
     /// For the diagnostic log: where an image stands when it comes on screen.
     pub fn describe(&self, key: &Key) -> String {
@@ -1368,6 +1422,40 @@ fn upscale_ai(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_image_is_read_again_when_it_was_new_or_has_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saving.png");
+        std::fs::write(&path, b"half a png").unwrap();
+        // Just written when it failed: perhaps unfinished, tried again.
+        assert!(Failed::new(&path, "unexpected end".into()).worth_retrying(&path));
+        // Written long ago and unchanged: stays failed.
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let failed = Failed::new(&path, "bad header".into());
+        assert!(!failed.worth_retrying(&path));
+        // Written again: tried again.
+        std::fs::write(&path, b"a whole png now").unwrap();
+        assert!(failed.worth_retrying(&path));
+        // The check drops only the failures worth retrying.
+        let mut images = Images::new(egui::Context::default(), None, 0);
+        let gone = dir.path().join("gone.png");
+        images
+            .failures
+            .insert(images.key(path.clone(), false), failed);
+        images.failures.insert(
+            images.key(gone.clone(), false),
+            Failed::new(&gone, "x".into()),
+        );
+        images.recheck_failures();
+        assert_eq!(images.failure(&images.key(path, false)), None);
+        assert!(images.failure(&images.key(gone, false)).is_some());
+    }
     fn wait_ready(images: &Images) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !images.queue.has_ready() && !images.thumbs.has_ready() {
@@ -1871,7 +1959,8 @@ mod tests {
         let edited = warm.key(paths[0].clone(), true);
         insert_texture(&mut warm, &ctx, edited.clone());
         let preview = warm.preview_key(paths[0].clone());
-        warm.failures.insert(preview, "old decode failure".into());
+        warm.failures
+            .insert(preview, Failed::new(&paths[0], "old decode failure".into()));
         image::RgbImage::from_pixel(120, 80, image::Rgb([200, 100, 20]))
             .save(&paths[0])
             .unwrap();
@@ -1974,9 +2063,10 @@ mod tests {
         images
             .textures
             .insert(preview.clone(), texture((at(0), at(1))));
-        images
-            .failures
-            .insert(images.preview_key(paths[1].clone()), "none".into());
+        images.failures.insert(
+            images.preview_key(paths[1].clone()),
+            Failed::new(&paths[1], "none".into()),
+        );
         images.forget_small();
         assert_eq!(images.textures.keys().collect::<Vec<_>>(), [&full]);
         assert!(images.failures.is_empty());
@@ -2274,6 +2364,7 @@ mod tests {
             processing: None,
             textures: HashMap::new(),
             failures: HashMap::new(),
+            failures_checked: Instant::now(),
             revision: 0,
             tick: 0,
             warning: None,
