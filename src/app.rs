@@ -3032,6 +3032,9 @@ impl Viewer {
         if self.grid_ghosts.is_some() && files.iter().any(|p| !self.files.contains(p)) {
             self.grid_ghosts = None;
         }
+        // Images gone from the folder leave this round's count (a new image
+        // under a freed name is not seen yet).
+        self.round_seen.retain(|p| files.contains(p));
         let first = self.loading;
         self.loading = false;
         // The selections move to the new list first, so the old one is
@@ -3276,7 +3279,10 @@ impl Viewer {
         // The grid's big-image view shows one chosen image, unless it can be
         // browsed (the grid page follows behind it).
         let big = self.grid_viewer.is_some();
-        if self.visible.is_empty() || self.busy || self.view_pending || (big && !self.big_browse())
+        if self.visible.is_empty()
+            || self.work_blocks_browsing()
+            || self.view_pending
+            || (big && !self.big_browse())
         {
             return;
         }
@@ -3413,6 +3419,8 @@ impl Viewer {
             self.grid_viewer = None;
         }
         self.files.retain(|p| !removed.contains(p));
+        // A new image may come under a freed name: it is not seen yet.
+        self.round_seen.retain(|p| !removed.contains(p));
         self.delete_selection.retain(|p| !removed.contains(p));
         self.tag_selection.retain(|p| !removed.contains(p));
         self.move_selection.retain(|p| !removed.contains(p));
@@ -3664,7 +3672,9 @@ impl Viewer {
                     }
                     self.tag_selection.clear();
                     if self.filter.active() {
-                        self.rebuild();
+                        // Not rebuild(): the grid page, the Shuffle round
+                        // and the history stay; only the matches change.
+                        self.refresh_index_filter();
                     }
                 }
                 Event::Deleted(done, errors) => {
@@ -3842,6 +3852,11 @@ impl Viewer {
                 result,
             });
         });
+    }
+    /// Work that changes the list (deleting, moving, restoring) stops
+    /// browsing until it ends; saving keywords does not.
+    fn work_blocks_browsing(&self) -> bool {
+        self.busy && self.tag_saving.is_none()
     }
     /// The bottom-left note of work under way, and whether keyword reading
     /// can be stopped from it.
@@ -5007,7 +5022,7 @@ impl Viewer {
             || self.keyword_editor.is_some()
             || self.keyword_loading.is_some()
             || self.new_tag_open
-            || self.busy
+            || self.work_blocks_browsing()
             || self.view_pending
             || ctx.memory(|m| m.any_popup_open());
         if blocked {
@@ -5775,7 +5790,11 @@ impl Viewer {
                     egui::FontId::proportional(14.),
                     Color32::WHITE,
                 );
-            } else if response.clicked() && !self.busy && !self.view_pending && self.grid_normal {
+            } else if response.clicked()
+                && !self.work_blocks_browsing()
+                && !self.view_pending
+                && self.grid_normal
+            {
                 self.open_grid_viewer(path.clone());
             } else if response.clicked() && !self.busy && !self.view_pending {
                 if self.move_mode {
@@ -16038,6 +16057,56 @@ mod tests {
             crate::model::Order::Shuffle,
             "only in the big image"
         );
+    }
+    #[test]
+    fn browsing_goes_on_while_keywords_are_saved_and_the_page_stays() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 40);
+        let first = v.current.clone();
+        // Deleting or moving stops browsing; saving keywords does not.
+        v.busy = true;
+        v.navigate(true);
+        assert_eq!(v.current, first);
+        v.tag_saving = Some((0, 40));
+        v.navigate(true);
+        assert_ne!(v.current, first);
+        // Saved with a filter on: the matches are refreshed, the grid page
+        // and the history stay.
+        v.filter = Filter {
+            favorite: true,
+            ..Default::default()
+        };
+        for p in v.files.clone().iter() {
+            v.lib.photos.entry(p.clone()).or_default().favorite = true;
+        }
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.grid_start = 30;
+        let history = v.nav.history_len();
+        v.tx.send(Event::Tagged(vec![])).unwrap();
+        v.poll(&ctx);
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.grid_start, 30);
+        assert_eq!(v.nav.history_len(), history);
+    }
+    #[test]
+    fn a_new_image_under_a_freed_name_is_not_counted_as_seen() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 8);
+        v.lib.settings.order = crate::model::Order::Sequential;
+        let files = v.files.clone();
+        for p in &files[..6] {
+            v.count_round(p);
+        }
+        assert_eq!(v.round_seen.len(), 6);
+        // Deleted in NoirView.
+        v.remove_from_view(&files[..2]);
+        assert_eq!(v.round_seen.len(), 4);
+        // Gone from the folder, then new images under the same names.
+        v.files_arrived(files[4..].to_vec().into());
+        assert_eq!(v.round_seen.len(), 2);
+        v.files_arrived(files.to_vec().into());
+        assert_eq!(v.round_seen.len(), 2);
     }
     #[test]
     fn a_round_notice_comes_once_every_image_has_been_shown() {
