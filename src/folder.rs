@@ -394,6 +394,28 @@ fn run(
             None
         }
     };
+    let mut index = database.and_then(|p| match KeywordIndex::open(&p) {
+        Ok(i) => Some(i),
+        Err(e) => {
+            send(Update::Warning(format!("Keyword cache unavailable: {e:#}")));
+            None
+        }
+    });
+    // The catalog's list of the folder is shown first: listing a large
+    // folder on a slow disk takes long. The listing below then adds and
+    // removes what changed while NoirView was closed.
+    let mut shown = None;
+    if let Some(db) = index.as_ref().filter(|_| !force) {
+        if let Ok(known) = db.known_paths(&folder, recursive) {
+            if !known.is_empty() {
+                let known: model::Files = known.into();
+                if !current() || !send(Update::Files(FileSnapshot::new(&known))) {
+                    return;
+                }
+                shown = Some(known);
+            }
+        }
+    }
     let mut skipped = 0;
     // Fingerprints from the first listing: the initial pass checks the cache
     // against them without asking the file system for each file again.
@@ -409,7 +431,10 @@ fn run(
     };
     // One list, shared with the UI: edits here copy it first.
     let mut files: model::Files = files.into();
-    if !current() || !send(Update::Files(FileSnapshot::new(&files))) {
+    // Sent unless the catalog's list already showed exactly these images.
+    let same = shown
+        .is_some_and(|known| known.len() == files.len() && files.iter().all(|p| known.contains(p)));
+    if !current() || (!same && !send(Update::Files(FileSnapshot::new(&files)))) {
         return;
     }
     // Unreadable entries were skipped: said once, again only when their
@@ -417,13 +442,6 @@ fn run(
     if let Some(note) = skip_note {
         send(Update::Warning(note));
     }
-    let mut index = database.and_then(|p| match KeywordIndex::open(&p) {
-        Ok(i) => Some(i),
-        Err(e) => {
-            send(Update::Warning(format!("Keyword cache unavailable: {e:#}")));
-            None
-        }
-    });
     let mut cached = HashMap::new();
     if let Some(db) = &mut index {
         let result = (|| -> Result<_> {
@@ -1261,6 +1279,70 @@ mod tests {
             })
             .sum();
         assert_eq!(tagged, 2);
+    }
+    #[test]
+    fn a_catalogued_folder_shows_its_last_list_first_then_what_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let database = data.path().join("keyword-index.sqlite3");
+        let make = |name: &str| {
+            let p = dir.path().join(name);
+            image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+                .save(&p)
+                .unwrap();
+            p
+        };
+        // The lists one opening sends, each sorted, until its first pass ends.
+        let lists = || -> Vec<Vec<PathBuf>> {
+            let (tx, rx) = unbounded();
+            let active = Arc::new(AtomicBool::new(true));
+            let working = active.clone();
+            let (folder, database) = (dir.path().to_path_buf(), database.clone());
+            let worker = std::thread::spawn(move || {
+                let revisions = Revisions::default();
+                let changes = Arc::new(ChangeInbox::new(revisions.clone(), Arc::new(|| {})));
+                run(
+                    folder,
+                    false,
+                    Some(database),
+                    false,
+                    &|u| tx.send(u).is_ok(),
+                    &|| working.load(Ordering::Relaxed),
+                    &revisions,
+                    changes,
+                    metadata::read,
+                );
+            });
+            let mut lists = Vec::new();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
+                    Update::Files(files) => {
+                        let mut files = files.files.to_vec();
+                        files.sort();
+                        lists.push(files);
+                    }
+                    Update::Complete(_) => break,
+                    _ => {}
+                }
+            }
+            active.store(false, Ordering::Relaxed);
+            drop(rx);
+            worker.join().unwrap();
+            lists
+        };
+        let (a, b) = (make("a.bmp"), make("b.bmp"));
+        // Not catalogued yet: the listing only.
+        assert_eq!(lists(), vec![vec![a.clone(), b.clone()]]);
+        // Unchanged: the catalog's list, and nothing more.
+        assert_eq!(lists(), vec![vec![a.clone(), b.clone()]]);
+        // Changed while closed: the catalog's list first, then the listing.
+        std::fs::remove_file(&b).unwrap();
+        let c = make("c.bmp");
+        assert_eq!(
+            lists(),
+            vec![vec![a.clone(), b.clone()], vec![a.clone(), c.clone()]]
+        );
+        assert_eq!(lists(), vec![vec![a, c]]);
     }
     #[test]
     fn live_images_wake_while_reader_is_blocked_and_dirty_keywords_take_priority() {

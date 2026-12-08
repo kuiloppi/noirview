@@ -222,6 +222,18 @@ impl KeywordIndex {
             .map(|(path, entry)| (path, cached(entry)))
             .collect())
     }
+    /// The images the catalog knows in the folder's scope (as last listed),
+    /// in no particular order.
+    pub fn known_paths(&self, folder: &Path, recursive: bool) -> Result<Vec<std::path::PathBuf>> {
+        self.write_pending()?;
+        Ok(self
+            .catalog
+            .borrow()
+            .ids(folder, depth(recursive))?
+            .into_iter()
+            .map(|(_, path)| crate::catalog::path_of(path))
+            .collect())
+    }
     /// Rows for every file under `folder`, subfolders included whatever
     /// `recursive` says (as before; the caller looks rows up by path). A file
     /// has one row whichever scope stored it.
