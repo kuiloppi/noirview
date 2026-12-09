@@ -61,7 +61,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 pub fn record(what: What, path: &Path, reason: impl std::fmt::Display) {
     let reason = reason.to_string();
-    if gone(path, &reason) {
+    if gone(path, &reason) || still_written(path) {
         return;
     }
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,6 +89,18 @@ fn gone(path: &Path, reason: &str) -> bool {
         .iter()
         .any(|cause| reason.contains(cause));
     missing && !path.exists()
+}
+/// A file changed moments ago may not be whole yet (a generator or a copy
+/// still writing it): its failure is not reported. It is read again when it
+/// changes or is next needed, and reported if it fails then.
+pub const STILL_WRITTEN: std::time::Duration = std::time::Duration::from_secs(10);
+fn still_written(path: &Path) -> bool {
+    !cfg!(test)
+        && std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < STILL_WRITTEN)
 }
 /// One line, each part once: decoders repeat their cause after a newline
 /// ("Format error …: I/O errors X\n: I/O errors X").

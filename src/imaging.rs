@@ -19,9 +19,7 @@ use std::{
 
 /// How often failed files are looked at again.
 const FAILURE_RECHECK: Duration = Duration::from_secs(2);
-/// A file changed this recently before its read failed may have been
-/// unfinished.
-const STILL_WRITTEN: Duration = Duration::from_secs(10);
+use crate::failures::STILL_WRITTEN;
 /// An image that could not be read, and its file as it was then.
 struct Failed {
     error: String,
@@ -754,13 +752,11 @@ impl Images {
                             } else {
                                 crate::failures::What::Image
                             };
-                            let failed = Failed::new(&key.path, error);
-                            // A file still being written is not reported:
-                            // it is read again (and reported if it fails then).
-                            if !failed.young {
-                                crate::failures::record(what, &key.path, &failed.error);
-                            }
-                            self.failures.insert(key.clone(), failed);
+                            // A file still being written is not reported
+                            // (`failures::record`): it is read again.
+                            crate::failures::record(what, &key.path, &error);
+                            self.failures
+                                .insert(key.clone(), Failed::new(&key.path, error));
                         }
                     }
                 }

@@ -307,6 +307,12 @@ const SETTINGS_PROFILES: usize = 9;
 const NO_PROFILE: &str = "None";
 const TAG_YELLOW: Color32 = Color32::from_rgb(245, 202, 83);
 const MUTED: Color32 = Color32::from_rgb(130, 142, 156);
+/// One keyword save: its images and the words, added or (from the keyword
+/// editor) replacing the image's own.
+struct TagJob {
+    entries: Vec<(PathBuf, BTreeSet<String>)>,
+    replacing: bool,
+}
 #[derive(Clone)]
 struct EventSender {
     tx: Sender<Event>,
@@ -350,7 +356,7 @@ enum Event {
     WatchOwner(Option<std::fs::File>),
     RestoreChoice(PathBuf),
     Tagged(Vec<(PathBuf, Result<BTreeSet<String>, String>)>),
-    /// Keywords written to this many of the images being tagged.
+    /// Keywords written to this many images of the save being written.
     TagProgress(usize),
     KeywordsRead {
         request: u64,
@@ -2101,8 +2107,20 @@ pub struct Viewer {
     /// When the current keyword reading began: a pass shorter than
     /// `INDEX_SHOWN_AFTER` (the re-read of a file just written) is not shown.
     index_since: Instant,
-    /// Keywords being saved: written so far and all.
+    /// Keywords being saved (all queued saves): written so far and all.
     tag_saving: Option<(usize, usize)>,
+    /// Images of the queued saves already written.
+    tag_completed: usize,
+    /// The sort being made keeps the view: the list was updated, not
+    /// opened or sorted anew.
+    sort_keeps_view: bool,
+    /// Images with a save queued or being written (how many saves each).
+    tag_pending: HashMap<PathBuf, usize>,
+    /// The keyword writer: saves are written one after another, in order,
+    /// while NoirView is used as usual.
+    tag_jobs: Option<std::sync::mpsc::Sender<TagJob>>,
+    /// Closing waits for the queued saves.
+    close_when_saved: bool,
     /// When background caching was last seen paused (the note stays a while,
     /// so short pauses do not make it blink).
     pregen_paused_at: Option<Instant>,
@@ -2469,6 +2487,11 @@ impl Viewer {
             index_progress: None,
             index_since: Instant::now(),
             tag_saving: None,
+            tag_completed: 0,
+            sort_keeps_view: false,
+            tag_pending: HashMap::new(),
+            tag_jobs: None,
+            close_when_saved: false,
             pregen_paused_at: None,
             last_index: None,
             loading: false,
@@ -2845,7 +2868,7 @@ impl Viewer {
         self.open_request(folder, false, Some(image));
     }
     fn open_request(&mut self, path: PathBuf, force: bool, image: Option<PathBuf>) {
-        if self.busy || self.wait_for_keywords() {
+        if self.busy {
             return;
         }
         self.folders.cancel();
@@ -3043,6 +3066,9 @@ impl Viewer {
         self.retire
             .retire((std::mem::replace(&mut self.files, files), old_selected));
         self.sort_files();
+        // Sorted on a worker: the sorted list keeps the view (the round, the
+        // history, the grid page) unless this is the folder's first list.
+        self.sort_keeps_view = !first;
         if first {
             self.rebuild();
         } else {
@@ -3635,17 +3661,32 @@ impl Viewer {
                         Err(message) => self.dialog = Some(Dialog::Error(message)),
                     }
                 }
-                Event::TagProgress(done) => {
-                    if let Some((written, _)) = &mut self.tag_saving {
-                        *written = done;
+                Event::TagProgress(written) => {
+                    if let Some((done, _)) = &mut self.tag_saving {
+                        *done = self.tag_completed + written;
                     }
                 }
                 Event::Tagged(results) => {
-                    self.tag_saving = None;
+                    self.tag_completed += results.len();
+                    self.tag_saving = match self.tag_saving {
+                        Some((_, total)) if self.tag_completed < total => {
+                            Some((self.tag_completed, total))
+                        }
+                        _ => {
+                            self.tag_completed = 0;
+                            None
+                        }
+                    };
                     let mut count = 0;
                     let mut errors = vec![];
                     for (p, r) in results {
                         self.folders.finish_write(&p);
+                        if let Some(n) = self.tag_pending.get_mut(&p) {
+                            *n -= 1;
+                            if *n == 0 {
+                                self.tag_pending.remove(&p);
+                            }
+                        }
                         match r {
                             Ok(tags) => {
                                 self.lib.learn_tags(&tags);
@@ -3659,15 +3700,9 @@ impl Viewer {
                     self.changed();
                     if errors.is_empty() {
                         self.notify(format!("Keywords saved to {count} image(s)"));
-                        let keep =
-                            self.grid && self.tag_mode && self.lib.settings.grid_keep_tag_mode;
-                        if !self.tag_locked && !keep {
-                            self.panel = Panel::None;
-                        }
                     } else {
                         self.dialog = Some(Dialog::Error(errors.join("\n")));
                     }
-                    self.tag_selection.clear();
                     if self.filter.active() {
                         // Not rebuild(): the grid page, the Shuffle round
                         // and the history stay; only the matches change.
@@ -3809,7 +3844,11 @@ impl Viewer {
                 Event::Sorted(request, files) => {
                     if request == self.sort_request && files.len() == self.files.len() {
                         self.files = files;
-                        self.rebuild();
+                        if self.sort_keeps_view {
+                            self.refresh_index_filter();
+                        } else {
+                            self.rebuild();
+                        }
                     }
                 }
                 Event::Recovered(r) => {
@@ -3833,7 +3872,7 @@ impl Viewer {
         }
     }
     fn edit_keywords(&mut self, path: PathBuf) {
-        if self.view_pending {
+        if self.view_pending || self.keywords_pending(std::iter::once(path.as_path())) {
             return;
         }
         self.keyword_request += 1;
@@ -3850,15 +3889,103 @@ impl Viewer {
             });
         });
     }
-    /// Saving keywords leaves NoirView free to use; only work on the same
-    /// files (deleting, moving, restoring, another save, another folder or
-    /// library) waits for it. True (and said) when that work must wait.
+    /// Saving keywords leaves NoirView free to use; restoring the library
+    /// waits for it. True (and said) when that work must wait.
     fn wait_for_keywords(&mut self) -> bool {
         if self.tag_saving.is_some() {
             self.notify("Wait until the keywords are saved");
             return true;
         }
         false
+    }
+    /// Deleting, moving or editing an image whose keywords are still being
+    /// saved waits for that save. True (and said) when it must wait.
+    fn keywords_pending<'a>(&mut self, mut paths: impl Iterator<Item = &'a Path>) -> bool {
+        if !self.tag_pending.is_empty() && paths.any(|p| self.tag_pending.contains_key(p)) {
+            self.notify("Wait until the keywords of these images are saved");
+            return true;
+        }
+        false
+    }
+    /// After a keyword save is queued: the palette closes unless kept, and
+    /// the grid's tag selection starts empty.
+    fn close_tagging(&mut self) {
+        let keep = self.grid && self.tag_mode && self.lib.settings.grid_keep_tag_mode;
+        if !self.tag_locked && !keep {
+            self.panel = Panel::None;
+        }
+        self.tag_selection.clear();
+    }
+    /// A close request: waits for work that must not be cut short, and
+    /// closes by itself once the keywords queued are saved.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if self.close_when_saved && self.tag_saving.is_none() {
+            self.close_when_saved = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_allowed {
+            if self.busy || self.backup_busy || self.closing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.notify("Wait for the current operation to finish before closing");
+            } else if self.tag_saving.is_some() {
+                // A file is never left half written: closing follows the saves.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_when_saved = true;
+                self.notify("NoirView closes when the keywords are saved");
+            } else if self.lib.settings.backup_exit && self.persist_allowed && self.writer.is_some()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.closing = true;
+                self.backup(None);
+                if !self.backup_busy {
+                    self.closing = false;
+                }
+            } else {
+                self.flush_before_close(ctx);
+                if !self.close_allowed {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            }
+        }
+    }
+    /// The keyword writer, started on first use.
+    fn tag_writer(&mut self) -> &std::sync::mpsc::Sender<TagJob> {
+        let tx = self.tx.clone();
+        self.tag_jobs.get_or_insert_with(|| {
+            let (jobs, rx) = std::sync::mpsc::channel::<TagJob>();
+            std::thread::spawn(move || {
+                for job in rx {
+                    let mut reported = Instant::now();
+                    let replacing = job.replacing;
+                    let results = job
+                        .entries
+                        .into_iter()
+                        .enumerate()
+                        .map(|(at, (p, tags))| {
+                            if reported.elapsed() >= Duration::from_millis(100) {
+                                reported = Instant::now();
+                                let _ = tx.send(Event::TagProgress(at));
+                            }
+                            let r = (|| -> anyhow::Result<_> {
+                                let tags = if replacing {
+                                    tags
+                                } else {
+                                    let mut current = metadata::read(&p)?;
+                                    current.extend(tags);
+                                    current
+                                };
+                                metadata::write(&p, &tags)?;
+                                Ok(tags)
+                            })()
+                            .map_err(|e| format!("{}: {e:#}", p.display()));
+                            (p, r)
+                        })
+                        .collect();
+                    let _ = tx.send(Event::Tagged(results));
+                }
+            });
+            jobs
+        })
     }
     /// The bottom-left note of work under way, and whether keyword reading
     /// can be stopped from it.
@@ -3900,7 +4027,7 @@ impl Viewer {
         Some((text, stoppable))
     }
     fn save_tags(&mut self, replace: Option<(PathBuf, BTreeSet<String>)>) {
-        if self.busy || self.view_pending || self.wait_for_keywords() {
+        if self.busy || self.view_pending {
             return;
         }
         let replacing = replace.is_some();
@@ -3927,39 +4054,28 @@ impl Viewer {
         }
         for (path, _) in &entries {
             self.folders.begin_write(path);
+            *self.tag_pending.entry(path.clone()).or_default() += 1;
         }
-        self.tag_saving = Some((0, entries.len()));
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let mut reported = Instant::now();
-            let results = entries
-                .into_iter()
-                .enumerate()
-                .map(|(at, (p, tags))| {
-                    if reported.elapsed() >= Duration::from_millis(100) {
-                        reported = Instant::now();
-                        let _ = tx.send(Event::TagProgress(at));
-                    }
-                    let r = (|| -> anyhow::Result<_> {
-                        let tags = if replacing {
-                            tags
-                        } else {
-                            let mut current = metadata::read(&p)?;
-                            current.extend(tags);
-                            current
-                        };
-                        metadata::write(&p, &tags)?;
-                        Ok(tags)
-                    })()
-                    .map_err(|e| format!("{}: {e:#}", p.display()));
-                    (p, r)
-                })
-                .collect();
-            let _ = tx.send(Event::Tagged(results));
+        // Queued after any save still being written.
+        self.tag_saving = Some(match self.tag_saving {
+            Some((done, total)) => (done, total + entries.len()),
+            None => {
+                self.tag_completed = 0;
+                (0, entries.len())
+            }
         });
+        let job = TagJob { entries, replacing };
+        if self.tag_writer().send(job).is_err() {
+            self.notify("Keywords could not be saved: the keyword writer stopped");
+        }
+        self.close_tagging();
     }
     fn request_delete(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() || self.busy || self.view_pending || self.wait_for_keywords() {
+        if paths.is_empty()
+            || self.busy
+            || self.view_pending
+            || self.keywords_pending(paths.iter().map(PathBuf::as_path))
+        {
             return;
         }
         if self.lib.settings.confirm_delete {
@@ -3972,7 +4088,7 @@ impl Viewer {
         }
     }
     fn delete(&mut self, paths: Vec<PathBuf>) {
-        if self.view_pending || self.wait_for_keywords() {
+        if self.view_pending || self.keywords_pending(paths.iter().map(PathBuf::as_path)) {
             return;
         }
         self.busy = true;
@@ -4006,7 +4122,7 @@ impl Viewer {
     }
     /// Moves the last deletion back from the Recycle Bin.
     fn restore_deleted(&mut self) {
-        if self.busy || self.view_pending || self.wait_for_keywords() {
+        if self.busy || self.view_pending {
             return;
         }
         let Some(deletion) = &self.lib.last_deletion else {
@@ -6644,6 +6760,7 @@ impl Viewer {
     /// arrive as Event::Sorted.
     fn sort_files(&mut self) {
         self.sort_request += 1;
+        self.sort_keeps_view = false;
         let (key, desc) = (
             self.lib.settings.sort_key,
             self.lib.settings.sort_descending,
@@ -13479,7 +13596,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         }
     }
     fn start_move(&mut self, items: Vec<MoveItem>, policy: Conflict) {
-        if self.view_pending || self.wait_for_keywords() {
+        if self.view_pending || self.keywords_pending(items.iter().map(|i| i.source.as_path())) {
             return;
         }
         self.busy = true;
@@ -14886,25 +15003,7 @@ impl eframe::App for Viewer {
                 }
             }
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.close_allowed {
-            if self.busy || self.backup_busy || self.closing {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.notify("Wait for the current operation to finish before closing");
-            } else if self.lib.settings.backup_exit && self.persist_allowed && self.writer.is_some()
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.closing = true;
-                self.backup(None);
-                if !self.backup_busy {
-                    self.closing = false;
-                }
-            } else {
-                self.flush_before_close(ctx);
-                if !self.close_allowed {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                }
-            }
-        }
+        self.handle_close(ctx);
         let now = Instant::now();
         let suspended = self.paused
             || self.grid
@@ -15769,9 +15868,23 @@ mod tests {
             v.busy_status(&ctx),
             Some(("Saving keywords 250 / 1000…".to_owned(), false))
         );
-        v.tx.send(Event::Tagged(vec![])).unwrap();
+        // Queued saves count together: the first job of 600 is done, the
+        // next one goes on from there.
+        let done = |n: usize| {
+            (0..n)
+                .map(|i| (PathBuf::from(format!("{i}.jpg")), Ok(BTreeSet::new())))
+                .collect::<Vec<_>>()
+        };
+        v.tx.send(Event::Tagged(done(600))).unwrap();
+        v.poll(&ctx);
+        assert_eq!(v.tag_saving, Some((600, 1000)));
+        v.tx.send(Event::TagProgress(100)).unwrap();
+        v.poll(&ctx);
+        assert_eq!(v.tag_saving, Some((700, 1000)));
+        v.tx.send(Event::Tagged(done(400))).unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, None);
+        assert_eq!(v.tag_completed, 0);
         // *(paused)* stays a moment after the last pause, so it does not blink.
         let now = Instant::now();
         assert!(paused_shown(Some(now - Duration::from_millis(500)), now));
@@ -15793,10 +15906,7 @@ mod tests {
             grid_frame(&ctx, &mut v);
             assert!(v.tag_mode && v.tag_selection.contains(&a));
             // Saving keywords: the palette closes unless the setting keeps it.
-            let tags = BTreeSet::from(["x".to_string()]);
-            v.tx.send(Event::Tagged(vec![(a.clone(), Ok(tags))]))
-                .unwrap();
-            v.poll(&ctx);
+            v.close_tagging();
             grid_frame(&ctx, &mut v);
             assert_eq!(v.tag_mode, keep);
             assert_eq!(v.panel == Panel::Tags, keep);
@@ -16076,6 +16186,8 @@ mod tests {
         v.navigate(true);
         assert_ne!(v.current, first);
         let shown = v.current.clone().unwrap();
+        // Other images can be deleted; the ones being saved wait.
+        v.tag_pending.insert(shown.clone(), 1);
         v.request_delete(vec![shown.clone()]);
         assert!(v.dialog.is_none() && v.files.contains(&shown));
         assert!(v
@@ -16095,11 +16207,80 @@ mod tests {
         finish_view(&mut v, &ctx);
         v.grid_start = 30;
         let history = v.nav.history_len();
-        v.tx.send(Event::Tagged(vec![])).unwrap();
+        v.tx.send(Event::Tagged(vec![(shown.clone(), Ok(BTreeSet::new()))]))
+            .unwrap();
         v.poll(&ctx);
         finish_view(&mut v, &ctx);
         assert_eq!(v.grid_start, 30);
         assert_eq!(v.nav.history_len(), history);
+    }
+    #[test]
+    fn a_list_sorted_on_a_worker_after_a_change_keeps_the_round() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 20);
+        v.lib.settings.order = crate::model::Order::Shuffle;
+        for _ in 0..6 {
+            v.navigate(true);
+        }
+        let seen = v.round_seen.len();
+        let history = v.nav.history_len();
+        let current = v.current.clone();
+        let start = v.files[0].clone();
+        // Images removed while closed: the folder's listing arrives after
+        // the catalog's list, and (sorted by date) is sorted on a worker.
+        let gone = v
+            .files
+            .iter()
+            .find(|p| Some(*p) != current.as_ref() && **p != start && !v.round_seen.contains(*p))
+            .unwrap()
+            .clone();
+        let mut rest = v.files.clone();
+        rest.retain(|p| *p != gone);
+        v.files_arrived(rest);
+        finish_view(&mut v, &ctx);
+        let sorted = v.files.clone();
+        v.tx.send(Event::Sorted(v.sort_request, sorted)).unwrap();
+        v.poll(&ctx);
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.current, current);
+        assert_eq!(v.round_seen.len(), seen, "the Shuffle round stays");
+        assert_eq!(v.nav.history_len(), history);
+        // The folder's first list sorted on a worker starts the view anew.
+        v.sort_files();
+        let sorted = v.files.clone();
+        v.tx.send(Event::Sorted(v.sort_request, sorted)).unwrap();
+        v.poll(&ctx);
+        finish_view(&mut v, &ctx);
+        assert!(v.nav.history_len() < history);
+    }
+    #[test]
+    fn a_folder_can_be_opened_while_keywords_are_saved_and_closing_waits() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 10);
+        v.tag_saving = Some((3, 10));
+        let other = tempfile::tempdir().unwrap();
+        v.open_request(other.path().to_path_buf(), false, None);
+        assert!(v.dialog.is_none());
+        assert!(v.pending_open.is_some(), "not held back by the saves");
+        // Closing waits for the saves, then goes on by itself.
+        ctx.begin_pass(egui::RawInput {
+            viewports: std::iter::once((
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    events: vec![egui::ViewportEvent::Close],
+                    ..Default::default()
+                },
+            ))
+            .collect(),
+            ..Default::default()
+        });
+        v.handle_close(&ctx);
+        let _ = ctx.end_pass();
+        assert!(v.close_when_saved);
+        assert!(v
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.starts_with("NoirView closes when")));
     }
     #[test]
     fn a_new_image_under_a_freed_name_is_not_counted_as_seen() {

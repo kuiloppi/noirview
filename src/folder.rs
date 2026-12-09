@@ -405,7 +405,9 @@ fn run(
     // folder on a slow disk takes long. The listing below then adds and
     // removes what changed while NoirView was closed.
     let mut shown = None;
-    if let Some(db) = index.as_ref().filter(|_| !force) {
+    // A folder removed while NoirView was closed shows nothing of the
+    // catalog's: the listing reports it.
+    if let Some(db) = index.as_ref().filter(|_| !force && folder.is_dir()) {
         if let Ok(known) = db.known_paths(&folder, recursive) {
             if !known.is_empty() {
                 let known: model::Files = known.into();
@@ -425,6 +427,10 @@ fn run(
             (scanned.paths, scanned.listed, scanned.created, note)
         }
         Err(e) => {
+            // The catalog's list was shown: it goes too.
+            if shown.is_some() {
+                send(Update::Files(FileSnapshot::new(&model::Files::default())));
+            }
             send(Update::Error(format!("{e:#}")));
             return;
         }
@@ -1321,7 +1327,7 @@ mod tests {
                         files.sort();
                         lists.push(files);
                     }
-                    Update::Complete(_) => break,
+                    Update::Complete(_) | Update::Error(_) => break,
                     _ => {}
                 }
             }
@@ -1343,6 +1349,9 @@ mod tests {
             vec![vec![a.clone(), b.clone()], vec![a.clone(), c.clone()]]
         );
         assert_eq!(lists(), vec![vec![a, c]]);
+        // Removed while closed: nothing of the catalog's list is shown.
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        assert_eq!(lists(), Vec::<Vec<PathBuf>>::new());
     }
     #[test]
     fn live_images_wake_while_reader_is_blocked_and_dirty_keywords_take_priority() {
