@@ -29,6 +29,7 @@ mod magnifier;
 mod memory;
 mod metadata;
 mod model;
+mod move_history;
 mod operations;
 mod pregen;
 mod repaint;

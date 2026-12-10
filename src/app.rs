@@ -212,12 +212,18 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "move_counter_gap",
         "move_counter_opacity",
         "move_marked_grey",
+        "float_lock",
+        "float_lock_size",
+        "float_lock_at",
+        "float_lock_color",
+        "float_lock_opacity",
     ],
     &[
         "confirm_delete",
         "confirm_restore",
         "forget_deletion_on_close",
         "verified_move",
+        "move_history_keep",
         "move_keep_names",
         "move_digits",
         "move_fill_gaps",
@@ -326,6 +332,96 @@ struct TagJob {
     /// The thumbnail caches whose entries of each image stay current.
     #[serde(skip)]
     caches: Vec<Arc<crate::thumbnail_cache::ThumbnailCache>>,
+}
+/// Floating buttons' lock zones: the pointer that enters one is held there;
+/// a left click acts on the image shown, a right click lets go (the zone
+/// holds again only once the pointer has left it).
+#[derive(Default)]
+struct FloatLock {
+    /// The button (0: trash, 1: move) holding the pointer, and where.
+    held: Option<(u8, Pos2)>,
+    /// Let go there: not held again until the pointer leaves the zone.
+    wait_leave: bool,
+    /// The buttons whose zone was drawn this frame.
+    seen: u8,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum LockStep {
+    Nothing,
+    Act,
+    Released,
+}
+impl FloatLock {
+    fn holds(&self, button: u8) -> bool {
+        self.held.is_some_and(|(b, _)| b == button)
+    }
+    /// One frame of `button`'s zone (centre, radius); the step, and where the
+    /// pointer is put back to when it moved off.
+    fn step(
+        &mut self,
+        button: u8,
+        zone: (Pos2, f32),
+        pointer: Option<Pos2>,
+        clicks: (bool, bool),
+        allowed: bool,
+    ) -> (LockStep, Option<Pos2>) {
+        self.seen |= 1 << button;
+        let inside = pointer.is_some_and(|p| p.distance(zone.0) <= zone.1);
+        if !allowed {
+            if self.holds(button) {
+                self.held = None;
+                self.wait_leave = inside;
+                return (LockStep::Released, None);
+            }
+            return (LockStep::Nothing, None);
+        }
+        if let Some((_, at)) = self.held.filter(|(b, _)| *b == button) {
+            if clicks.1 {
+                self.held = None;
+                self.wait_leave = true;
+                return (LockStep::Released, None);
+            }
+            let warp = pointer.filter(|p| p.distance(at) > 0.5).map(|_| at);
+            let step = if clicks.0 {
+                LockStep::Act
+            } else {
+                LockStep::Nothing
+            };
+            return (step, warp);
+        }
+        if self.held.is_none() {
+            if !inside {
+                self.wait_leave = false;
+            } else if !self.wait_leave {
+                self.held = Some((button, zone.0));
+            }
+        }
+        (LockStep::Nothing, None)
+    }
+    /// After the floating buttons: a zone not drawn (its button hidden)
+    /// lets go.
+    fn end_frame(&mut self) {
+        if self.held.is_some_and(|(b, _)| self.seen & (1 << b) == 0) {
+            self.held = None;
+        }
+        self.seen = 0;
+    }
+}
+/// A note placed where it was put (kept in Settings, not in the window's
+/// memory, which a small first frame could move), kept on the screen.
+fn note_area(ctx: &egui::Context, id: Id, at: Pos2, dragging: bool) -> egui::Area {
+    let area = egui::Area::new(id)
+        .movable(true)
+        .order(egui::Order::Foreground);
+    if dragging {
+        return area;
+    }
+    let screen = ctx.screen_rect();
+    let at = Pos2::new(
+        at.x.clamp(screen.left(), (screen.right() - 80.).max(screen.left())),
+        at.y.clamp(screen.top(), (screen.bottom() - 40.).max(screen.top())),
+    );
+    area.current_pos(at)
 }
 #[derive(Clone, Copy)]
 enum NoteIcon {
@@ -1407,6 +1503,24 @@ fn move_mark_size(painter: &egui::Painter) -> Vec2 {
         + Vec2::new(16., 8.)
 }
 /// The mark of an image marked to move: a blue tag with a check mark.
+/// Marked for the Recycle Bin: a red label whose top-right corner is `at`.
+fn paint_delete_mark(painter: &egui::Painter, at: Pos2) {
+    let galley = painter.layout_no_wrap(
+        "✖ TRASH".to_owned(),
+        egui::FontId::proportional(13.),
+        Color32::WHITE,
+    );
+    let size = galley.size() + Vec2::new(16., 8.);
+    let rect = Rect::from_min_size(Pos2::new(at.x - size.x, at.y), size);
+    painter.rect_filled(rect, 6., RED.gamma_multiply(0.9));
+    painter.rect_stroke(
+        rect,
+        6.,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(180)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + Vec2::new(8., 4.), galley, Color32::WHITE);
+}
 fn paint_move_mark(painter: &egui::Painter, at: Pos2) {
     let galley = painter.layout_no_wrap(
         "✔ MOVE".to_owned(),
@@ -2212,13 +2326,25 @@ pub struct Viewer {
     close_notice_hidden: bool,
     /// The keyword saving note shown without a save, to place it.
     save_note_preview: bool,
+    float_lock: FloatLock,
+    /// Single image view: the floating trash button marks images, deleted
+    /// together (the grid's trash selection).
+    delete_marking: bool,
+    /// The Move history window, with the moves read when it opened.
+    move_history: Option<Vec<crate::move_history::Record>>,
     /// Bumped when the notes go back to their default places.
     note_layout: u32,
+    /// The note being dragged (0: saving, 1: closing): placed by the drag,
+    /// not by its kept place.
+    note_dragged: Option<u8>,
     tag_control: Arc<TagControl>,
     /// Images ever queued, and how many of them were queued before the
     /// saves now under way.
     tag_enqueued: u64,
     tag_queue_start: u64,
+    /// Images of the queue written before NoirView last closed (a queue
+    /// going on after a restart counts on from them).
+    tag_queue_base: usize,
     /// The data folder's queue files (none: not kept).
     tag_queue_dir: Option<PathBuf>,
     /// The count last written to the queue's done file, and when.
@@ -2596,10 +2722,15 @@ impl Viewer {
             close_when_saved: false,
             close_notice_hidden: false,
             save_note_preview: false,
+            move_history: None,
+            float_lock: FloatLock::default(),
+            delete_marking: false,
             note_layout: 0,
+            note_dragged: None,
             tag_control: Arc::default(),
             tag_enqueued: 0,
             tag_queue_start: 0,
+            tag_queue_base: 0,
             tag_queue_dir: None,
             tag_queue_saved: (0, Instant::now()),
             pregen_paused_at: None,
@@ -3796,13 +3927,9 @@ impl Viewer {
                     }
                 }
                 Event::TagProgress => {
+                    let now = self.tag_done();
                     if let Some((done, _)) = &mut self.tag_saving {
-                        *done = self
-                            .tag_control
-                            .processed
-                            .load(Ordering::SeqCst)
-                            .saturating_sub(self.tag_queue_start)
-                            as usize;
+                        *done = now;
                     }
                 }
                 Event::TagSkipped(paths) => {
@@ -3881,11 +4008,20 @@ impl Viewer {
                     // Moved images leave the page at once (no "deleted" tiles: the
                     // folder watcher may already have dropped some of them).
                     self.grid_ghosts = None;
+                    let to = report
+                        .moved
+                        .first()
+                        .and_then(|(_, b)| b.parent())
+                        .map(|p| format!(" to {}", p.display()))
+                        .unwrap_or_default();
                     self.notify(format!(
-                        "Moved {} image(s); skipped {}",
+                        "Moved {} image(s){to}; skipped {}",
                         paths.len(),
                         report.skipped
                     ));
+                    if self.move_history.is_some() {
+                        self.open_move_history();
+                    }
                     if !report.conflict.is_empty() {
                         self.dialog = Some(Dialog::Conflict(report.conflict));
                     } else if let Some(e) = report.error {
@@ -4185,10 +4321,10 @@ impl Viewer {
     }
     /// Images of the queued saves done so far.
     fn tag_done(&self) -> usize {
-        let total = self.tag_saving.map_or(0, |(_, total)| total);
-        (self.tag_control.processed.load(Ordering::SeqCst))
-            .saturating_sub(self.tag_queue_start)
-            .min(total as u64) as usize
+        let total = self.tag_saving.map_or(0, |(_, total)| total) as u64;
+        let since = (self.tag_control.processed.load(Ordering::SeqCst))
+            .saturating_sub(self.tag_queue_start);
+        (self.tag_queue_base as u64 + since).min(total) as usize
     }
     /// Queues a keyword save after those under way; `keep`: on disk too.
     fn queue_tag_job(
@@ -4205,6 +4341,7 @@ impl Viewer {
             Some((done, total)) => (done, total + entries.len()),
             None => {
                 self.tag_completed = 0;
+                self.tag_queue_base = 0;
                 self.tag_queue_start = self.tag_enqueued;
                 (0, entries.len())
             }
@@ -4278,10 +4415,11 @@ impl Viewer {
         let Ok(text) = std::fs::read_to_string(dir.join(TAG_QUEUE_FILE)) else {
             return;
         };
-        let mut skip: usize = std::fs::read_to_string(dir.join(TAG_QUEUE_DONE))
+        let done: usize = std::fs::read_to_string(dir.join(TAG_QUEUE_DONE))
             .ok()
             .and_then(|t| t.trim().parse().ok())
             .unwrap_or(0);
+        let mut skip = done;
         let mut jobs = vec![];
         // A line cut off by a power failure ends the list.
         for line in text.lines() {
@@ -4295,16 +4433,23 @@ impl Viewer {
                 jobs.push(job);
             }
         }
-        self.clear_tag_queue();
         let n: usize = jobs.iter().map(|j| j.entries.len()).sum();
         if n == 0 {
+            self.clear_tag_queue();
             return;
         }
+        // The files stay as they are: the count goes on from where it was.
+        let written = done - skip;
         for job in jobs {
-            self.queue_tag_job(job.entries, job.replacing, true);
+            self.queue_tag_job(job.entries, job.replacing, false);
         }
+        self.tag_queue_base = written;
+        self.tag_completed = written;
+        self.tag_saving = Some((written, written + n));
+        self.tag_queue_saved = (written, Instant::now());
         self.notify(format!(
-            "Saving the keywords left unsaved last time ({n} image(s))"
+            "Saving the keywords left unsaved last time: {n} of {} image(s)",
+            written + n
         ));
     }
     fn pause_tag_saving(&mut self, pause: bool) {
@@ -4354,12 +4499,13 @@ impl Viewer {
             });
         let paused = self.tag_control.paused.load(Ordering::SeqCst);
         let (mut pause, mut cancel) = (false, false);
-        let area = egui::Area::new(Id::new(("save_note", self.note_layout)))
-            .default_pos(start)
-            .movable(true)
-            .constrain(true)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
+        let area = note_area(
+            ctx,
+            Id::new(("save_note", self.note_layout)),
+            start,
+            self.note_dragged == Some(0),
+        )
+        .show(ctx, |ui| {
                 let fill = ui.visuals().window_fill;
                 egui::Frame::popup(ui.style())
                     .fill(fill.gamma_multiply(opacity))
@@ -4392,6 +4538,9 @@ impl Viewer {
             }
         }
         let p = area.response.rect.min;
+        self.note_dragged = (area.response.dragged())
+            .then_some(0)
+            .or(self.note_dragged.filter(|w| *w != 0));
         if area.response.drag_stopped() && self.lib.settings.save_note_pos != Some([p.x, p.y]) {
             self.lib.settings.save_note_pos = Some([p.x, p.y]);
             self.dirty = true;
@@ -4416,12 +4565,13 @@ impl Viewer {
             .map(|v| Pos2::new(v[0], v[1]))
             .unwrap_or_else(|| screen.center() - Vec2::new(size * 14., size * 3.));
         let (mut now, mut keep_open, mut hide) = (false, false, false);
-        let area = egui::Area::new(Id::new(("close_notice", self.note_layout)))
-            .default_pos(start)
-            .movable(true)
-            .constrain(true)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
+        let area = note_area(
+            ctx,
+            Id::new(("close_notice", self.note_layout)),
+            start,
+            self.note_dragged == Some(1),
+        )
+        .show(ctx, |ui| {
                 let fill = ui.visuals().window_fill;
                 egui::Frame::popup(ui.style())
                     .fill(fill.gamma_multiply(opacity))
@@ -4461,6 +4611,9 @@ impl Viewer {
             self.close_notice_hidden = true;
         }
         let p = area.response.rect.min;
+        self.note_dragged = (area.response.dragged())
+            .then_some(1)
+            .or(self.note_dragged.filter(|w| *w != 1));
         if area.response.drag_stopped() && self.lib.settings.close_note_pos != Some([p.x, p.y]) {
             self.lib.settings.close_note_pos = Some([p.x, p.y]);
             self.dirty = true;
@@ -5719,6 +5872,14 @@ impl Viewer {
                 Color32::WHITE,
             );
             self.image_rect = Some(rect.intersect(area));
+            // Marked for the Recycle Bin: a mark at the image's top-right corner.
+            if self.delete_marking && !self.grid && self.delete_selection.contains(&path) {
+                let corner = rect.intersect(area).right_top() + Vec2::new(-14., 14.);
+                paint_delete_mark(
+                    ui.painter(),
+                    Pos2::new(corner.x, corner.y.max(area.top() + 44.)),
+                );
+            }
             // Marked to move: a mark at the image's top-left corner.
             if self.marking && !self.grid && self.marked.contains(&path) {
                 // At the image's corner, below the title line.
@@ -9728,15 +9889,47 @@ impl Viewer {
                 }
             }
             "floating_trash" => {
-                if self.hover.icon(
+                // Single image view: holding starts (or ends) marking images
+                // for the Recycle Bin; while marking a click deletes them.
+                let marking = self.delete_marking && !self.grid;
+                let tip = if marking {
+                    format!(
+                        "Move the {} marked images to the Recycle Bin (hold: stop marking)",
+                        self.delete_selection.len()
+                    )
+                } else if self.grid {
+                    "Show floating trash button".to_owned()
+                } else {
+                    "Show floating trash button (hold: mark images to delete together)".to_owned()
+                };
+                let r = self.hover.icon_response(
                     ui,
                     Icon::Trash,
-                    "Show floating trash button",
-                    self.delete_float(),
+                    &tip,
+                    self.delete_float() || marking,
                     self.current.is_some(),
-                ) {
-                    let on = !self.delete_float();
-                    self.set_delete_float(on);
+                    marking.then_some(RED),
+                    false,
+                );
+                if marking && !self.delete_selection.is_empty() {
+                    count_badge(ui, r.rect, self.delete_selection.len(), RED);
+                }
+                let (click, long) = self.hold_click(ui.ctx(), &r, "trash_one");
+                if long && !self.grid {
+                    self.toggle_delete_marking();
+                }
+                if click {
+                    if marking {
+                        let marked = self.delete_marked();
+                        if marked.is_empty() {
+                            self.notify("Mark images with the floating trash button first");
+                        } else {
+                            self.request_delete(marked);
+                        }
+                    } else {
+                        let on = !self.delete_float();
+                        self.set_delete_float(on);
+                    }
                 }
             }
             "undo" => {
@@ -10489,6 +10682,79 @@ impl Viewer {
     }
     /// The floating Move button over the single image: moves the image shown
     /// (a Move dialog), or while marking marks it.
+    /// A floating button's lock zone (option), drawn in it; true when a
+    /// left click while it holds the pointer acts on the image shown.
+    fn lock_zone(
+        &mut self,
+        ui: &egui::Ui,
+        button: u8,
+        center: Pos2,
+        radius: f32,
+        usable: bool,
+    ) -> bool {
+        let s = &self.lib.settings;
+        if !s.float_lock {
+            self.float_lock
+                .step(button, (center, 0.), None, (false, false), false);
+            return false;
+        }
+        let zone = (
+            center + Vec2::new(s.float_lock_at[0], s.float_lock_at[1]) * radius,
+            (s.float_lock_size / 2.).max(4.),
+        );
+        let (pointer, clicks, escape, focused) = ui.ctx().input(|i| {
+            (
+                i.pointer.hover_pos(),
+                (i.pointer.primary_clicked(), i.pointer.secondary_clicked()),
+                i.key_pressed(egui::Key::Escape),
+                i.focused,
+            )
+        });
+        let allowed = usable && self.dialog.is_none() && !self.settings && focused && !escape;
+        let (step, warp) = self.float_lock.step(button, zone, pointer, clicks, allowed);
+        let c = s.float_lock_color;
+        let alpha = (c[3] as f32 * s.float_lock_opacity.clamp(0.02, 1.)) as u8;
+        let p = ui.painter();
+        p.circle_filled(
+            zone.0,
+            zone.1,
+            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha),
+        );
+        if self.float_lock.holds(button) {
+            p.circle_stroke(
+                zone.0,
+                zone.1,
+                Stroke::new(2.0_f32, Color32::from_white_alpha(230)),
+            );
+            ui.ctx().request_repaint();
+        }
+        if let Some(at) = warp {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CursorPosition(at));
+        }
+        step == LockStep::Act
+    }
+    /// Single image view: marking images for the Recycle Bin starts or ends
+    /// (ended: the marks go).
+    fn toggle_delete_marking(&mut self) {
+        self.delete_marking = !self.delete_marking;
+        if self.delete_marking {
+            self.delete_float_single = true;
+        } else {
+            self.delete_selection.clear();
+        }
+    }
+    /// The images marked for the Recycle Bin, in the list's order.
+    fn delete_marked(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.delete_selection.iter().cloned().collect();
+        paths.sort_by_key(|p| {
+            (
+                self.visible.position_of_path(p).unwrap_or(usize::MAX),
+                p.clone(),
+            )
+        });
+        paths
+    }
     fn floating_move(&mut self, ctx: &egui::Context) {
         // Also in fullscreen with only the image: turned on and off from the
         // bottom bar (or its ×) as anywhere else.
@@ -10577,12 +10843,14 @@ impl Viewer {
                     Id::new("move_circle_button"),
                     Sense::click(),
                 );
+                let act = self.lock_zone(ui, 1, center, radius, usable);
+                let locked = self.float_lock.holds(1);
                 let response = response.on_hover_text(match (self.marking, marked) {
                     (false, _) => "Move this image…",
                     (true, false) => "Mark this image to move",
                     (true, true) => "Take the mark off",
                 });
-                let response = if usable {
+                let response = if usable && !locked {
                     self.hover.watch_in(HoverArea::Move, response, false)
                 } else {
                     response
@@ -10608,7 +10876,7 @@ impl Viewer {
                         Color32::from_white_alpha((255. * opacity) as u8),
                     );
                 }
-                if response.clicked() && usable {
+                if (act || (response.clicked() && !locked)) && usable {
                     if self.marking {
                         self.toggle_mark(&current);
                     } else {
@@ -10816,17 +11084,68 @@ impl Viewer {
                         "No image to delete"
                     })
                 };
-                let response = if usable {
+                // Marking (single image view): the button marks the image
+                // shown; hovering does not act (it would mark at once).
+                let single = !self.grid && self.grid_viewer.is_none();
+                let marking = self.delete_marking && single;
+                let marked = marking
+                    && targets
+                        .first()
+                        .is_some_and(|p| self.delete_selection.contains(p));
+                let response = if marking {
+                    response.on_hover_text(if marked {
+                        "Take the mark off (hold: stop marking)"
+                    } else {
+                        "Mark this image for the Recycle Bin (hold: stop marking)"
+                    })
+                } else if single {
+                    response.on_hover_text(
+                        "Move this image to the Recycle Bin (hold: mark images to delete together)",
+                    )
+                } else {
+                    response
+                };
+                // Held by the lock zone: hovering never acts (a click does).
+                let response = if usable && !marking && !self.float_lock.holds(0) {
                     self.hover.watch_in(HoverArea::Trash, response, true)
                 } else {
                     response
                 };
+                if marking {
+                    ui.painter().circle_stroke(
+                        center,
+                        radius,
+                        Stroke::new(
+                            if marked { 4.0_f32 } else { 2. },
+                            RED.gamma_multiply(opacity),
+                        ),
+                    );
+                }
+                let act = self.lock_zone(ui, 0, center, radius, usable);
+                let locked = self.float_lock.holds(0);
+                let (clicked, long) = if single && !locked {
+                    self.hold_click(ctx, &response, "trash_float")
+                } else {
+                    (response.clicked() && !locked, false)
+                };
+                if long {
+                    self.toggle_delete_marking();
+                }
                 let font = (size * 0.16).clamp(10., 28.);
-                // In the grid the number of selected images goes below.
+                // In the grid the number of selected images goes below; while
+                // marking, the number marked.
                 let lines = if in_grid {
                     vec![
                         ("TRASH".to_owned(), -font * 0.55),
                         (targets.len().to_string(), font * 0.65),
+                    ]
+                } else if marking {
+                    vec![
+                        (
+                            if marked { "MARKED" } else { "MARK" }.to_owned(),
+                            -font * 0.55,
+                        ),
+                        (self.delete_selection.len().to_string(), font * 0.65),
                     ]
                 } else {
                     vec![("TRASH".to_owned(), 0.)]
@@ -10840,8 +11159,16 @@ impl Viewer {
                         Color32::from_white_alpha((255. * opacity) as u8),
                     );
                 }
-                if response.clicked() && usable {
-                    self.request_delete(targets);
+                if (act || clicked) && usable {
+                    if marking {
+                        if let Some(p) = targets.first() {
+                            if !self.delete_selection.remove(p) {
+                                self.delete_selection.insert(p.clone());
+                            }
+                        }
+                    } else {
+                        self.request_delete(targets);
+                    }
                 }
                 let close = close_center(center, radius, s.close_size, s.close_angle);
                 let rect = Rect::from_center_size(close, Vec2::splat(s.close_size));
@@ -10869,6 +11196,9 @@ impl Viewer {
                 );
                 if r.clicked() {
                     self.set_delete_float(false);
+                    if self.delete_marking && !self.grid {
+                        self.toggle_delete_marking();
+                    }
                 }
                 // Restore deleted beside the ×, one button further round.
                 let ring = radius + s.close_size / 2. + CLOSE_GAP;
@@ -10975,6 +11305,7 @@ impl Viewer {
                 "rescan" => self.dialog = Some(Dialog::Rescan),
                 "reindex" => self.dialog = Some(Dialog::Reindex),
                 "check_index" => self.check_index(),
+                "move_history" => self.open_move_history(),
                 "note_places" => {
                     self.lib.settings.save_note_pos = None;
                     self.lib.settings.close_note_pos = None;
@@ -12154,6 +12485,35 @@ impl Viewer {
                     );
                     h.slider(ui, &mut s.move_counter_opacity, 0.1..=1.0, "Place opacity");
                 }
+                h.section(ui, "Lock zone (floating buttons)");
+                h.check(
+                    ui,
+                    &mut s.float_lock,
+                    "Lock zone in the floating trash and Move buttons",
+                );
+                h.note(ui, RichText::new("The pointer that enters the zone stays there: a left click deletes, moves or marks the image shown (as the button), a right click lets the pointer go, and the wheel browses meanwhile. A window that opens (a confirmation, the Move dialog) or Esc lets it go too.").color(MUTED));
+                if s.float_lock {
+                    h.slider(
+                        ui,
+                        &mut s.float_lock_size,
+                        8.0..=160.0,
+                        "Zone diameter (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.float_lock_at[0],
+                        -1.0..=1.0,
+                        "Zone place across (button radii from its centre)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.float_lock_at[1],
+                        -1.0..=1.0,
+                        "Zone place down (button radii from its centre)",
+                    );
+                    color_controls(ui, h, &mut s.float_lock_color, "Zone color");
+                    h.slider(ui, &mut s.float_lock_opacity, 0.02..=1.0, "Zone opacity");
+                }
             }
             4 => {
                 h.section(ui, "Recycle Bin");
@@ -12190,6 +12550,15 @@ impl Viewer {
                     &mut s.verified_move,
                     "Verify moved files with SHA-256 and keep a recovery journal",
                 );
+                h.number(
+                    ui,
+                    &mut s.move_history_keep,
+                    " images",
+                    "Move history: keep the newest moves of this many images (0: none)",
+                );
+                if h.button(ui, "Move history…", false, true, false) {
+                    actions.push("move_history");
+                }
                 h.check(
                     ui,
                     &mut s.move_keep_names,
@@ -13856,6 +14225,13 @@ if self.hover.button(ui,"OK",false,true,false){close=true;}},
                 } else {
                     "Basic copy validation is enabled. SHA-256 verification and recovery journal are off."
                 });
+                if ui
+                    .small_button("Move history…")
+                    .on_hover_text("Where earlier moves took the images")
+                    .clicked()
+                {
+                    self.open_move_history();
+                }
                 ui.horizontal(|ui| {
                     let ready = plan.items.as_ref().is_ok_and(|i| !i.is_empty());
                     let label = if plan.one { "Move image" } else { "Move images" };
@@ -14128,10 +14504,151 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         self.busy = true;
         let verify = self.lib.settings.verified_move;
         let tx = self.tx.clone();
+        let history = self
+            .tag_queue_dir
+            .clone()
+            .map(|dir| (dir, self.lib.settings.move_history_keep));
         std::thread::spawn(move || {
             let report = operations::move_batch(items, verify, policy);
+            // Kept, so that images moved somewhere unexpected can be found.
+            if let Some((dir, keep)) = history.filter(|_| !report.moved.is_empty()) {
+                let record = crate::move_history::Record {
+                    at: chrono::Utc::now().timestamp(),
+                    items: report.moved.clone(),
+                };
+                if let Err(e) = crate::move_history::add(&dir, record, keep) {
+                    eprintln!("noirview: move history not kept: {e:#}");
+                }
+            }
             let _ = tx.send(Event::Moved(report));
         });
+    }
+    fn open_move_history(&mut self) {
+        self.move_history = Some(
+            self.tag_queue_dir
+                .as_deref()
+                .map(crate::move_history::read)
+                .unwrap_or_default(),
+        );
+    }
+    /// The moves made, newest first: from where, to where, and each image's
+    /// name before and after; the folders open from here.
+    fn move_history_window(&mut self, ctx: &egui::Context) {
+        let Some(records) = self.move_history.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut go = None;
+        egui::Window::new("Move history")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(680., 480.))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let keep = self.lib.settings.move_history_keep;
+                if records.is_empty() {
+                    ui.label(if keep == 0 {
+                        "Moves are not kept (Settings → Move & delete → Move history)."
+                    } else {
+                        "No moves kept yet."
+                    });
+                    return;
+                }
+                ui.label(format!(
+                    "The newest moves, of at most {keep} images in all (Settings → Move & delete)."
+                ));
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        for (i, r) in records.iter().enumerate().rev() {
+                            let when = chrono::DateTime::from_timestamp(r.at, 0)
+                                .map(|t| {
+                                    t.with_timezone(&chrono::Local)
+                                        .format("%-d.%-m.%Y %H:%M:%S")
+                                        .to_string()
+                                })
+                                .unwrap_or_default();
+                            let (from, to) = r.folders();
+                            let dest = to
+                                .first()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            egui::CollapsingHeader::new(format!(
+                                "{when} · {} image(s) → {dest}",
+                                r.items.len()
+                            ))
+                            .id_salt(("move_record", i, r.at))
+                            .default_open(i + 1 == records.len())
+                            .show(ui, |ui| {
+                                for (label, folders) in [("From", &from), ("To", &to)] {
+                                    for folder in folders {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{label}: {}", folder.display()));
+                                            let first = r
+                                                .items
+                                                .iter()
+                                                .map(|(a, b)| if label == "From" { a } else { b })
+                                                .find(|p| p.parent() == Some(folder.as_path()))
+                                                .cloned();
+                                            if ui
+                                                .small_button("Open")
+                                                .on_hover_text("Open this folder in NoirView")
+                                                .clicked()
+                                            {
+                                                go = Some((folder.clone(), first));
+                                            }
+                                            if ui.small_button("Copy path").clicked() {
+                                                ui.ctx().copy_text(folder.display().to_string());
+                                            }
+                                        });
+                                    }
+                                }
+                                const SHOWN: usize = 300;
+                                egui::Grid::new(("move_names", i, r.at)).striped(true).show(
+                                    ui,
+                                    |ui| {
+                                        let name = |p: &Path| {
+                                            p.file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                                .into_owned()
+                                        };
+                                        for (a, b) in r.items.iter().take(SHOWN) {
+                                            ui.label(name(a))
+                                                .on_hover_text(a.display().to_string());
+                                            ui.label("→");
+                                            ui.label(name(b))
+                                                .on_hover_text(b.display().to_string());
+                                            if ui
+                                                .small_button("Show")
+                                                .on_hover_text("Show the image where it is now")
+                                                .clicked()
+                                            {
+                                                if let Some(folder) = b.parent() {
+                                                    go = Some((
+                                                        folder.to_path_buf(),
+                                                        Some(b.clone()),
+                                                    ));
+                                                }
+                                            }
+                                            ui.end_row();
+                                        }
+                                    },
+                                );
+                                if r.items.len() > SHOWN {
+                                    ui.label(format!("…and {} more", r.items.len() - SHOWN));
+                                }
+                            });
+                        }
+                    });
+            });
+        if open {
+            self.move_history = Some(records);
+        }
+        if let Some((folder, image)) = go {
+            self.open_request(folder, false, image);
+        }
     }
     fn info_window(&mut self, ctx: &egui::Context) {
         if !self.info {
@@ -15183,9 +15700,12 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             && (!big || self.big_browse())
             && (!self.grid || big || s.grid_wheel_pages || self.move_grid_all())
             && !self.visible.is_empty()
-            && pos
-                .and_then(|p| ctx.layer_id_at(p))
-                .is_some_and(|layer| layer.order == egui::Order::Background);
+            && pos.and_then(|p| ctx.layer_id_at(p)).is_some_and(|layer| {
+                // Also over the floating buttons: the wheel browses there.
+                layer.order == egui::Order::Background
+                    || layer.id == Id::new("floating_move")
+                    || layer.id == Id::new(("floating_trash", self.delete_area_revision))
+            });
         // The grid's own direction, if chosen: down for the next row / page.
         let grid_pages = self.grid && !big;
         self.wheel
@@ -15421,10 +15941,12 @@ impl eframe::App for Viewer {
         self.tag_favorite_chooser(ctx);
         self.floating_delete(ctx);
         self.floating_move(ctx);
+        self.float_lock.end_frame();
         self.move_grid_frame(ctx);
         self.record_place();
         self.info_window(ctx);
         self.recent_window(ctx);
+        self.move_history_window(ctx);
         self.help_window(ctx);
         self.hover.area = HoverArea::Settings;
         self.settings_window(ctx);
@@ -16801,7 +17323,9 @@ mod tests {
         let mut w = viewer(&ctx);
         w.tag_queue_dir = Some(data.path().to_path_buf());
         w.resume_tag_queue();
-        assert_eq!(w.tag_saving, Some((0, 2)));
+        // The count goes on from the image written before.
+        assert_eq!(w.tag_saving, Some((1, 3)));
+        assert!(w.tag_done() >= 1);
         assert!(w
             .toast
             .as_ref()
@@ -16817,6 +17341,114 @@ mod tests {
         v.cancel_tag_saving();
         finish_saving(&mut v, &ctx);
         assert!(metadata::read(&images[0]).unwrap().is_empty());
+    }
+    #[test]
+    fn the_saving_note_stays_where_it_was_put_after_a_small_first_frame() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.tag_saving = Some((0, 10));
+        v.lib.settings.save_note_pos = Some([700., 500.]);
+        let id = Id::new(("save_note", v.note_layout));
+        let mut frame = |w: f32, h: f32| {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            });
+            v.draw_save_note(&ctx);
+            let _ = ctx.end_pass();
+            ctx.memory(|m| m.area_rect(id)).unwrap().min
+        };
+        // The window starts small: the note is kept on it for that frame...
+        assert!(frame(400., 300.).x <= 400.);
+        // ...and is back in its place when the window is full size.
+        assert_eq!(frame(1600., 900.), Pos2::new(700., 500.));
+    }
+    #[test]
+    fn a_move_is_kept_in_the_move_history_with_its_folders_and_names() {
+        let ctx = egui::Context::default();
+        let data = tempfile::tempdir().unwrap();
+        let (dir, images) = tagged_images(2);
+        let dest = dir.path().join("kept");
+        std::fs::create_dir(&dest).unwrap();
+        let mut v = viewer(&ctx);
+        v.tag_queue_dir = Some(data.path().to_path_buf());
+        let items = operations::plan_names(&images, &dest, false, 4, false).unwrap();
+        v.start_move(items, Conflict::Cancel);
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.busy {
+            v.poll(&ctx);
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(v
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains(&dest.display().to_string())));
+        v.open_move_history();
+        let records = v.move_history.clone().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].items.len(), 2);
+        let (from, to) = records[0].folders();
+        assert_eq!(
+            (from, to),
+            (vec![dir.path().to_path_buf()], vec![dest.clone()])
+        );
+        assert!(records[0].items.iter().all(|(_, b)| b.exists()));
+    }
+    #[test]
+    fn a_lock_zone_holds_the_pointer_acts_on_a_left_click_and_lets_go_on_a_right() {
+        let mut lock = FloatLock::default();
+        let zone = (Pos2::new(100., 100.), 10.);
+        let none = (false, false);
+        // Outside: nothing.
+        let r = lock.step(0, zone, Some(Pos2::new(150., 100.)), none, true);
+        assert_eq!(r, (LockStep::Nothing, None));
+        // Entering holds the pointer at the zone's centre.
+        lock.step(0, zone, Some(Pos2::new(104., 100.)), none, true);
+        assert!(lock.holds(0));
+        let r = lock.step(0, zone, Some(Pos2::new(120., 90.)), none, true);
+        assert_eq!(r, (LockStep::Nothing, Some(Pos2::new(100., 100.))));
+        // A left click acts, the hold stays.
+        let r = lock.step(0, zone, Some(Pos2::new(100., 100.)), (true, false), true);
+        assert_eq!(r.0, LockStep::Act);
+        assert!(lock.holds(0));
+        // A right click lets go; still inside, it does not hold again.
+        let r = lock.step(0, zone, Some(Pos2::new(100., 100.)), (false, true), true);
+        assert_eq!(r.0, LockStep::Released);
+        lock.step(0, zone, Some(Pos2::new(101., 100.)), none, true);
+        assert!(!lock.holds(0));
+        // Out and in again: held.
+        lock.step(0, zone, Some(Pos2::new(130., 100.)), none, true);
+        lock.step(0, zone, Some(Pos2::new(100., 100.)), none, true);
+        assert!(lock.holds(0));
+        lock.end_frame();
+        // A window opening lets go.
+        let r = lock.step(0, zone, Some(Pos2::new(100., 100.)), none, false);
+        assert_eq!(r.0, LockStep::Released);
+        // The button hidden (its zone not drawn): let go after the frame.
+        let mut lock = FloatLock::default();
+        lock.step(1, zone, Some(Pos2::new(100., 100.)), none, true);
+        lock.end_frame();
+        assert!(lock.holds(1));
+        lock.end_frame();
+        assert!(!lock.holds(1));
+    }
+    #[test]
+    fn images_marked_with_the_floating_trash_button_are_deleted_together() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 10);
+        let files = v.files.clone();
+        v.toggle_delete_marking();
+        assert!(v.delete_marking && v.delete_float_single);
+        v.delete_selection.insert(files[7].clone());
+        v.delete_selection.insert(files[2].clone());
+        assert_eq!(v.delete_marked(), vec![files[2].clone(), files[7].clone()]);
+        v.request_delete(v.delete_marked());
+        assert!(matches!(&v.dialog, Some(Dialog::Delete(p)) if p.len() == 2));
+        // Marking ends: the marks go.
+        v.dialog = None;
+        v.toggle_delete_marking();
+        assert!(!v.delete_marking && v.delete_selection.is_empty());
     }
     #[test]
     fn cancelled_keyword_saves_leave_the_images_and_later_saves_go_on() {
@@ -18312,6 +18944,47 @@ mod tests {
             },
         );
         assert_eq!(v.current, Some(v.files[4].clone()));
+    }
+    #[test]
+    fn the_wheel_browses_over_the_floating_buttons_too() {
+        use egui::{Event, Modifiers, MouseWheelUnit};
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.files = (0..50).map(|n| format!("{n}.jpg").into()).collect();
+        v.current = Some(v.files[0].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.delete_float_single = true;
+        v.lib.settings.delete_pos = Some([600., 300.]);
+        let over = Pos2::new(600. + v.lib.settings.delete_size / 2. + 20., 320.);
+        let raw = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+            events,
+            ..Default::default()
+        };
+        let run = |v: &mut Viewer, events| {
+            let _ = ctx.run(raw(events), |ctx| {
+                v.central(ctx);
+                v.floating_delete(ctx);
+                v.edges(ctx);
+            });
+        };
+        for _ in 0..2 {
+            run(&mut v, vec![Event::PointerMoved(over)]);
+        }
+        assert_eq!(
+            ctx.layer_id_at(over).map(|l| l.id),
+            Some(Id::new(("floating_trash", v.delete_area_revision)))
+        );
+        run(
+            &mut v,
+            vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: Vec2::new(0., 1.),
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(v.current, Some(v.files[1].clone()));
     }
     #[test]
     fn random_and_shuffle_order_can_give_a_new_image_for_both_wheel_directions() {

@@ -771,6 +771,14 @@ pub struct Settings {
     /// Folder for the thumbnail cache; empty keeps it next to the user data.
     pub thumbnail_cache_dir: PathBuf,
     pub delete_size: f32,
+    /// Floating buttons' lock zone (option): a circle in the button that
+    /// holds the pointer; its size, place (in the button's radii from its
+    /// centre), colour and opacity.
+    pub float_lock: bool,
+    pub float_lock_size: f32,
+    pub float_lock_at: [f32; 2],
+    pub float_lock_color: [u8; 4],
+    pub float_lock_opacity: f32,
     pub delete_color: [u8; 4],
     pub delete_opacity: f32,
     pub delete_border: bool,
@@ -787,6 +795,8 @@ pub struct Settings {
     pub close_note_pos: Option<[f32; 2]>,
     pub destination: PathBuf,
     pub verified_move: bool,
+    /// Move history: the newest moves of at most this many images (0: none).
+    pub move_history_keep: usize,
     pub music: Vec<PathBuf>,
     pub music_shuffle: bool,
     pub volume: f32,
@@ -1050,9 +1060,15 @@ impl Default for Settings {
             save_note_opacity: 0.95,
             save_note_pos: None,
             close_note_pos: None,
+            float_lock: false,
+            float_lock_size: 30.,
+            float_lock_at: [0., 0.6],
+            float_lock_color: [255, 255, 255, 255],
+            float_lock_opacity: 0.3,
             delete_pos: None,
             destination: PathBuf::new(),
             verified_move: true,
+            move_history_keep: 500,
             music: vec![],
             music_shuffle: false,
             volume: 0.7,
