@@ -195,6 +195,10 @@ struct Core {
     claims: Mutex<Vec<(Vec<u8>, String, String, u32)>>,
     /// Sources whose entries are to go (images removed).
     forgets: Mutex<Vec<String>>,
+    /// Entries whose image was rewritten with the same pixels (keywords
+    /// written): (old key, new key).
+    #[allow(clippy::type_complexity)]
+    rekeys: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     /// Shares whose entries of unknown image are to go (after a full check
     /// gave every existing image's entries their image).
     unknowns: Mutex<Vec<String>>,
@@ -398,6 +402,7 @@ impl ThumbnailCache {
             claims: Mutex::new(Vec::new()),
             forgets: Mutex::new(Vec::new()),
             unknowns: Mutex::new(Vec::new()),
+            rekeys: Mutex::new(Vec::new()),
             alert_percent: AtomicU64::new(0),
             alerted: Mutex::new(HashSet::new()),
             alerts: Mutex::new(Vec::new()),
@@ -419,7 +424,8 @@ impl ThumbnailCache {
                             if !worker.pending.lock().unwrap().jobs.is_empty()
                                 || !worker.claims.lock().unwrap().is_empty()
                                 || !worker.forgets.lock().unwrap().is_empty()
-                                || !worker.unknowns.lock().unwrap().is_empty() =>
+                                || !worker.unknowns.lock().unwrap().is_empty()
+                                || !worker.rekeys.lock().unwrap().is_empty() =>
                         {
                             None
                         }
@@ -470,6 +476,15 @@ impl ThumbnailCache {
                                 for (key, ..) in &claims {
                                     claimed.remove(key);
                                 }
+                            }
+                        }
+                    }
+                    // Entries of images rewritten with the same pixels.
+                    let rekeys = std::mem::take(&mut *worker.rekeys.lock().unwrap());
+                    if !rekeys.is_empty() {
+                        if let Err(error) = worker.rekey_all(&mut connection, &rekeys) {
+                            if busy(&error) {
+                                worker.rekeys.lock().unwrap().extend(rekeys);
                             }
                         }
                     }
@@ -691,6 +706,33 @@ impl ThumbnailCache {
             source_name(&token.source),
             token.kind.cap(),
         ));
+        let _ = tx.try_send(Command::Wake);
+    }
+    /// The entries of `path` before its file is rewritten with the same
+    /// pixels (keywords written); `after_rewrite` keeps them for the new file.
+    pub fn before_rewrite(&self, path: &Path) -> Vec<Token> {
+        [Kind::Thumbnail, Kind::Preview, Kind::Proxy]
+            .into_iter()
+            .filter_map(|kind| self.token(path, kind))
+            .collect()
+    }
+    /// The entries made before a rewrite stay current for the file as it is
+    /// now, so its thumbnails and first views are not made again.
+    pub fn after_rewrite(&self, before: Vec<Token>) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let moves: Vec<_> = before
+            .into_iter()
+            .filter_map(|old| {
+                let new = self.token(&old.source, old.kind)?;
+                (new.key != old.key).then_some((old.key, new.key))
+            })
+            .collect();
+        if moves.is_empty() {
+            return;
+        }
+        self.core.rekeys.lock().unwrap().extend(moves);
         let _ = tx.try_send(Command::Wake);
     }
     /// Drops every entry made from `path` (the image was removed).
@@ -1351,6 +1393,28 @@ impl Core {
         Ok(Some((old, pool.to_string(), size.max(0) as u64)))
     }
     /// Deletes the entries of these sources (removed images).
+    fn rekey_all(
+        &self,
+        connection: &mut Option<Connection>,
+        moves: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<()> {
+        let c = self.writer(connection)?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (old, new) in moves {
+            tx.execute(
+                "UPDATE OR IGNORE thumbnails SET key=?2 WHERE key=?1",
+                params![old, new],
+            )?;
+        }
+        tx.commit()?;
+        let mut claimed = self.claimed.lock().unwrap();
+        for (old, new) in moves {
+            if claimed.remove(old) {
+                claimed.insert(new.clone());
+            }
+        }
+        Ok(())
+    }
     fn forget_all(
         &self,
         connection: &mut Option<Connection>,
@@ -1637,6 +1701,32 @@ mod tests {
             .unwrap();
         let s = cache.stats();
         assert_eq!((s.bytes, s.entries), (bytes as u64, entries as u64));
+    }
+    #[test]
+    fn entries_stay_current_when_only_the_keywords_of_their_image_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = source(dir.path(), "tagged");
+        let other = source(dir.path(), "changed");
+        let cache = ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64);
+        for p in [&path, &other] {
+            cache.store(
+                cache.token(p, Kind::Thumbnail).unwrap(),
+                &pixels(),
+                [80, 120],
+            );
+        }
+        cache.flush();
+        // Keywords written: the file's size and time change, its pixels not.
+        let before = cache.before_rewrite(&path);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&path, b"source pixels and keywords").unwrap();
+        cache.after_rewrite(before);
+        // Changed some other way: made again.
+        fs::write(&other, b"other pixels, longer").unwrap();
+        cache.flush();
+        assert!(cache.contains(&cache.token(&path, Kind::Thumbnail).unwrap()));
+        assert!(!cache.contains(&cache.token(&other, Kind::Thumbnail).unwrap()));
+        assert_eq!(cache.stats().entries, 2);
     }
     #[test]
     fn kept_totals_match_the_table_after_inserts_replacements_evictions_and_reopen() {

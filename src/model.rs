@@ -779,6 +779,12 @@ pub struct Settings {
     pub close_angle: f32,
     pub close_size: f32,
     pub delete_pos: Option<[f32; 2]>,
+    /// The keyword-saving note and the closing notice: text size, opacity
+    /// and where each was moved (None: the default place).
+    pub save_note_size: f32,
+    pub save_note_opacity: f32,
+    pub save_note_pos: Option<[f32; 2]>,
+    pub close_note_pos: Option<[f32; 2]>,
     pub destination: PathBuf,
     pub verified_move: bool,
     pub music: Vec<PathBuf>,
@@ -1040,6 +1046,10 @@ impl Default for Settings {
             delete_border_color: [255, 150, 160, 255],
             close_angle: 45.,
             close_size: 26.,
+            save_note_size: 14.,
+            save_note_opacity: 0.95,
+            save_note_pos: None,
+            close_note_pos: None,
             delete_pos: None,
             destination: PathBuf::new(),
             verified_move: true,
@@ -1369,6 +1379,15 @@ pub struct Library {
     pub last_backup_slot: Option<String>,
     /// The last move to the Recycle Bin (Restore deleted).
     pub last_deletion: Option<Deletion>,
+    /// The Shuffle round of the folder open when NoirView was closed: the
+    /// images already shown, so the round goes on after a restart.
+    pub last_round: Option<LastRound>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastRound {
+    pub folder: PathBuf,
+    pub seen: Vec<PathBuf>,
 }
 /// A profile: a name and the display and interaction settings it sets
 /// (settings by their saved names; those not in it stay as they are).
@@ -1573,6 +1592,7 @@ impl Library {
             last_grid: self.last_grid,
             last_backup_slot: self.last_backup_slot.clone(),
             last_deletion: self.last_deletion.clone(),
+            last_round: self.last_round.clone(),
         }
     }
 }

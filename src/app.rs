@@ -14,9 +14,14 @@ use crate::{
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, Id, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 const GREEN: Color32 = Color32::from_rgb(110, 224, 176);
@@ -247,6 +252,8 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "watch_pace",
         "watch_use_journal",
         "usn_autostart",
+        "save_note_size",
+        "save_note_opacity",
     ],
     &[
         "loading_mode",
@@ -309,10 +316,88 @@ const TAG_YELLOW: Color32 = Color32::from_rgb(245, 202, 83);
 const MUTED: Color32 = Color32::from_rgb(130, 142, 156);
 /// One keyword save: its images and the words, added or (from the keyword
 /// editor) replacing the image's own.
+#[derive(Serialize, Deserialize)]
 struct TagJob {
     entries: Vec<(PathBuf, BTreeSet<String>)>,
     replacing: bool,
+    /// Skipped when the saving was cancelled after it was queued.
+    #[serde(skip)]
+    epoch: u64,
+    /// The thumbnail caches whose entries of each image stay current.
+    #[serde(skip)]
+    caches: Vec<Arc<crate::thumbnail_cache::ThumbnailCache>>,
 }
+#[derive(Clone, Copy)]
+enum NoteIcon {
+    Pause,
+    Play,
+    Stop,
+    Cross,
+}
+/// A small round button with a drawn sign, sized to a note's text.
+fn note_button(ui: &mut egui::Ui, size: f32, icon: NoteIcon) -> egui::Response {
+    let side = size * 1.5;
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    let visuals = ui.style().interact(&response);
+    let p = ui.painter();
+    p.circle_filled(rect.center(), side / 2., visuals.bg_fill);
+    let c = rect.center();
+    let u = size * 0.32;
+    let color = visuals.fg_stroke.color;
+    match icon {
+        NoteIcon::Pause => {
+            for x in [-0.6, 0.6] {
+                p.rect_filled(
+                    Rect::from_center_size(c + Vec2::new(x * u, 0.), Vec2::new(u * 0.55, u * 2.)),
+                    1.,
+                    color,
+                );
+            }
+        }
+        NoteIcon::Play => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    c + Vec2::new(-0.7 * u, -u),
+                    c + Vec2::new(1.0 * u, 0.),
+                    c + Vec2::new(-0.7 * u, u),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        NoteIcon::Stop => {
+            p.rect_filled(Rect::from_center_size(c, Vec2::splat(u * 1.7)), 2., color);
+        }
+        NoteIcon::Cross => {
+            let s = Stroke::new((size * 0.12).max(1.5), color);
+            p.line_segment([c + Vec2::new(-u, -u), c + Vec2::new(u, u)], s);
+            p.line_segment([c + Vec2::new(-u, u), c + Vec2::new(u, -u)], s);
+        }
+    }
+    response
+}
+/// Shared with the keyword writer: pause, cancel, and where it is.
+#[derive(Default)]
+struct TagControl {
+    paused: AtomicBool,
+    /// Jobs queued before this were cancelled.
+    cancel: AtomicU64,
+    /// A file is being written (it is never cut short).
+    writing: AtomicBool,
+    /// Images written or skipped, ever.
+    processed: AtomicU64,
+}
+impl TagControl {
+    /// Paused between two files: NoirView can close at once, and the rest
+    /// is saved when it next starts.
+    fn idle(&self) -> bool {
+        self.paused.load(Ordering::SeqCst) && !self.writing.load(Ordering::SeqCst)
+    }
+}
+/// The queued keyword saves, kept on disk while they are written so that
+/// saves paused, cut off or left when NoirView closed go on at the next start.
+const TAG_QUEUE_FILE: &str = "keyword-queue.jsonl";
+const TAG_QUEUE_DONE: &str = "keyword-queue.done";
 #[derive(Clone)]
 struct EventSender {
     tx: Sender<Event>,
@@ -356,8 +441,10 @@ enum Event {
     WatchOwner(Option<std::fs::File>),
     RestoreChoice(PathBuf),
     Tagged(Vec<(PathBuf, Result<BTreeSet<String>, String>)>),
-    /// Keywords written to this many images of the save being written.
-    TagProgress(usize),
+    /// Images of a cancelled save, left as they were.
+    TagSkipped(Vec<PathBuf>),
+    /// More keywords written (the count is in `TagControl`).
+    TagProgress,
     KeywordsRead {
         request: u64,
         path: PathBuf,
@@ -2121,6 +2208,21 @@ pub struct Viewer {
     tag_jobs: Option<std::sync::mpsc::Sender<TagJob>>,
     /// Closing waits for the queued saves.
     close_when_saved: bool,
+    /// The closing notice was put away (closing still waits).
+    close_notice_hidden: bool,
+    /// The keyword saving note shown without a save, to place it.
+    save_note_preview: bool,
+    /// Bumped when the notes go back to their default places.
+    note_layout: u32,
+    tag_control: Arc<TagControl>,
+    /// Images ever queued, and how many of them were queued before the
+    /// saves now under way.
+    tag_enqueued: u64,
+    tag_queue_start: u64,
+    /// The data folder's queue files (none: not kept).
+    tag_queue_dir: Option<PathBuf>,
+    /// The count last written to the queue's done file, and when.
+    tag_queue_saved: (usize, Instant),
     /// When background caching was last seen paused (the note stays a while,
     /// so short pauses do not make it blink).
     pregen_paused_at: Option<Instant>,
@@ -2492,6 +2594,14 @@ impl Viewer {
             tag_pending: HashMap::new(),
             tag_jobs: None,
             close_when_saved: false,
+            close_notice_hidden: false,
+            save_note_preview: false,
+            note_layout: 0,
+            tag_control: Arc::default(),
+            tag_enqueued: 0,
+            tag_queue_start: 0,
+            tag_queue_dir: None,
+            tag_queue_saved: (0, Instant::now()),
             pregen_paused_at: None,
             last_index: None,
             loading: false,
@@ -2664,6 +2774,12 @@ impl Viewer {
                 self.tag_picker = crate::tags::TagPicker::default();
                 self.filter_picker = crate::tags::TagPicker::all();
                 self.persist_allowed = true;
+                // Keyword saves left unwritten last time go on.
+                self.tag_queue_dir = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.path.parent())
+                    .map(Path::to_path_buf);
             }
             Err(error) => {
                 self.persist_allowed = false;
@@ -2714,6 +2830,9 @@ impl Viewer {
             }
             _ => None,
         };
+        // Keyword saves left unwritten last time go on (with the thumbnail
+        // caches now open, so their entries stay current).
+        self.resume_tag_queue();
         if let Some(path) = self.initial_cli.take() {
             self.open(path);
         } else if let Some((folder, image)) = last {
@@ -2909,9 +3028,24 @@ impl Viewer {
             path
         };
         self.loading = true;
+        // The round of the folder open at the last close goes on (once).
+        let last_round = self
+            .lib
+            .last_round
+            .take()
+            .filter(|r| {
+                r.folder == folder && self.lib.settings.order == crate::model::Order::Shuffle
+            })
+            .map(|r| FolderPlace {
+                image: preferred.clone().unwrap_or_default(),
+                index: 0,
+                order: crate::model::Order::Shuffle,
+                seen: r.seen,
+            });
         self.restore_place = self
             .favorite_place(&folder)
             .cloned()
+            .or(last_round)
             .map(|place| (place, preferred.is_some()));
         self.place_recorded = None;
         self.identity_token = self.identity_token.wrapping_add(1);
@@ -3661,32 +3795,32 @@ impl Viewer {
                         Err(message) => self.dialog = Some(Dialog::Error(message)),
                     }
                 }
-                Event::TagProgress(written) => {
+                Event::TagProgress => {
                     if let Some((done, _)) = &mut self.tag_saving {
-                        *done = self.tag_completed + written;
+                        *done = self
+                            .tag_control
+                            .processed
+                            .load(Ordering::SeqCst)
+                            .saturating_sub(self.tag_queue_start)
+                            as usize;
                     }
                 }
+                Event::TagSkipped(paths) => {
+                    let n = paths.len();
+                    for p in &paths {
+                        self.release_tag_path(p);
+                    }
+                    self.tag_job_done(n);
+                    self.notify(format!(
+                        "Keyword saving cancelled: {n} image(s) left as they were"
+                    ));
+                }
                 Event::Tagged(results) => {
-                    self.tag_completed += results.len();
-                    self.tag_saving = match self.tag_saving {
-                        Some((_, total)) if self.tag_completed < total => {
-                            Some((self.tag_completed, total))
-                        }
-                        _ => {
-                            self.tag_completed = 0;
-                            None
-                        }
-                    };
+                    self.tag_job_done(results.len());
                     let mut count = 0;
                     let mut errors = vec![];
                     for (p, r) in results {
-                        self.folders.finish_write(&p);
-                        if let Some(n) = self.tag_pending.get_mut(&p) {
-                            *n -= 1;
-                            if *n == 0 {
-                                self.tag_pending.remove(&p);
-                            }
-                        }
+                        self.release_tag_path(&p);
                         match r {
                             Ok(tags) => {
                                 self.lib.learn_tags(&tags);
@@ -3919,19 +4053,29 @@ impl Viewer {
     /// A close request: waits for work that must not be cut short, and
     /// closes by itself once the keywords queued are saved.
     fn handle_close(&mut self, ctx: &egui::Context) {
-        if self.close_when_saved && self.tag_saving.is_none() {
+        self.keep_tag_progress(false);
+        // Saved, or paused between two files (the rest goes on at the next
+        // start): the close asked for goes ahead.
+        if self.close_when_saved && (self.tag_saving.is_none() || self.tag_control.idle()) {
             self.close_when_saved = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if self.close_when_saved {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_allowed {
+            if self.tag_saving.is_some() && self.tag_control.idle() {
+                // Exactly where the paused saves go on next time.
+                self.keep_tag_progress(true);
+            }
             if self.busy || self.backup_busy || self.closing {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.notify("Wait for the current operation to finish before closing");
-            } else if self.tag_saving.is_some() {
-                // A file is never left half written: closing follows the saves.
+            } else if self.tag_saving.is_some() && !self.tag_control.idle() {
+                // A file is never left half written: closing follows the
+                // saves, or a pause.
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_when_saved = true;
-                self.notify("NoirView closes when the keywords are saved");
+                self.close_notice_hidden = false;
             } else if self.lib.settings.backup_exit && self.persist_allowed && self.writer.is_some()
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -3951,41 +4095,376 @@ impl Viewer {
     /// The keyword writer, started on first use.
     fn tag_writer(&mut self) -> &std::sync::mpsc::Sender<TagJob> {
         let tx = self.tx.clone();
+        let control = self.tag_control.clone();
         self.tag_jobs.get_or_insert_with(|| {
             let (jobs, rx) = std::sync::mpsc::channel::<TagJob>();
             std::thread::spawn(move || {
                 for job in rx {
                     let mut reported = Instant::now();
-                    let replacing = job.replacing;
-                    let results = job
-                        .entries
-                        .into_iter()
-                        .enumerate()
-                        .map(|(at, (p, tags))| {
-                            if reported.elapsed() >= Duration::from_millis(100) {
-                                reported = Instant::now();
-                                let _ = tx.send(Event::TagProgress(at));
+                    let (mut results, mut skipped) = (vec![], vec![]);
+                    let cancelled = || control.cancel.load(Ordering::SeqCst) > job.epoch;
+                    for (p, tags) in job.entries {
+                        // Marked as writing before pause is looked at, so a
+                        // close never finds it idle just as a write begins.
+                        loop {
+                            control.writing.store(true, Ordering::SeqCst);
+                            if cancelled() || !control.paused.load(Ordering::SeqCst) {
+                                break;
                             }
-                            let r = (|| -> anyhow::Result<_> {
-                                let tags = if replacing {
-                                    tags
-                                } else {
-                                    let mut current = metadata::read(&p)?;
-                                    current.extend(tags);
-                                    current
-                                };
-                                metadata::write(&p, &tags)?;
-                                Ok(tags)
-                            })()
-                            .map_err(|e| format!("{}: {e:#}", p.display()));
-                            (p, r)
-                        })
-                        .collect();
-                    let _ = tx.send(Event::Tagged(results));
+                            control.writing.store(false, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        if cancelled() {
+                            control.processed.fetch_add(1, Ordering::SeqCst);
+                            control.writing.store(false, Ordering::SeqCst);
+                            skipped.push(p);
+                            continue;
+                        }
+                        let r = (|| -> anyhow::Result<_> {
+                            let tags = if job.replacing {
+                                tags
+                            } else {
+                                let mut current = metadata::read(&p)?;
+                                current.extend(tags);
+                                current
+                            };
+                            let kept: Vec<_> =
+                                job.caches.iter().map(|c| c.before_rewrite(&p)).collect();
+                            metadata::write(&p, &tags)?;
+                            // Only the keywords changed: the thumbnails and
+                            // first views made of it stay.
+                            for (cache, before) in job.caches.iter().zip(kept) {
+                                cache.after_rewrite(before);
+                            }
+                            Ok(tags)
+                        })()
+                        .map_err(|e| format!("{}: {e:#}", p.display()));
+                        control.processed.fetch_add(1, Ordering::SeqCst);
+                        control.writing.store(false, Ordering::SeqCst);
+                        results.push((p, r));
+                        if reported.elapsed() >= Duration::from_millis(100) {
+                            reported = Instant::now();
+                            let _ = tx.send(Event::TagProgress);
+                        }
+                    }
+                    if !results.is_empty() {
+                        let _ = tx.send(Event::Tagged(results));
+                    }
+                    if !skipped.is_empty() {
+                        let _ = tx.send(Event::TagSkipped(skipped));
+                    }
                 }
             });
             jobs
         })
+    }
+    /// A path of a save written or skipped: its folder may read it again.
+    fn release_tag_path(&mut self, p: &Path) {
+        self.folders.finish_write(p);
+        if let Some(n) = self.tag_pending.get_mut(p) {
+            *n -= 1;
+            if *n == 0 {
+                self.tag_pending.remove(p);
+            }
+        }
+    }
+    /// `n` more images of the queued saves are done; the last one ends the
+    /// saving (and its files on disk).
+    fn tag_job_done(&mut self, n: usize) {
+        self.tag_completed += n;
+        self.tag_saving = match self.tag_saving {
+            Some((_, total)) if self.tag_completed < total => Some((self.tag_completed, total)),
+            _ => {
+                self.tag_completed = 0;
+                self.tag_control.paused.store(false, Ordering::SeqCst);
+                self.close_notice_hidden = false;
+                self.clear_tag_queue();
+                None
+            }
+        };
+    }
+    /// Images of the queued saves done so far.
+    fn tag_done(&self) -> usize {
+        let total = self.tag_saving.map_or(0, |(_, total)| total);
+        (self.tag_control.processed.load(Ordering::SeqCst))
+            .saturating_sub(self.tag_queue_start)
+            .min(total as u64) as usize
+    }
+    /// Queues a keyword save after those under way; `keep`: on disk too.
+    fn queue_tag_job(
+        &mut self,
+        entries: Vec<(PathBuf, BTreeSet<String>)>,
+        replacing: bool,
+        keep: bool,
+    ) {
+        for (path, _) in &entries {
+            self.folders.begin_write(path);
+            *self.tag_pending.entry(path.clone()).or_default() += 1;
+        }
+        self.tag_saving = Some(match self.tag_saving {
+            Some((done, total)) => (done, total + entries.len()),
+            None => {
+                self.tag_completed = 0;
+                self.tag_queue_start = self.tag_enqueued;
+                (0, entries.len())
+            }
+        });
+        self.tag_enqueued += entries.len() as u64;
+        let job = TagJob {
+            entries,
+            replacing,
+            epoch: self.tag_control.cancel.load(Ordering::SeqCst),
+            caches: vec![
+                self.images.disk_cache.clone(),
+                self.images.proxy_cache.clone(),
+            ],
+        };
+        if keep {
+            self.append_tag_queue(&job);
+        }
+        if self.tag_writer().send(job).is_err() {
+            self.notify("Keywords could not be saved: the keyword writer stopped");
+        }
+    }
+    fn append_tag_queue(&mut self, job: &TagJob) {
+        let Some(dir) = &self.tag_queue_dir else {
+            return;
+        };
+        let Ok(mut line) = serde_json::to_string(job) else {
+            return;
+        };
+        line.push('\n');
+        use std::io::Write as _;
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(TAG_QUEUE_FILE))
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        if let Err(e) = written {
+            self.log_line(&format!("Keyword queue not kept on disk: {e}"));
+        }
+    }
+    /// Writes how far the queued saves are (`now`: at once, else at most once
+    /// a second), so a restart skips what was already written.
+    fn keep_tag_progress(&mut self, now: bool) {
+        let Some(dir) = &self.tag_queue_dir else {
+            return;
+        };
+        if self.tag_saving.is_none() {
+            return;
+        }
+        let done = self.tag_done();
+        if done == self.tag_queue_saved.0
+            || (!now && self.tag_queue_saved.1.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        let _ = std::fs::write(dir.join(TAG_QUEUE_DONE), done.to_string());
+        self.tag_queue_saved = (done, Instant::now());
+    }
+    fn clear_tag_queue(&mut self) {
+        self.tag_queue_saved = (0, Instant::now());
+        if let Some(dir) = &self.tag_queue_dir {
+            let _ = std::fs::remove_file(dir.join(TAG_QUEUE_FILE));
+            let _ = std::fs::remove_file(dir.join(TAG_QUEUE_DONE));
+        }
+    }
+    /// Saves left unwritten when NoirView last closed (paused, or cut off)
+    /// go on.
+    fn resume_tag_queue(&mut self) {
+        let Some(dir) = self.tag_queue_dir.clone() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(dir.join(TAG_QUEUE_FILE)) else {
+            return;
+        };
+        let mut skip: usize = std::fs::read_to_string(dir.join(TAG_QUEUE_DONE))
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0);
+        let mut jobs = vec![];
+        // A line cut off by a power failure ends the list.
+        for line in text.lines() {
+            let Ok(mut job) = serde_json::from_str::<TagJob>(line) else {
+                break;
+            };
+            let gone = skip.min(job.entries.len());
+            job.entries.drain(..gone);
+            skip -= gone;
+            if !job.entries.is_empty() {
+                jobs.push(job);
+            }
+        }
+        self.clear_tag_queue();
+        let n: usize = jobs.iter().map(|j| j.entries.len()).sum();
+        if n == 0 {
+            return;
+        }
+        for job in jobs {
+            self.queue_tag_job(job.entries, job.replacing, true);
+        }
+        self.notify(format!(
+            "Saving the keywords left unsaved last time ({n} image(s))"
+        ));
+    }
+    fn pause_tag_saving(&mut self, pause: bool) {
+        self.tag_control.paused.store(pause, Ordering::SeqCst);
+        if pause {
+            self.keep_tag_progress(true);
+        }
+    }
+    fn cancel_tag_saving(&mut self) {
+        self.tag_control.cancel.fetch_add(1, Ordering::SeqCst);
+        self.tag_control.paused.store(false, Ordering::SeqCst);
+        self.close_when_saved = false;
+    }
+    /// The keyword-saving note's text (None: nothing being saved).
+    fn save_note_text(&self) -> Option<String> {
+        let (_, total) = self.tag_saving?;
+        let done = self.tag_done();
+        Some(if self.tag_control.paused.load(Ordering::SeqCst) {
+            format!("Keyword saving paused {done} / {total}")
+        } else {
+            format!("Saving keywords {done} / {total}…")
+        })
+    }
+    /// While keywords are saved: a note that can be moved (where it is
+    /// kept), with pause and cancel buttons.
+    fn draw_save_note(&mut self, ctx: &egui::Context) {
+        let preview = self.save_note_preview && self.settings;
+        let Some(text) = self
+            .save_note_text()
+            .or_else(|| preview.then(|| "Saving keywords 0 / 0…".to_owned()))
+        else {
+            return;
+        };
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let s = &self.lib.settings;
+        let size = s.save_note_size.clamp(8., 48.);
+        let opacity = s.save_note_opacity.clamp(0.1, 1.);
+        // Above the bottom bar's buttons at first.
+        let start = s
+            .save_note_pos
+            .map(|v| Pos2::new(v[0], v[1]))
+            .unwrap_or_else(|| {
+                Pos2::new(
+                    ctx.screen_rect().left() + 20.,
+                    ctx.screen_rect().bottom() - 140. - size * 2.,
+                )
+            });
+        let paused = self.tag_control.paused.load(Ordering::SeqCst);
+        let (mut pause, mut cancel) = (false, false);
+        let area = egui::Area::new(Id::new(("save_note", self.note_layout)))
+            .default_pos(start)
+            .movable(true)
+            .constrain(true)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let fill = ui.visuals().window_fill;
+                egui::Frame::popup(ui.style())
+                    .fill(fill.gamma_multiply(opacity))
+                    .multiply_with_opacity(opacity)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if !paused {
+                                ui.add(egui::Spinner::new().size(size));
+                            }
+                            ui.label(RichText::new(text).size(size));
+                            let hint = if paused {
+                                "Go on saving keywords"
+                            } else {
+                                "Pause saving keywords: NoirView can then be closed at once, and the rest is saved when it next starts"
+                            };
+                            let icon = if paused { NoteIcon::Play } else { NoteIcon::Pause };
+                            pause = note_button(ui, size, icon).on_hover_text(hint).clicked();
+                            cancel = note_button(ui, size, NoteIcon::Stop)
+                                .on_hover_text("Cancel saving: the images not saved yet keep their keywords as they are")
+                                .clicked();
+                        });
+                    });
+            });
+        if self.tag_saving.is_some() {
+            if pause {
+                self.pause_tag_saving(!paused);
+            }
+            if cancel {
+                self.cancel_tag_saving();
+            }
+        }
+        let p = area.response.rect.min;
+        if area.response.drag_stopped() && self.lib.settings.save_note_pos != Some([p.x, p.y]) {
+            self.lib.settings.save_note_pos = Some([p.x, p.y]);
+            self.dirty = true;
+        }
+    }
+    /// Closing waits for the keywords: a notice (it can be moved or put
+    /// away), with Close now (pauses; the rest is saved at the next start).
+    fn draw_close_notice(&mut self, ctx: &egui::Context) {
+        if !self.close_when_saved || self.close_notice_hidden {
+            return;
+        }
+        let Some((_, total)) = self.tag_saving else {
+            return;
+        };
+        let done = self.tag_done();
+        let s = &self.lib.settings;
+        let size = s.save_note_size.clamp(8., 48.);
+        let opacity = s.save_note_opacity.clamp(0.1, 1.);
+        let screen = ctx.screen_rect();
+        let start = s
+            .close_note_pos
+            .map(|v| Pos2::new(v[0], v[1]))
+            .unwrap_or_else(|| screen.center() - Vec2::new(size * 14., size * 3.));
+        let (mut now, mut keep_open, mut hide) = (false, false, false);
+        let area = egui::Area::new(Id::new(("close_notice", self.note_layout)))
+            .default_pos(start)
+            .movable(true)
+            .constrain(true)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let fill = ui.visuals().window_fill;
+                egui::Frame::popup(ui.style())
+                    .fill(fill.gamma_multiply(opacity))
+                    .multiply_with_opacity(opacity)
+                    .inner_margin(size * 0.8)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("NoirView closes when the keywords are saved")
+                                    .size(size * 1.15)
+                                    .strong(),
+                            );
+                            hide = note_button(ui, size, NoteIcon::Cross)
+                                .on_hover_text("Put this notice away (NoirView still closes when the keywords are saved)")
+                                .clicked();
+                        });
+                        ui.label(RichText::new(format!("{done} / {total} images saved")).size(size));
+                        ui.add_space(size * 0.4);
+                        ui.horizontal(|ui| {
+                            now = ui
+                                .button(RichText::new("Close now").size(size))
+                                .on_hover_text("Pauses after the image being written; the rest is saved when NoirView next starts")
+                                .clicked();
+                            keep_open = ui
+                                .button(RichText::new("Keep NoirView open").size(size))
+                                .clicked();
+                        });
+                    });
+            });
+        if now {
+            self.pause_tag_saving(true);
+        }
+        if keep_open {
+            self.close_when_saved = false;
+        }
+        if hide {
+            self.close_notice_hidden = true;
+        }
+        let p = area.response.rect.min;
+        if area.response.drag_stopped() && self.lib.settings.close_note_pos != Some([p.x, p.y]) {
+            self.lib.settings.close_note_pos = Some([p.x, p.y]);
+            self.dirty = true;
+        }
     }
     /// The bottom-left note of work under way, and whether keyword reading
     /// can be stopped from it.
@@ -4008,12 +4487,10 @@ impl Viewer {
             progress("Reading folder…")
         } else if self.view_pending {
             "Updating view…".to_owned()
-        } else if let Some((done, total)) = self.tag_saving {
-            // Written images are read again by the folder's watch: part of this.
-            format!("Saving keywords {done} / {total}…")
         } else if self.busy {
             "Working…".to_owned()
-        } else if indexing.is_some() {
+        } else if indexing.is_some() && self.tag_saving.is_none() {
+            // While saving, the saved files read again: the save's own note.
             progress("Indexing keywords…")
         } else {
             return None;
@@ -4052,22 +4529,7 @@ impl Viewer {
             self.notify("Select at least one image to tag");
             return;
         }
-        for (path, _) in &entries {
-            self.folders.begin_write(path);
-            *self.tag_pending.entry(path.clone()).or_default() += 1;
-        }
-        // Queued after any save still being written.
-        self.tag_saving = Some(match self.tag_saving {
-            Some((done, total)) => (done, total + entries.len()),
-            None => {
-                self.tag_completed = 0;
-                (0, entries.len())
-            }
-        });
-        let job = TagJob { entries, replacing };
-        if self.tag_writer().send(job).is_err() {
-            self.notify("Keywords could not be saved: the keyword writer stopped");
-        }
+        self.queue_tag_job(entries, replacing, true);
         self.close_tagging();
     }
     fn request_delete(&mut self, paths: Vec<PathBuf>) {
@@ -4368,6 +4830,16 @@ impl Viewer {
             vec![]
         };
         self.nav.resume(&self.visible, &seen, &target);
+        // The "every image has been shown" count goes on with the round.
+        if !seen.is_empty() {
+            self.round_order = Some(shuffle);
+            self.round_seen = seen
+                .into_iter()
+                .filter(|p| self.visible.position_of_path(p).is_some())
+                .collect();
+            self.round_seen.insert(target.clone());
+            self.round_last = Some(target.clone());
+        }
         self.lib.last_image = Some(target.clone());
         if self.grid {
             self.grid_jump_to = Some(target.clone());
@@ -4797,6 +5269,7 @@ impl Viewer {
         if self.lib.settings.forget_deletion_on_close {
             self.lib.last_deletion = None;
         }
+        self.keep_round();
         let writer = self.writer.as_mut().unwrap();
         match writer.flush(&mut self.lib) {
             Ok(()) => {
@@ -4810,6 +5283,23 @@ impl Viewer {
         }
     }
     /// Fullscreen with Settings → Display → Fullscreen shows only the image.
+    /// The Shuffle round goes on after a restart: the images already shown
+    /// in the open folder are saved when NoirView closes.
+    fn keep_round(&mut self) {
+        self.lib.last_round = self
+            .folder
+            .clone()
+            .filter(|_| {
+                self.lib.settings.order == crate::model::Order::Shuffle
+                    && !self.loading
+                    && !self.view_pending
+            })
+            .map(|folder| crate::model::LastRound {
+                folder,
+                seen: self.nav.round_seen(),
+            })
+            .filter(|r| !r.seen.is_empty());
+    }
     fn image_only(&self) -> bool {
         self.fullscreen && self.lib.settings.fullscreen_image_only
     }
@@ -10485,6 +10975,11 @@ impl Viewer {
                 "rescan" => self.dialog = Some(Dialog::Rescan),
                 "reindex" => self.dialog = Some(Dialog::Reindex),
                 "check_index" => self.check_index(),
+                "note_places" => {
+                    self.lib.settings.save_note_pos = None;
+                    self.lib.settings.close_note_pos = None;
+                    self.note_layout += 1;
+                }
                 "usn_install" | "usn_remove" | "usn_test" => self.usn_action(action),
                 "usn_refresh" => self.usn_refresh(),
                 "show_failures" => self.dialog = Some(Dialog::Failures),
@@ -11967,6 +12462,34 @@ impl Viewer {
                     ui,
                     "JPEG: XMP + Windows Tags. PNG/WebP: embedded XMP. Other formats: image.ext.xmp sidecars.",
                 );
+                h.section(ui, "Keyword saving note");
+                h.note(ui, "While keywords are saved, a note shows how far it is, with pause and cancel buttons. Closing NoirView meanwhile shows a notice and waits for the saves (or Close now pauses them). Saves left unwritten go on when NoirView next starts. Drag either note to move it; NoirView remembers where.");
+                h.slider(
+                    ui,
+                    &mut s.save_note_size,
+                    8.0..=48.0,
+                    "Keyword saving note: text size",
+                );
+                h.slider(
+                    ui,
+                    &mut s.save_note_opacity,
+                    0.1..=1.0,
+                    "Keyword saving note: opacity",
+                );
+                h.check(
+                    ui,
+                    &mut self.save_note_preview,
+                    "Show the keyword saving note now (to place it)",
+                );
+                if h.button(
+                    ui,
+                    "Put the notes back in their places",
+                    false,
+                    s.save_note_pos.is_some() || s.close_note_pos.is_some(),
+                    false,
+                ) {
+                    actions.push("note_places");
+                }
                 if h.button(ui, "Rescan current folder…", false, !self.busy, false) {
                     actions.push("rescan");
                 }
@@ -13192,6 +13715,9 @@ impl Viewer {
             let mut before = *before;
             before.profiles = std::mem::take(&mut self.lib.settings.profiles);
             before.favorite_places = std::mem::take(&mut self.lib.settings.favorite_places);
+            // Notes moved meanwhile stay where they were put.
+            before.save_note_pos = self.lib.settings.save_note_pos;
+            before.close_note_pos = self.lib.settings.close_note_pos;
             if !before
                 .profiles
                 .iter()
@@ -14912,6 +15438,8 @@ impl eframe::App for Viewer {
         // Toolbar/page/settings actions can change demand during UI construction.
         // Publish the whole batch atomically, with foreground before prefetch.
         self.image_demand(ctx);
+        self.draw_save_note(ctx);
+        self.draw_close_notice(ctx);
         if let Some((text, stoppable)) = self.busy_status(ctx) {
             egui::Area::new(Id::new("busy"))
                 .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(20., -20.))
@@ -15862,11 +16390,13 @@ mod tests {
         );
         // Saving: its own count, not the re-reads it causes.
         v.tag_saving = Some((0, 1000));
-        v.tx.send(Event::TagProgress(250)).unwrap();
+        v.tag_control.processed.store(250, Ordering::SeqCst);
+        v.tx.send(Event::TagProgress).unwrap();
         v.poll(&ctx);
+        assert_eq!(v.busy_status(&ctx), None, "the save's own note instead");
         assert_eq!(
-            v.busy_status(&ctx),
-            Some(("Saving keywords 250 / 1000…".to_owned(), false))
+            v.save_note_text().as_deref(),
+            Some("Saving keywords 250 / 1000…")
         );
         // Queued saves count together: the first job of 600 is done, the
         // next one goes on from there.
@@ -15878,13 +16408,20 @@ mod tests {
         v.tx.send(Event::Tagged(done(600))).unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, Some((600, 1000)));
-        v.tx.send(Event::TagProgress(100)).unwrap();
+        v.tag_control.processed.store(700, Ordering::SeqCst);
+        v.tx.send(Event::TagProgress).unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, Some((700, 1000)));
+        v.pause_tag_saving(true);
+        assert_eq!(
+            v.save_note_text().as_deref(),
+            Some("Keyword saving paused 700 / 1000")
+        );
         v.tx.send(Event::Tagged(done(400))).unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, None);
         assert_eq!(v.tag_completed, 0);
+        assert!(!v.tag_control.paused.load(Ordering::SeqCst));
         // *(paused)* stays a moment after the last pause, so it does not blink.
         let now = Instant::now();
         assert!(paused_shown(Some(now - Duration::from_millis(500)), now));
@@ -16214,6 +16751,99 @@ mod tests {
         assert_eq!(v.grid_start, 30);
         assert_eq!(v.nav.history_len(), history);
     }
+    /// Polls until the queued keyword saves are written or skipped.
+    fn finish_saving(v: &mut Viewer, ctx: &egui::Context) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.tag_saving.is_some() {
+            v.poll(ctx);
+            assert!(Instant::now() < end, "keyword saving stalled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn tagged_images(n: usize) -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = (0..n)
+            .map(|i| {
+                let p = dir.path().join(format!("{i}.png"));
+                image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+                    .save(&p)
+                    .unwrap();
+                p
+            })
+            .collect();
+        (dir, paths)
+    }
+    #[test]
+    fn paused_keyword_saves_are_kept_on_disk_and_go_on_at_the_next_start() {
+        let ctx = egui::Context::default();
+        let data = tempfile::tempdir().unwrap();
+        let (_dir, images) = tagged_images(3);
+        let word = BTreeSet::from(["sky".to_string()]);
+        let entries: Vec<_> = images.iter().map(|p| (p.clone(), word.clone())).collect();
+        let mut v = viewer(&ctx);
+        v.tag_queue_dir = Some(data.path().to_path_buf());
+        v.pause_tag_saving(true);
+        v.queue_tag_job(entries, false, true);
+        assert_eq!(
+            v.save_note_text().as_deref(),
+            Some("Keyword saving paused 0 / 3")
+        );
+        // Paused before any file: NoirView may close at once.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !v.tag_control.idle() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(data.path().join(TAG_QUEUE_FILE).exists());
+        // The first image had been written before the pause.
+        std::fs::write(data.path().join(TAG_QUEUE_DONE), "1").unwrap();
+        // The next start: the rest is saved, and the queue's files go.
+        let mut w = viewer(&ctx);
+        w.tag_queue_dir = Some(data.path().to_path_buf());
+        w.resume_tag_queue();
+        assert_eq!(w.tag_saving, Some((0, 2)));
+        assert!(w
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.starts_with("Saving the keywords left unsaved")));
+        finish_saving(&mut w, &ctx);
+        assert!(metadata::read(&images[0]).unwrap().is_empty(), "skipped");
+        assert_eq!(metadata::read(&images[1]).unwrap(), word);
+        assert_eq!(metadata::read(&images[2]).unwrap(), word);
+        assert!(!data.path().join(TAG_QUEUE_FILE).exists());
+        assert!(!data.path().join(TAG_QUEUE_DONE).exists());
+        assert!(w.tag_pending.is_empty());
+        // The first window's writer, cancelled, writes nothing.
+        v.cancel_tag_saving();
+        finish_saving(&mut v, &ctx);
+        assert!(metadata::read(&images[0]).unwrap().is_empty());
+    }
+    #[test]
+    fn cancelled_keyword_saves_leave_the_images_and_later_saves_go_on() {
+        let ctx = egui::Context::default();
+        let (_dir, images) = tagged_images(3);
+        let word = BTreeSet::from(["sea".to_string()]);
+        let mut v = viewer(&ctx);
+        v.pause_tag_saving(true);
+        v.queue_tag_job(
+            images[..2]
+                .iter()
+                .map(|p| (p.clone(), word.clone()))
+                .collect(),
+            false,
+            true,
+        );
+        v.close_when_saved = true;
+        v.cancel_tag_saving();
+        assert!(!v.close_when_saved, "cancelling keeps NoirView open");
+        // Queued after the cancel: written.
+        v.queue_tag_job(vec![(images[2].clone(), word.clone())], false, true);
+        finish_saving(&mut v, &ctx);
+        assert!(metadata::read(&images[0]).unwrap().is_empty());
+        assert!(metadata::read(&images[1]).unwrap().is_empty());
+        assert_eq!(metadata::read(&images[2]).unwrap(), word);
+        assert!(v.tag_pending.is_empty());
+    }
     #[test]
     fn a_list_sorted_on_a_worker_after_a_change_keeps_the_round() {
         let ctx = egui::Context::default();
@@ -16276,11 +16906,16 @@ mod tests {
         });
         v.handle_close(&ctx);
         let _ = ctx.end_pass();
-        assert!(v.close_when_saved);
-        assert!(v
-            .toast
-            .as_ref()
-            .is_some_and(|(t, _)| t.starts_with("NoirView closes when")));
+        assert!(
+            v.close_when_saved && !v.close_notice_hidden,
+            "the notice shows"
+        );
+        // Close now pauses: with no file being written, closing goes ahead.
+        v.pause_tag_saving(true);
+        ctx.begin_pass(egui::RawInput::default());
+        v.handle_close(&ctx);
+        let _ = ctx.end_pass();
+        assert!(!v.close_when_saved);
     }
     #[test]
     fn a_new_image_under_a_freed_name_is_not_counted_as_seen() {
@@ -17023,6 +17658,61 @@ mod tests {
         v.current = Some(files[1].clone());
         v.stop_marking();
         assert!(!v.marking && v.marked.is_empty());
+    }
+    #[test]
+    fn the_shuffle_round_goes_on_after_a_restart_with_images_deleted_meanwhile() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (1..=20)
+            .map(|i| {
+                let p = dir.path().join(format!("{i:02}.jpg"));
+                std::fs::write(&p, b"x").unwrap();
+                p
+            })
+            .collect();
+        let open = |v: &mut Viewer, image: Option<PathBuf>, list: &[PathBuf]| {
+            v.lib.settings.order = crate::model::Order::Shuffle;
+            v.open_request(dir.path().to_path_buf(), false, image);
+            v.begin_open();
+            v.files_arrived(list.iter().cloned().collect());
+            finish_view(v, &ctx);
+        };
+        let mut v = viewer(&ctx);
+        open(&mut v, None, &files);
+        let mut shown = HashSet::from([v.current.clone().unwrap()]);
+        for _ in 0..11 {
+            v.navigate(true);
+            shown.insert(v.current.clone().unwrap());
+        }
+        assert_eq!(shown.len(), 12);
+        v.keep_round();
+        let last = v.current.clone().unwrap();
+        assert_eq!(v.lib.last_round.as_ref().unwrap().seen.len(), 12);
+        // Closed; one image shown and one not shown yet deleted.
+        let seen_gone = shown.iter().find(|p| **p != last).unwrap().clone();
+        let unseen_gone = files.iter().find(|p| !shown.contains(*p)).unwrap().clone();
+        let mut w = viewer(&ctx);
+        w.lib.last_round = v.lib.last_round.clone();
+        // The catalog's list first, then the folder's listing.
+        open(&mut w, Some(last.clone()), &files);
+        assert_eq!(w.current.as_ref(), Some(&last));
+        assert_eq!(w.round_seen.len(), 12, "the count goes on");
+        assert!(w.lib.last_round.is_none(), "used once");
+        let rest: Vec<_> = files
+            .iter()
+            .filter(|p| **p != seen_gone && **p != unseen_gone)
+            .cloned()
+            .collect();
+        w.files_arrived(rest.iter().cloned().collect());
+        finish_view(&mut w, &ctx);
+        assert_eq!(w.round_seen.len(), 11);
+        let mut next = HashSet::new();
+        for _ in 0..7 {
+            w.navigate(true);
+            next.insert(w.current.clone().unwrap());
+        }
+        assert_eq!(next.len(), 7, "the images not shown yet");
+        assert!(next.iter().all(|p| !shown.contains(p)));
     }
     #[test]
     fn a_favorite_folder_opens_where_browsing_left_it_per_profile() {
