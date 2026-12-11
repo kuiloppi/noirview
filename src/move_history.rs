@@ -76,6 +76,16 @@ pub fn add(dir: &Path, record: Record, keep: usize) -> Result<()> {
     Ok(())
 }
 
+/// Forgets every move kept.
+pub fn clear(dir: &Path) -> Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let path = dir.join(FILE);
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 /// Leaves the newest moves holding at most `keep` images (at least one).
 fn trim(records: &mut Vec<Record>, keep: usize) {
     let mut images = 0;
@@ -128,5 +138,10 @@ mod tests {
         add(dir.path(), record(5, 1), 0).unwrap();
         assert!(read(dir.path()).is_empty());
         assert!(!dir.path().join(FILE).exists());
+        // Clear forgets every move.
+        add(dir.path(), record(6, 2), 10).unwrap();
+        assert_eq!(read(dir.path()).len(), 1);
+        clear(dir.path()).unwrap();
+        assert!(read(dir.path()).is_empty());
     }
 }

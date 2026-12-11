@@ -6,7 +6,18 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+/// Shared with a move under way: pause and stop (between two images), and
+/// how far it is.
+#[derive(Default, Debug)]
+pub struct MoveControl {
+    pub paused: AtomicBool,
+    pub stop: AtomicBool,
+    /// Images moved or skipped so far, of `total`.
+    pub done: AtomicUsize,
+    pub total: AtomicUsize,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MoveItem {
     pub source: PathBuf,
@@ -25,6 +36,8 @@ pub struct MoveReport {
     pub skipped: usize,
     pub error: Option<String>,
     pub conflict: Vec<MoveItem>,
+    /// Images left where they were by Stop.
+    pub stopped: usize,
 }
 #[derive(Serialize, Deserialize)]
 struct Journal {
@@ -225,7 +238,18 @@ pub fn conflicts(items: &[MoveItem]) -> bool {
         .iter()
         .any(|i| i.target.exists() || crate::metadata::sidecar(&i.target).exists())
 }
-pub fn move_batch(mut items: Vec<MoveItem>, verify: bool, policy: Conflict) -> MoveReport {
+#[cfg(test)]
+pub fn move_batch(items: Vec<MoveItem>, verify: bool, policy: Conflict) -> MoveReport {
+    move_batch_with(items, verify, policy, &MoveControl::default())
+}
+/// `move_batch` that can be paused and stopped between two images.
+pub fn move_batch_with(
+    mut items: Vec<MoveItem>,
+    verify: bool,
+    policy: Conflict,
+    control: &MoveControl,
+) -> MoveReport {
+    control.total.store(items.len(), Ordering::SeqCst);
     let mut report = MoveReport::default();
     let result = (|| -> Result<()> {
         if items.is_empty() {
@@ -258,6 +282,17 @@ pub fn move_batch(mut items: Vec<MoveItem>, verify: bool, policy: Conflict) -> M
             )?;
         }
         for idx in 0..items.len() {
+            // Between two images: each is moved whole or not at all.
+            while control.paused.load(Ordering::SeqCst) && !control.stop.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            if control.stop.load(Ordering::SeqCst) {
+                report.stopped = items.len() - idx;
+                break;
+            }
+            if idx > 0 {
+                control.done.store(idx, Ordering::SeqCst);
+            }
             if items[idx].target.exists() || crate::metadata::sidecar(&items[idx].target).exists() {
                 match policy {
                     Conflict::Skip => {
@@ -337,6 +372,9 @@ pub fn move_batch(mut items: Vec<MoveItem>, verify: bool, policy: Conflict) -> M
         }
         if verify {
             fs::remove_file(journal)?;
+        }
+        if report.stopped == 0 {
+            control.done.store(items.len(), Ordering::SeqCst);
         }
         Ok(())
     })();
@@ -972,6 +1010,39 @@ mod tests {
             "the lock file goes after the move"
         );
         assert_eq!(fs::read(target).unwrap(), b"existing");
+    }
+    #[test]
+    fn a_stopped_move_leaves_the_rest_where_they_were() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, dest) = (d.path().join("a"), d.path().join("dest"));
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let files: Vec<_> = (0..3).map(|i| a.join(format!("{i}.jpg"))).collect();
+        for f in &files {
+            fs::write(f, b"x").unwrap();
+        }
+        let items = plan_with(&files, &dest, true, 3).unwrap();
+        let control = MoveControl::default();
+        control.stop.store(true, Ordering::SeqCst);
+        let report = move_batch_with(items.clone(), true, Conflict::Cancel, &control);
+        assert!(report.error.is_none(), "{:?}", report.error);
+        assert_eq!((report.moved.len(), report.stopped), (0, 3));
+        assert!(files.iter().all(|f| f.exists()));
+        // No journal is left to recover.
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        // Paused, it waits; let go, it moves them all.
+        let control = std::sync::Arc::new(MoveControl::default());
+        control.paused.store(true, Ordering::SeqCst);
+        let worker = {
+            let control = control.clone();
+            std::thread::spawn(move || move_batch_with(items, true, Conflict::Cancel, &control))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(files.iter().all(|f| f.exists()));
+        control.paused.store(false, Ordering::SeqCst);
+        let report = worker.join().unwrap();
+        assert_eq!(report.moved.len(), 3);
+        assert_eq!(control.done.load(Ordering::SeqCst), 3);
     }
     #[test]
     fn original_names_are_kept_and_collisions_get_a_number() {

@@ -200,6 +200,8 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "hover_ring",
         "delete_size",
         "delete_color",
+        "delete_marked_recolor",
+        "delete_marked_color",
         "delete_opacity",
         "delete_border",
         "delete_border_width",
@@ -334,8 +336,9 @@ struct TagJob {
     caches: Vec<Arc<crate::thumbnail_cache::ThumbnailCache>>,
 }
 /// Floating buttons' lock zones: the pointer that enters one is held there;
-/// a left click acts on the image shown, a right click lets go (the zone
-/// holds again only once the pointer has left it).
+/// a left press acts on the image shown, a right press lets go (the zone
+/// holds again only once the pointer has left it). Presses, not clicks: a
+/// click needs the mouse still, and a held pointer is always being put back.
 #[derive(Default)]
 struct FloatLock {
     /// The button (0: trash, 1: move) holding the pointer, and where.
@@ -344,6 +347,9 @@ struct FloatLock {
     wait_leave: bool,
     /// The buttons whose zone was drawn this frame.
     seen: u8,
+    /// A left press acted: the button's own click on its release is not a
+    /// second action (after a window opened and let the pointer go).
+    swallow: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum LockStep {
@@ -354,6 +360,11 @@ enum LockStep {
 impl FloatLock {
     fn holds(&self, button: u8) -> bool {
         self.held.is_some_and(|(b, _)| b == button)
+    }
+    /// Held, or the press that acted not yet released: the button's own
+    /// click does nothing.
+    fn busy(&self, button: u8) -> bool {
+        self.holds(button) || self.swallow
     }
     /// One frame of `button`'s zone (centre, radius); the step, and where the
     /// pointer is put back to when it moved off.
@@ -381,7 +392,8 @@ impl FloatLock {
                 self.wait_leave = true;
                 return (LockStep::Released, None);
             }
-            let warp = pointer.filter(|p| p.distance(at) > 0.5).map(|_| at);
+            // Off the window too (a fast move): put back.
+            let warp = pointer.is_none_or(|p| p.distance(at) > 0.5).then_some(at);
             let step = if clicks.0 {
                 LockStep::Act
             } else {
@@ -1502,8 +1514,8 @@ fn move_mark_size(painter: &egui::Painter) -> Vec2 {
         .size()
         + Vec2::new(16., 8.)
 }
-/// The mark of an image marked to move: a blue tag with a check mark.
-/// Marked for the Recycle Bin: a red label whose top-right corner is `at`.
+/// Marked for the Recycle Bin: a red label whose top-left corner is `at`
+/// (as the mark of an image marked to move).
 fn paint_delete_mark(painter: &egui::Painter, at: Pos2) {
     let galley = painter.layout_no_wrap(
         "✖ TRASH".to_owned(),
@@ -1511,7 +1523,7 @@ fn paint_delete_mark(painter: &egui::Painter, at: Pos2) {
         Color32::WHITE,
     );
     let size = galley.size() + Vec2::new(16., 8.);
-    let rect = Rect::from_min_size(Pos2::new(at.x - size.x, at.y), size);
+    let rect = Rect::from_min_size(at, size);
     painter.rect_filled(rect, 6., RED.gamma_multiply(0.9));
     painter.rect_stroke(
         rect,
@@ -1521,6 +1533,7 @@ fn paint_delete_mark(painter: &egui::Painter, at: Pos2) {
     );
     painter.galley(rect.min + Vec2::new(8., 4.), galley, Color32::WHITE);
 }
+/// The mark of an image marked to move: a blue tag with a check mark.
 fn paint_move_mark(painter: &egui::Painter, at: Pos2) {
     let galley = painter.layout_no_wrap(
         "✔ MOVE".to_owned(),
@@ -1536,6 +1549,18 @@ fn paint_move_mark(painter: &egui::Painter, at: Pos2) {
         egui::StrokeKind::Inside,
     );
     painter.galley(rect.min + Vec2::new(8., 4.), galley, Color32::WHITE);
+}
+/// A small right arrow, drawn (not every font has →).
+fn arrow_mark(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(16., 12.), Sense::hover());
+    let color = ui.visuals().text_color();
+    let stroke = Stroke::new(1.5_f32, color);
+    let (l, r, y) = (rect.left() + 2., rect.right() - 2., rect.center().y);
+    let p = ui.painter();
+    p.line_segment([Pos2::new(l, y), Pos2::new(r, y)], stroke);
+    p.line_segment([Pos2::new(r - 4., y - 4.), Pos2::new(r, y)], stroke);
+    p.line_segment([Pos2::new(r - 4., y + 4.), Pos2::new(r, y)], stroke);
+    response
 }
 /// Clickable text without a button's frame: no box on hover or when chosen,
 /// only the text's colour changes (chosen: green, hovered: bright).
@@ -2332,6 +2357,12 @@ pub struct Viewer {
     delete_marking: bool,
     /// The Move history window, with the moves read when it opened.
     move_history: Option<Vec<crate::move_history::Record>>,
+    /// A move under way: pause, stop and its progress.
+    move_control: Option<Arc<operations::MoveControl>>,
+    /// What the work under way (`busy`) is, for its note.
+    busy_what: &'static str,
+    /// The move history's Clear asks once more.
+    history_clear_ask: bool,
     /// Bumped when the notes go back to their default places.
     note_layout: u32,
     /// The note being dragged (0: saving, 1: closing): placed by the drag,
@@ -2722,6 +2753,9 @@ impl Viewer {
             close_when_saved: false,
             close_notice_hidden: false,
             save_note_preview: false,
+            history_clear_ask: false,
+            move_control: None,
+            busy_what: "Working…",
             move_history: None,
             float_lock: FloatLock::default(),
             delete_marking: false,
@@ -3997,6 +4031,7 @@ impl Viewer {
                 }
                 Event::Moved(report) => {
                     self.busy = false;
+                    self.move_control = None;
                     for (a, b) in &report.moved {
                         if let Some(mut meta) = self.lib.photos.remove(a) {
                             meta.identity = None;
@@ -4014,8 +4049,13 @@ impl Viewer {
                         .and_then(|(_, b)| b.parent())
                         .map(|p| format!(" to {}", shown_path(p)))
                         .unwrap_or_default();
+                    let stopped = if report.stopped > 0 {
+                        format!("; stopped: {} left where they were", report.stopped)
+                    } else {
+                        String::new()
+                    };
                     self.notify(format!(
-                        "Moved {} image(s){to}; skipped {}",
+                        "Moved {} image(s){to}; skipped {}{stopped}",
                         paths.len(),
                         report.skipped
                     ));
@@ -4640,8 +4680,20 @@ impl Viewer {
             progress("Reading folder…")
         } else if self.view_pending {
             "Updating view…".to_owned()
+        } else if let Some(c) = &self.move_control {
+            let (done, total) = (
+                c.done.load(Ordering::SeqCst),
+                c.total.load(Ordering::SeqCst),
+            );
+            if c.stop.load(Ordering::SeqCst) {
+                format!("Stopping the move {done} / {total}…")
+            } else if c.paused.load(Ordering::SeqCst) {
+                format!("Move paused {done} / {total}")
+            } else {
+                format!("Moving {done} / {total}…")
+            }
         } else if self.busy {
-            "Working…".to_owned()
+            self.busy_what.to_owned()
         } else if indexing.is_some() && self.tag_saving.is_none() {
             // While saving, the saved files read again: the save's own note.
             progress("Indexing keywords…")
@@ -4707,6 +4759,7 @@ impl Viewer {
             return;
         }
         self.busy = true;
+        self.busy_what = "Moving to the Recycle Bin…";
         self.deleting_since = chrono::Utc::now().timestamp();
         self.freeze_grid_page(&paths);
         let tx = self.tx.clone();
@@ -4747,6 +4800,7 @@ impl Viewer {
         let paths: Vec<PathBuf> = deletion.items.iter().map(|(p, _)| p.clone()).collect();
         let since = deletion.at;
         self.busy = true;
+        self.busy_what = "Restoring deleted images…";
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let (done, errors) = operations::restore_deleted(&paths, since);
@@ -5375,6 +5429,7 @@ impl Viewer {
         match writer.restore(&mut self.lib, path, !self.persist_allowed) {
             Ok(()) => {
                 self.busy = true;
+                self.busy_what = "Restoring the backup…";
                 self.restoring = true;
                 self.dirty = false;
                 self.folders.cancel();
@@ -5872,22 +5927,16 @@ impl Viewer {
                 Color32::WHITE,
             );
             self.image_rect = Some(rect.intersect(area));
-            // Marked for the Recycle Bin: a mark at the image's top-right corner.
-            if self.delete_marking && !self.grid && self.delete_selection.contains(&path) {
-                let corner = rect.intersect(area).right_top() + Vec2::new(-14., 14.);
-                paint_delete_mark(
-                    ui.painter(),
-                    Pos2::new(corner.x, corner.y.max(area.top() + 44.)),
-                );
-            }
-            // Marked to move: a mark at the image's top-left corner.
+            // Marks at the image's top-left corner, below the title line:
+            // to move, and below it for the Recycle Bin.
+            let corner = rect.intersect(area).left_top() + Vec2::splat(14.);
+            let mut corner = Pos2::new(corner.x, corner.y.max(area.top() + 44.));
             if self.marking && !self.grid && self.marked.contains(&path) {
-                // At the image's corner, below the title line.
-                let corner = rect.intersect(area).left_top() + Vec2::splat(14.);
-                paint_move_mark(
-                    ui.painter(),
-                    Pos2::new(corner.x, corner.y.max(area.top() + 44.)),
-                );
+                paint_move_mark(ui.painter(), corner);
+                corner.y += move_mark_size(ui.painter()).y + 6.;
+            }
+            if self.delete_marking && !self.grid && self.delete_selection.contains(&path) {
+                paint_delete_mark(ui.painter(), corner);
             }
             let response = ui.interact(
                 rect.intersect(area),
@@ -6197,10 +6246,18 @@ impl Viewer {
         let count = self.grid_count();
         // Opened from the image view: start at that image's page.
         if !self.view_pending {
-            if let Some(path) = self.grid_jump_to.take() {
+            if let Some(path) = self.grid_jump_to.clone() {
                 let ordered = self.sequential_pages();
-                if let Some(i) = self.visible.position_of_path(&path).filter(|_| ordered) {
-                    self.grid_start = i / count * count;
+                match self.visible.position_of_path(&path) {
+                    Some(i) => {
+                        if ordered {
+                            self.grid_start = i / count * count;
+                        }
+                        self.grid_jump_to = None;
+                    }
+                    // A folder still being read: the image may come later.
+                    None if self.loading || self.pending_open.is_some() => {}
+                    None => self.grid_jump_to = None,
                 }
             }
         }
@@ -9049,10 +9106,10 @@ impl Viewer {
         // 01, 02, … (as many digits as the page count, at least two).
         let digits = pages.to_string().len().max(2);
         let font = egui::TextStyle::Body.resolve(ui.style());
-        let fixed_label = |ui: &mut egui::Ui, text: String, widest: String| {
+        let fixed_label = |ui: &mut egui::Ui, text: String, widest: String, always: bool| {
             let width = ui.fonts(|f| f.layout_no_wrap(widest, font.clone(), MUTED).size().x);
             let label = egui::Label::new(RichText::new(text).color(MUTED));
-            if fixed {
+            if fixed || always {
                 ui.allocate_ui_with_layout(
                     Vec2::new(width + 2., ui.spacing().interact_size.y),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -9077,6 +9134,7 @@ impl Viewer {
                 let digits = most.to_string().len().max(2);
                 format!("Page {most:0digits$} / {most:0digits$}{suffix}")
             },
+            false,
         );
         if compact {
             if let Some((_, _, Some((took, prepared)))) = self.grid_timer {
@@ -9134,7 +9192,8 @@ impl Viewer {
                         format!("· caching {what} {} / {} (paused)", p.total, p.total),
                     )
                 };
-                fixed_label(ui, text, widest)
+                // The bar keeps its width when *(paused)* comes and goes.
+                fixed_label(ui, text, widest, true)
                     .on_hover_text("Aggressive image loading: background pass over the open folder. Pauses while you use NoirView, while the window is not active and during keyword indexing.");
             }
         }
@@ -9146,7 +9205,12 @@ impl Viewer {
             } else {
                 "· Select images to delete"
             };
-            fixed_label(ui, hint.to_owned(), "· Select images to delete".to_owned());
+            fixed_label(
+                ui,
+                hint.to_owned(),
+                "· Select images to delete".to_owned(),
+                false,
+            );
         }
     }
     /// Sort and page-order choices of the grid icon bar, above their icon.
@@ -10702,14 +10766,23 @@ impl Viewer {
             center + Vec2::new(s.float_lock_at[0], s.float_lock_at[1]) * radius,
             (s.float_lock_size / 2.).max(4.),
         );
-        let (pointer, clicks, escape, focused) = ui.ctx().input(|i| {
+        let (pointer, clicks, primary_up, escape, focused) = ui.ctx().input(|i| {
             (
                 i.pointer.hover_pos(),
-                (i.pointer.primary_clicked(), i.pointer.secondary_clicked()),
+                (
+                    i.pointer.button_pressed(egui::PointerButton::Primary),
+                    i.pointer.button_pressed(egui::PointerButton::Secondary),
+                ),
+                // Not down, nor let go this frame (that release is the
+                // click to swallow).
+                !i.pointer.primary_down() && !i.pointer.primary_released(),
                 i.key_pressed(egui::Key::Escape),
                 i.focused,
             )
         });
+        if primary_up && !clicks.0 {
+            self.float_lock.swallow = false;
+        }
         let allowed = usable && self.dialog.is_none() && !self.settings && focused && !escape;
         let (step, warp) = self.float_lock.step(button, zone, pointer, clicks, allowed);
         let c = s.float_lock_color;
@@ -10731,6 +10804,9 @@ impl Viewer {
         if let Some(at) = warp {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CursorPosition(at));
+        }
+        if step == LockStep::Act {
+            self.float_lock.swallow = true;
         }
         step == LockStep::Act
     }
@@ -10844,7 +10920,7 @@ impl Viewer {
                     Sense::click(),
                 );
                 let act = self.lock_zone(ui, 1, center, radius, usable);
-                let locked = self.float_lock.holds(1);
+                let locked = self.float_lock.busy(1);
                 let response = response.on_hover_text(match (self.marking, marked) {
                     (false, _) => "Move this image…",
                     (true, false) => "Mark this image to move",
@@ -11061,8 +11137,20 @@ impl Viewer {
                 let color = |c: [u8; 4]| {
                     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (c[3] as f32 * opacity) as u8)
                 };
-                ui.painter()
-                    .circle_filled(center, radius, color(s.delete_color));
+                // Marking (single image view): the button marks the image
+                // shown; hovering does not act (it would mark at once).
+                let single = !self.grid && self.grid_viewer.is_none();
+                let marking = self.delete_marking && single;
+                let marked = marking
+                    && targets
+                        .first()
+                        .is_some_and(|p| self.delete_selection.contains(p));
+                let fill = if marked && s.delete_marked_recolor {
+                    s.delete_marked_color
+                } else {
+                    s.delete_color
+                };
+                ui.painter().circle_filled(center, radius, color(fill));
                 if s.delete_border {
                     ui.painter().circle_stroke(
                         center,
@@ -11084,14 +11172,6 @@ impl Viewer {
                         "No image to delete"
                     })
                 };
-                // Marking (single image view): the button marks the image
-                // shown; hovering does not act (it would mark at once).
-                let single = !self.grid && self.grid_viewer.is_none();
-                let marking = self.delete_marking && single;
-                let marked = marking
-                    && targets
-                        .first()
-                        .is_some_and(|p| self.delete_selection.contains(p));
                 let response = if marking {
                     response.on_hover_text(if marked {
                         "Take the mark off (hold: stop marking)"
@@ -11106,7 +11186,7 @@ impl Viewer {
                     response
                 };
                 // Held by the lock zone: hovering never acts (a click does).
-                let response = if usable && !marking && !self.float_lock.holds(0) {
+                let response = if usable && !marking && !self.float_lock.busy(0) {
                     self.hover.watch_in(HoverArea::Trash, response, true)
                 } else {
                     response
@@ -11122,7 +11202,7 @@ impl Viewer {
                     );
                 }
                 let act = self.lock_zone(ui, 0, center, radius, usable);
-                let locked = self.float_lock.holds(0);
+                let locked = self.float_lock.busy(0);
                 let (clicked, long) = if single && !locked {
                     self.hold_click(ctx, &response, "trash_float")
                 } else {
@@ -12421,6 +12501,19 @@ impl Viewer {
                 h.section(ui, "Floating trash button");
                 h.slider(ui, &mut s.delete_size, 48.0..=260.0, "Diameter (px)");
                 color_controls(ui, h, &mut s.delete_color, "Button color");
+                h.check(
+                    ui,
+                    &mut s.delete_marked_recolor,
+                    "While marking (single image view), another colour on a marked image",
+                );
+                if s.delete_marked_recolor {
+                    color_controls(
+                        ui,
+                        h,
+                        &mut s.delete_marked_color,
+                        "Colour on a marked image",
+                    );
+                }
                 h.slider(
                     ui,
                     &mut s.delete_opacity,
@@ -14502,6 +14595,10 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             return;
         }
         self.busy = true;
+        self.busy_what = "Moving…";
+        let control = Arc::new(operations::MoveControl::default());
+        control.total.store(items.len(), Ordering::SeqCst);
+        self.move_control = Some(control.clone());
         let verify = self.lib.settings.verified_move;
         let tx = self.tx.clone();
         let history = self
@@ -14509,7 +14606,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             .clone()
             .map(|dir| (dir, self.lib.settings.move_history_keep));
         std::thread::spawn(move || {
-            let report = operations::move_batch(items, verify, policy);
+            let report = operations::move_batch_with(items, verify, policy, &control);
             // Kept, so that images moved somewhere unexpected can be found.
             if let Some((dir, keep)) = history.filter(|_| !report.moved.is_empty()) {
                 let record = crate::move_history::Record {
@@ -14539,6 +14636,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         };
         let mut open = true;
         let mut go = None;
+        let mut clear = false;
         egui::Window::new("Move history")
             .open(&mut open)
             .collapsible(false)
@@ -14555,9 +14653,26 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     });
                     return;
                 }
-                ui.label(format!(
-                    "The newest moves, of at most {keep} images in all (Settings → Move & delete)."
-                ));
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "The newest moves, of at most {keep} images in all (Settings → Move & delete)."
+                    ));
+                    if self.history_clear_ask {
+                        ui.label("Clear the whole history?");
+                        if ui.small_button("Clear").clicked() {
+                            clear = true;
+                        }
+                        if ui.small_button("Keep").clicked() {
+                            self.history_clear_ask = false;
+                        }
+                    } else if ui
+                        .small_button("Clear…")
+                        .on_hover_text("Forget every move kept (the images stay where they are)")
+                        .clicked()
+                    {
+                        self.history_clear_ask = true;
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
@@ -14572,7 +14687,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                             let (from, to) = r.folders();
                             let dest = to.first().map(|p| shown_path(p)).unwrap_or_default();
                             egui::CollapsingHeader::new(format!(
-                                "{when} · {} image(s) → {dest}",
+                                "{when} · {} image(s) to {dest}",
                                 r.items.len()
                             ))
                             .id_salt(("move_record", i, r.at))
@@ -14602,7 +14717,10 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                     }
                                 }
                                 const SHOWN: usize = 300;
-                                egui::Grid::new(("move_names", i, r.at)).striped(true).show(
+                                egui::Grid::new(("move_names", i, r.at))
+                                    .striped(true)
+                                    .min_col_width(0.)
+                                    .show(
                                     ui,
                                     |ui| {
                                         let name = |p: &Path| {
@@ -14613,7 +14731,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                         };
                                         for (a, b) in r.items.iter().take(SHOWN) {
                                             ui.label(name(a)).on_hover_text(shown_path(a));
-                                            ui.label("→");
+                                            arrow_mark(ui);
                                             ui.label(name(b)).on_hover_text(shown_path(b));
                                             if ui
                                                 .small_button("Show")
@@ -14638,10 +14756,22 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         }
                     });
             });
-        if open {
+        if clear {
+            self.history_clear_ask = false;
+            if let Some(dir) = &self.tag_queue_dir {
+                if let Err(e) = crate::move_history::clear(dir) {
+                    self.notify(format!("Move history not cleared: {e:#}"));
+                }
+            }
+            self.open_move_history();
+        } else if open {
             self.move_history = Some(records);
+        } else {
+            self.history_clear_ask = false;
         }
         if let Some((folder, image)) = go {
+            // In the grid, the page with the image.
+            self.grid_jump_to = image.clone();
             self.open_request(folder, false, image);
         }
     }
@@ -15965,8 +16095,35 @@ impl eframe::App for Viewer {
                     // On a frame of its own: readable over any image.
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spinner();
+                            let paused = self
+                                .move_control
+                                .as_ref()
+                                .is_some_and(|c| c.paused.load(Ordering::SeqCst));
+                            if paused {
+                                ui.add_space(4.);
+                            } else {
+                                ui.spinner();
+                            }
                             ui.label(text);
+                            if let Some(c) = self.move_control.clone() {
+                                // Shows the images moved meanwhile.
+                                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                                let size = ui.text_style_height(&egui::TextStyle::Body);
+                                let (icon, hint) = if paused {
+                                    (NoteIcon::Play, "Go on moving")
+                                } else {
+                                    (NoteIcon::Pause, "Pause the move (after the image being moved)")
+                                };
+                                if note_button(ui, size, icon).on_hover_text(hint).clicked() {
+                                    c.paused.store(!paused, Ordering::SeqCst);
+                                }
+                                if note_button(ui, size, NoteIcon::Stop)
+                                    .on_hover_text("Stop the move: the images not yet moved stay where they are")
+                                    .clicked()
+                                {
+                                    c.stop.store(true, Ordering::SeqCst);
+                                }
+                            }
                             if stoppable
                                 && self
                                     .hover
@@ -17391,6 +17548,45 @@ mod tests {
         assert!(records[0].items.iter().all(|(_, b)| b.exists()));
     }
     #[test]
+    fn a_move_tells_what_it_does_and_can_be_paused_and_stopped() {
+        let ctx = egui::Context::default();
+        let (dir, images) = tagged_images(2);
+        let dest = dir.path().join("kept");
+        std::fs::create_dir(&dest).unwrap();
+        let mut v = viewer(&ctx);
+        let items = operations::plan_names(&images, &dest, false, 4, false).unwrap();
+        v.start_move(items, Conflict::Cancel);
+        let c = v.move_control.clone().unwrap();
+        c.paused.store(true, Ordering::SeqCst);
+        let text = v.busy_status(&ctx).unwrap().0;
+        assert!(
+            text.starts_with("Move paused") && text.ends_with("/ 2"),
+            "{text}"
+        );
+        c.stop.store(true, Ordering::SeqCst);
+        assert!(v
+            .busy_status(&ctx)
+            .unwrap()
+            .0
+            .starts_with("Stopping the move"));
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.busy {
+            v.poll(&ctx);
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(v.move_control.is_none());
+        // Stopped between two images: each is in one place only.
+        let moved = std::fs::read_dir(&dest).unwrap().count();
+        let left = images.iter().filter(|p| p.exists()).count();
+        assert_eq!(moved + left, 2);
+        // Other work says what it is.
+        v.view_pending = false;
+        v.busy = true;
+        v.busy_what = "Moving to the Recycle Bin…";
+        assert_eq!(v.busy_status(&ctx).unwrap().0, "Moving to the Recycle Bin…");
+    }
+    #[test]
     fn a_lock_zone_holds_the_pointer_acts_on_a_left_click_and_lets_go_on_a_right() {
         let mut lock = FloatLock::default();
         let zone = (Pos2::new(100., 100.), 10.);
@@ -17402,6 +17598,9 @@ mod tests {
         lock.step(0, zone, Some(Pos2::new(104., 100.)), none, true);
         assert!(lock.holds(0));
         let r = lock.step(0, zone, Some(Pos2::new(120., 90.)), none, true);
+        assert_eq!(r, (LockStep::Nothing, Some(Pos2::new(100., 100.))));
+        // Off the window (a fast move): put back too.
+        let r = lock.step(0, zone, None, none, true);
         assert_eq!(r, (LockStep::Nothing, Some(Pos2::new(100., 100.))));
         // A left click acts, the hold stays.
         let r = lock.step(0, zone, Some(Pos2::new(100., 100.)), (true, false), true);

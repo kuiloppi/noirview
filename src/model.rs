@@ -780,6 +780,10 @@ pub struct Settings {
     pub float_lock_color: [u8; 4],
     pub float_lock_opacity: f32,
     pub delete_color: [u8; 4],
+    /// While marking for the Recycle Bin, the button's colour on a marked
+    /// image (if chosen).
+    pub delete_marked_recolor: bool,
+    pub delete_marked_color: [u8; 4],
     pub delete_opacity: f32,
     pub delete_border: bool,
     pub delete_border_width: f32,
@@ -1050,6 +1054,8 @@ impl Default for Settings {
             thumbnail_cache_dir: PathBuf::new(),
             delete_size: 100.,
             delete_color: [221, 55, 76, 255],
+            delete_marked_recolor: false,
+            delete_marked_color: [96, 98, 104, 255],
             delete_opacity: 0.92,
             delete_border: true,
             delete_border_width: 2.,
