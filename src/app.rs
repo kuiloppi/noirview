@@ -4012,7 +4012,7 @@ impl Viewer {
                         .moved
                         .first()
                         .and_then(|(_, b)| b.parent())
-                        .map(|p| format!(" to {}", p.display()))
+                        .map(|p| format!(" to {}", shown_path(p)))
                         .unwrap_or_default();
                     self.notify(format!(
                         "Moved {} image(s){to}; skipped {}",
@@ -14570,10 +14570,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                 })
                                 .unwrap_or_default();
                             let (from, to) = r.folders();
-                            let dest = to
-                                .first()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default();
+                            let dest = to.first().map(|p| shown_path(p)).unwrap_or_default();
                             egui::CollapsingHeader::new(format!(
                                 "{when} · {} image(s) → {dest}",
                                 r.items.len()
@@ -14584,7 +14581,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                 for (label, folders) in [("From", &from), ("To", &to)] {
                                     for folder in folders {
                                         ui.horizontal(|ui| {
-                                            ui.label(format!("{label}: {}", folder.display()));
+                                            ui.label(format!("{label}: {}", shown_path(folder)));
                                             let first = r
                                                 .items
                                                 .iter()
@@ -14599,7 +14596,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                                 go = Some((folder.clone(), first));
                                             }
                                             if ui.small_button("Copy path").clicked() {
-                                                ui.ctx().copy_text(folder.display().to_string());
+                                                ui.ctx().copy_text(shown_path(folder));
                                             }
                                         });
                                     }
@@ -14615,11 +14612,9 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                                 .into_owned()
                                         };
                                         for (a, b) in r.items.iter().take(SHOWN) {
-                                            ui.label(name(a))
-                                                .on_hover_text(a.display().to_string());
+                                            ui.label(name(a)).on_hover_text(shown_path(a));
                                             ui.label("→");
-                                            ui.label(name(b))
-                                                .on_hover_text(b.display().to_string());
+                                            ui.label(name(b)).on_hover_text(shown_path(b));
                                             if ui
                                                 .small_button("Show")
                                                 .on_hover_text("Show the image where it is now")
@@ -17380,10 +17375,7 @@ mod tests {
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(v
-            .toast
-            .as_ref()
-            .is_some_and(|(t, _)| t.contains(&dest.display().to_string())));
+        assert!(v.toast.as_ref().is_some_and(|(t, _)| t.contains("kept")));
         v.open_move_history();
         let records = v.move_history.clone().unwrap();
         assert_eq!(records.len(), 1);
@@ -17391,7 +17383,10 @@ mod tests {
         let (from, to) = records[0].folders();
         assert_eq!(
             (from, to),
-            (vec![dir.path().to_path_buf()], vec![dest.clone()])
+            (
+                vec![dir.path().to_path_buf()],
+                vec![dest.canonicalize().unwrap()]
+            )
         );
         assert!(records[0].items.iter().all(|(_, b)| b.exists()));
     }

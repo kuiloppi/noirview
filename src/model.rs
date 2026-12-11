@@ -1106,6 +1106,18 @@ impl Default for Settings {
         }
     }
 }
+/// `path` as shown to the user: without Windows' `\\?\` prefix (`\\?\UNC\` → `\\`),
+/// which canonical paths carry.
+pub fn shown_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    }
+}
 /// Whether `path` is `root` or inside it (on Windows case-insensitive,
 /// without the `\\?\` prefix).
 pub fn path_under(path: &Path, root: &Path) -> bool {
@@ -2740,6 +2752,12 @@ fn listing_key(path: &Path) -> std::ffi::OsString {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shown_paths_have_no_windows_verbatim_prefix() {
+        assert_eq!(shown_path(Path::new(r"\\?\C:\Pics\kept")), r"C:\Pics\kept");
+        assert_eq!(shown_path(Path::new(r"\\?\UNC\nas\pics")), r"\\nas\pics");
+        assert_eq!(shown_path(Path::new("/home/a/kept")), "/home/a/kept");
+    }
     use super::*;
     #[test]
     fn a_selection_is_a_bit_per_image_and_follows_a_new_list_by_path() {
