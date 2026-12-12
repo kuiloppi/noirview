@@ -14,7 +14,8 @@ use std::{
 pub struct MoveControl {
     pub paused: AtomicBool,
     pub stop: AtomicBool,
-    /// Images moved or skipped so far, of `total`.
+    /// Images moved or skipped so far, of `total` (going on over several
+    /// batches with the same control).
     pub done: AtomicUsize,
     pub total: AtomicUsize,
 }
@@ -38,6 +39,8 @@ pub struct MoveReport {
     pub conflict: Vec<MoveItem>,
     /// Images left where they were by Stop.
     pub stopped: usize,
+    /// Moved back (Undo in the move history).
+    pub undo: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Journal {
@@ -249,7 +252,10 @@ pub fn move_batch_with(
     policy: Conflict,
     control: &MoveControl,
 ) -> MoveReport {
-    control.total.store(items.len(), Ordering::SeqCst);
+    let base = control.done.load(Ordering::SeqCst);
+    control
+        .total
+        .fetch_max(base + items.len(), Ordering::SeqCst);
     let mut report = MoveReport::default();
     let result = (|| -> Result<()> {
         if items.is_empty() {
@@ -290,9 +296,7 @@ pub fn move_batch_with(
                 report.stopped = items.len() - idx;
                 break;
             }
-            if idx > 0 {
-                control.done.store(idx, Ordering::SeqCst);
-            }
+            control.done.store(base + idx, Ordering::SeqCst);
             if items[idx].target.exists() || crate::metadata::sidecar(&items[idx].target).exists() {
                 match policy {
                     Conflict::Skip => {
@@ -374,7 +378,7 @@ pub fn move_batch_with(
             fs::remove_file(journal)?;
         }
         if report.stopped == 0 {
-            control.done.store(items.len(), Ordering::SeqCst);
+            control.done.store(base + items.len(), Ordering::SeqCst);
         }
         Ok(())
     })();

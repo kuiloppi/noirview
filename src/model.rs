@@ -784,6 +784,9 @@ pub struct Settings {
     /// image (if chosen).
     pub delete_marked_recolor: bool,
     pub delete_marked_color: [u8; 4],
+    /// An image marked for the Recycle Bin cannot be marked (or chosen) to
+    /// move, and one marked to move cannot be marked for the Recycle Bin.
+    pub exclusive_marks: bool,
     pub delete_opacity: f32,
     pub delete_border: bool,
     pub delete_border_width: f32,
@@ -791,6 +794,26 @@ pub struct Settings {
     pub close_angle: f32,
     pub close_size: f32,
     pub delete_pos: Option<[f32; 2]>,
+    /// The trash button's small buttons: × (hide), restore deleted and the
+    /// lock, each with its opacity; the lock keeps the button in place.
+    pub delete_close_opacity: f32,
+    pub delete_undo_opacity: f32,
+    pub delete_lock_opacity: f32,
+    pub delete_pos_locked: bool,
+    /// The floating Move button's own look, as the trash button's: size,
+    /// opacity, border, its small buttons (×, restore marks, lock) and
+    /// their place round it.
+    pub move_size: f32,
+    pub move_opacity: f32,
+    pub move_border: bool,
+    pub move_border_width: f32,
+    pub move_border_color: [u8; 4],
+    pub move_close_angle: f32,
+    pub move_close_size: f32,
+    pub move_close_opacity: f32,
+    pub move_restore_opacity: f32,
+    pub move_lock_opacity: f32,
+    pub move_pos_locked: bool,
     /// The keyword-saving note and the closing notice: text size, opacity
     /// and where each was moved (None: the default place).
     pub save_note_size: f32,
@@ -1055,6 +1078,7 @@ impl Default for Settings {
             delete_size: 100.,
             delete_color: [221, 55, 76, 255],
             delete_marked_recolor: false,
+            exclusive_marks: false,
             delete_marked_color: [96, 98, 104, 255],
             delete_opacity: 0.92,
             delete_border: true,
@@ -1062,6 +1086,21 @@ impl Default for Settings {
             delete_border_color: [255, 150, 160, 255],
             close_angle: 45.,
             close_size: 26.,
+            delete_close_opacity: 0.92,
+            delete_undo_opacity: 0.92,
+            delete_lock_opacity: 0.92,
+            delete_pos_locked: false,
+            move_size: 100.,
+            move_opacity: 0.92,
+            move_border: true,
+            move_border_width: 2.,
+            move_border_color: [90, 160, 255, 255],
+            move_close_angle: 45.,
+            move_close_size: 26.,
+            move_close_opacity: 0.92,
+            move_restore_opacity: 0.92,
+            move_lock_opacity: 0.92,
+            move_pos_locked: false,
             save_note_size: 14.,
             save_note_opacity: 0.95,
             save_note_pos: None,

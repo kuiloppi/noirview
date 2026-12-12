@@ -201,6 +201,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "delete_size",
         "delete_color",
         "delete_marked_recolor",
+        "exclusive_marks",
         "delete_marked_color",
         "delete_opacity",
         "delete_border",
@@ -208,7 +209,22 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "delete_border_color",
         "close_angle",
         "close_size",
+        "delete_close_opacity",
+        "delete_undo_opacity",
+        "delete_lock_opacity",
+        "delete_pos_locked",
         "move_color",
+        "move_size",
+        "move_opacity",
+        "move_border",
+        "move_border_width",
+        "move_border_color",
+        "move_close_angle",
+        "move_close_size",
+        "move_close_opacity",
+        "move_restore_opacity",
+        "move_lock_opacity",
+        "move_pos_locked",
         "move_counter",
         "move_counter_size",
         "move_counter_gap",
@@ -1552,14 +1568,14 @@ fn paint_move_mark(painter: &egui::Painter, at: Pos2) {
 }
 /// A small right arrow, drawn (not every font has →).
 fn arrow_mark(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(16., 12.), Sense::hover());
-    let color = ui.visuals().text_color();
-    let stroke = Stroke::new(1.5_f32, color);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14., 10.), Sense::hover());
+    // Quiet: the names matter, not the arrow.
+    let stroke = Stroke::new(1.0_f32, ui.visuals().weak_text_color().gamma_multiply(0.8));
     let (l, r, y) = (rect.left() + 2., rect.right() - 2., rect.center().y);
     let p = ui.painter();
     p.line_segment([Pos2::new(l, y), Pos2::new(r, y)], stroke);
-    p.line_segment([Pos2::new(r - 4., y - 4.), Pos2::new(r, y)], stroke);
-    p.line_segment([Pos2::new(r - 4., y + 4.), Pos2::new(r, y)], stroke);
+    p.line_segment([Pos2::new(r - 3., y - 3.), Pos2::new(r, y)], stroke);
+    p.line_segment([Pos2::new(r - 3., y + 3.), Pos2::new(r, y)], stroke);
     response
 }
 /// Clickable text without a button's frame: no box on hover or when chosen,
@@ -2141,6 +2157,67 @@ fn close_center(center: Pos2, radius: f32, close_size: f32, angle: f32) -> Pos2 
     let a = angle.to_radians();
     center + Vec2::new(a.cos(), -a.sin()) * (radius + close_size / 2. + CLOSE_GAP)
 }
+/// The `k`th small button round a floating button: 0 the × (at `angle`),
+/// 1 the next one clockwise, -1 the one before it.
+fn small_center(center: Pos2, radius: f32, size: f32, angle: f32, k: f32) -> Pos2 {
+    let ring = radius + size / 2. + CLOSE_GAP;
+    let step = 2. * ((size + 4.) / (2. * ring)).clamp(0., 1.).asin();
+    close_center(center, radius, size, angle - k * step.to_degrees())
+}
+/// A small round button beside a floating button (×, restore, lock),
+/// dark, with `opacity` and a border unless `border` is none.
+fn float_small_button(
+    ui: &mut egui::Ui,
+    at: Pos2,
+    size: f32,
+    id: Id,
+    opacity: f32,
+    border: Option<Color32>,
+) -> egui::Response {
+    let r = ui.interact(
+        Rect::from_center_size(at, Vec2::splat(size)),
+        id,
+        Sense::click(),
+    );
+    let alpha = (255. * opacity.clamp(0., 1.)) as u8;
+    ui.painter().circle_filled(
+        at,
+        size / 2.,
+        Color32::from_rgba_unmultiplied(32, 37, 46, alpha),
+    );
+    if let Some(c) = border {
+        ui.painter().circle_stroke(
+            at,
+            size / 2.,
+            Stroke::new(1.0_f32, c.gamma_multiply(opacity)),
+        );
+    }
+    r
+}
+/// The lock beside a floating button: a locked button stays where it is.
+fn float_lock_button(
+    ui: &mut egui::Ui,
+    at: Pos2,
+    size: f32,
+    id: Id,
+    opacity: f32,
+    border: Option<Color32>,
+    locked: bool,
+) -> bool {
+    let r = float_small_button(ui, at, size, id, opacity, border).on_hover_text(if locked {
+        "Unlock: the button can be dragged again"
+    } else {
+        "Lock the button where it is"
+    });
+    let fade = if locked { 1. } else { 0.55 };
+    crate::icons::paint(
+        ui.painter(),
+        at,
+        if locked { Icon::Lock } else { Icon::Unlock },
+        Color32::from_white_alpha((255. * opacity * fade) as u8),
+    );
+    r.clicked()
+}
 fn tag_label(name: &str) -> std::borrow::Cow<'_, str> {
     if name.contains(['\n', '\r', '\t']) {
         name.replace(['\n', '\r', '\t'], " ").into()
@@ -2363,6 +2440,9 @@ pub struct Viewer {
     busy_what: &'static str,
     /// The move history's Clear asks once more.
     history_clear_ask: bool,
+    /// Images picked in the move history for Undo: (the move's time, where
+    /// the image went).
+    history_picks: HashSet<(i64, PathBuf)>,
     /// Bumped when the notes go back to their default places.
     note_layout: u32,
     /// The note being dragged (0: saving, 1: closing): placed by the drag,
@@ -2643,6 +2723,7 @@ pub struct Viewer {
     magnifier: Magnifier,
     settings_tab: usize,
     delete_area_revision: u64,
+    move_area_revision: u64,
     next_backup_attempt: Instant,
     closing: bool,
     close_allowed: bool,
@@ -2753,6 +2834,7 @@ impl Viewer {
             close_when_saved: false,
             close_notice_hidden: false,
             save_note_preview: false,
+            history_picks: HashSet::new(),
             history_clear_ask: false,
             move_control: None,
             busy_what: "Working…",
@@ -2921,6 +3003,7 @@ impl Viewer {
             magnifier: Magnifier::default(),
             settings_tab: 0,
             delete_area_revision: 0,
+            move_area_revision: 0,
             next_backup_attempt: Instant::now(),
             closing: false,
             close_allowed: false,
@@ -4054,13 +4137,18 @@ impl Viewer {
                     } else {
                         String::new()
                     };
+                    let back = if report.undo { " back" } else { "" };
                     self.notify(format!(
-                        "Moved {} image(s){to}; skipped {}{stopped}",
+                        "Moved {} image(s){back}{to}; skipped {}{stopped}",
                         paths.len(),
                         report.skipped
                     ));
                     if self.move_history.is_some() {
                         self.open_move_history();
+                        // Every move undone: nothing left to show.
+                        if self.move_history.as_ref().is_some_and(Vec::is_empty) {
+                            self.move_history = None;
+                        }
                     }
                     if !report.conflict.is_empty() {
                         self.dialog = Some(Dialog::Conflict(report.conflict));
@@ -6640,8 +6728,8 @@ impl Viewer {
                     } else if !self.tag_selection.insert(path.clone()) {
                         self.tag_selection.remove(path);
                     }
-                } else if !self.delete_selection.insert(path.clone()) {
-                    self.delete_selection.remove(path);
+                } else if !self.delete_selection.remove(path) && !self.mark_blocked(true, path) {
+                    self.delete_selection.insert(path.clone());
                 }
             }
             if !gone {
@@ -7060,6 +7148,9 @@ impl Viewer {
             self.active_selection().clear();
             "Selection cleared".into()
         };
+        if self.move_mode {
+            self.marks_changed(false);
+        }
         self.selection_feedback("clear", message);
     }
     /// A grid control: a text button, or an icon in the grid icon bar (with
@@ -7570,36 +7661,51 @@ impl Viewer {
             Duration::from_millis(s.grid_hold_ms)
         }
     }
+    /// The selection the grid's Select all / Clear act on: the images chosen
+    /// to move (Move on), to tag, or for the Recycle Bin.
     fn active_selection(&mut self) -> &mut crate::model::Selection {
-        if self.tag_mode {
+        if self.move_mode {
+            &mut self.move_selection
+        } else if self.tag_mode {
             &mut self.tag_selection
         } else {
             &mut self.delete_selection
         }
     }
     fn select_paths(&mut self, paths: Vec<PathBuf>) {
-        let tagging = self.tag_mode;
+        let other = self.tag_mode || self.move_mode;
         let marked = self.delete_selection.clone();
         let selection = self.active_selection();
-        // Images marked for deletion cannot receive tags.
-        selection.extend(
-            paths
-                .into_iter()
-                .filter(|p| !tagging || !marked.contains(p)),
-        );
+        // Images marked for deletion cannot receive tags or be moved.
+        selection.extend(paths.into_iter().filter(|p| !other || !marked.contains(p)));
+        self.keep_marks_apart();
+    }
+    /// With marks kept apart: Select all for the Recycle Bin leaves out the
+    /// images marked or chosen to move.
+    fn keep_marks_apart(&mut self) {
+        if self.move_mode {
+            self.marks_changed(false);
+        } else if !self.tag_mode && self.lib.settings.exclusive_marks {
+            for p in self.marked.iter().chain(self.move_selection.iter()) {
+                self.delete_selection.remove(p);
+            }
+        }
     }
     /// Every shown image into the active selection, without copying the
     /// list (a huge folder: a bit per image).
     fn select_all_shown(&mut self) {
         let files = self.files.clone();
-        let (selection, trash) = if self.tag_mode {
+        let (selection, trash) = if self.move_mode {
+            (&mut self.move_selection, Some(&self.delete_selection))
+        } else if self.tag_mode {
             (&mut self.tag_selection, Some(&self.delete_selection))
         } else {
             (&mut self.delete_selection, None)
         };
         let _old = selection.rekey(&files);
-        // Images marked for deletion cannot receive tags.
+        // Images marked for deletion cannot receive tags or be moved.
         selection.add_shown(&self.visible, trash);
+        self.keep_marks_apart();
     }
     /// Right-click menu of a grid tile. Favorite/Elite apply to the active
     /// selection when the clicked image belongs to it, otherwise to that image.
@@ -10735,10 +10841,33 @@ impl Viewer {
         plan.marked = true;
         self.dialog = Some(Dialog::Move(plan));
     }
+    /// With marks kept apart (Settings): an image marked for the Recycle Bin
+    /// is not marked to move (`for_delete` false), nor the other way round;
+    /// true (and a note) when the mark is refused.
+    fn mark_blocked(&mut self, for_delete: bool, path: &Path) -> bool {
+        if !self.lib.settings.exclusive_marks {
+            return false;
+        }
+        let other = if for_delete {
+            self.marked.iter().any(|p| p == path) || self.move_selection.contains(path)
+        } else {
+            self.delete_selection.contains(path)
+        };
+        if other {
+            self.notify(if for_delete {
+                "This image is marked to move: take that mark off first"
+            } else {
+                "This image is marked for the Recycle Bin: take that mark off first"
+            });
+        }
+        other
+    }
     /// Marks the image shown for moving, or takes the mark off.
     fn toggle_mark(&mut self, path: &Path) {
         if let Some(i) = self.marked.iter().position(|p| p == path) {
             self.marked.remove(i);
+        } else if self.mark_blocked(false, path) {
+            return;
         } else {
             self.marked.push(path.to_path_buf());
         }
@@ -10841,7 +10970,7 @@ impl Viewer {
             return;
         };
         let s = self.lib.settings.clone();
-        let size = s.delete_size;
+        let size = s.move_size;
         let start = s
             .move_pos
             .map(|v| Pos2::new(v[0], v[1]))
@@ -10851,19 +10980,20 @@ impl Viewer {
                     ctx.screen_rect().top() + 110.,
                 )
             });
-        let area = egui::Area::new(Id::new("floating_move"))
+        let mut lock_clicked = false;
+        let area = egui::Area::new(Id::new(("floating_move", self.move_area_revision)))
             .default_pos(start)
-            .movable(true)
+            .movable(!s.move_pos_locked)
             .constrain(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let margin = close_margin(s.close_size);
+                let margin = close_margin(s.move_close_size);
                 let (rect, _) =
                     ui.allocate_exact_size(Vec2::splat(size + margin * 2.), Sense::hover());
                 let center = rect.center();
                 let radius = size / 2.;
                 let usable = !self.busy && !self.view_pending;
-                let opacity = s.delete_opacity * if usable { 1. } else { 0.4 };
+                let opacity = s.move_opacity * if usable { 1. } else { 0.4 };
                 let color = |c: [u8; 4]| {
                     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (c[3] as f32 * opacity) as u8)
                 };
@@ -10909,11 +11039,15 @@ impl Viewer {
                         MOVE_BLUE.gamma_multiply(opacity),
                     )
                 } else {
-                    Stroke::new(s.delete_border_width, MOVE_BLUE.gamma_multiply(opacity))
+                    Stroke::new(s.move_border_width, color(s.move_border_color))
                 };
-                if self.marking || s.delete_border {
+                if self.marking || s.move_border {
                     ui.painter().circle_stroke(center, radius, ring);
                 }
+                let border = s.move_border.then(|| {
+                    let c = s.move_border_color;
+                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+                });
                 let response = ui.interact(
                     Rect::from_center_size(center, Vec2::splat(size * 0.7)),
                     Id::new("move_circle_button"),
@@ -10959,30 +11093,34 @@ impl Viewer {
                         self.open_one_move(current.clone());
                     }
                 }
-                let close = close_center(center, radius, s.close_size, s.close_angle);
-                let rect = Rect::from_center_size(close, Vec2::splat(s.close_size));
-                let r = self.hover.watch_in(
-                    HoverArea::Move,
-                    ui.interact(rect, Id::new("move_close"), Sense::click())
-                        .on_hover_text("Hide the floating Move button"),
-                    false,
-                );
-                ui.painter().circle_filled(
+                let small = s.move_close_size;
+                let close = small_center(center, radius, small, s.move_close_angle, 0.);
+                let r = float_small_button(
+                    ui,
                     close,
-                    s.close_size / 2.,
-                    Color32::from_rgba_unmultiplied(32, 37, 46, (255. * s.delete_opacity) as u8),
-                );
-                ui.painter().circle_stroke(
-                    close,
-                    s.close_size / 2.,
-                    Stroke::new(1.0_f32, color(s.delete_border_color)),
-                );
+                    small,
+                    Id::new("move_close"),
+                    s.move_close_opacity,
+                    border,
+                )
+                .on_hover_text("Hide the floating Move button");
+                let r = self.hover.watch_in(HoverArea::Move, r, false);
                 ui.painter().text(
                     close,
                     egui::Align2::CENTER_CENTER,
                     "×",
-                    egui::FontId::proportional(s.close_size * 0.7),
-                    Color32::from_white_alpha((255. * s.delete_opacity) as u8),
+                    egui::FontId::proportional(small * 0.7),
+                    Color32::from_white_alpha((255. * s.move_close_opacity) as u8),
+                );
+                let at = small_center(center, radius, small, s.move_close_angle, -1.);
+                lock_clicked = float_lock_button(
+                    ui,
+                    at,
+                    small,
+                    Id::new("move_lock"),
+                    s.move_lock_opacity,
+                    border,
+                    s.move_pos_locked,
                 );
                 if r.clicked() {
                     // Closing the button ends marking and clears its marks
@@ -10993,50 +11131,35 @@ impl Viewer {
                 // While marking: the marks cleared last can come back.
                 if self.marking && !self.previous_marks.is_empty() {
                     // Beside the × on its right, as the trash button's restore.
-                    let ring = radius + s.close_size / 2. + CLOSE_GAP;
-                    let step = 2. * ((s.close_size + 4.) / (2. * ring)).clamp(0., 1.).asin();
-                    let at = close_center(
-                        center,
-                        radius,
-                        s.close_size,
-                        s.close_angle - step.to_degrees(),
-                    );
-                    let rect = Rect::from_center_size(at, Vec2::splat(s.close_size));
-                    let r = self.hover.watch_in(
-                        HoverArea::Move,
-                        ui.interact(rect, Id::new("move_restore"), Sense::click())
-                            .on_hover_text(format!(
-                                "Restore the {} marks cleared last",
-                                self.previous_marks.len()
-                            )),
-                        false,
-                    );
-                    ui.painter().circle_filled(
+                    let at = small_center(center, radius, small, s.move_close_angle, 1.);
+                    let r = float_small_button(
+                        ui,
                         at,
-                        s.close_size / 2.,
-                        Color32::from_rgba_unmultiplied(
-                            32,
-                            37,
-                            46,
-                            (255. * s.delete_opacity) as u8,
-                        ),
-                    );
-                    ui.painter().circle_stroke(
-                        at,
-                        s.close_size / 2.,
-                        Stroke::new(1.0_f32, color(s.delete_border_color)),
-                    );
+                        small,
+                        Id::new("move_restore"),
+                        s.move_restore_opacity,
+                        border,
+                    )
+                    .on_hover_text(format!(
+                        "Restore the {} marks cleared last",
+                        self.previous_marks.len()
+                    ));
+                    let r = self.hover.watch_in(HoverArea::Move, r, false);
                     crate::icons::paint(
                         ui.painter(),
                         at,
                         Icon::Restore,
-                        Color32::from_white_alpha((255. * s.delete_opacity) as u8),
+                        Color32::from_white_alpha((255. * s.move_restore_opacity) as u8),
                     );
                     if r.clicked() {
                         self.dialog = Some(Dialog::RestoreMarks);
                     }
                 }
             });
+        if lock_clicked {
+            self.lib.settings.move_pos_locked = !self.lib.settings.move_pos_locked;
+            self.changed();
+        }
         let p = area.response.rect.min;
         if self.lib.settings.move_pos != Some([p.x, p.y]) {
             self.lib.settings.move_pos = Some([p.x, p.y]);
@@ -11118,9 +11241,10 @@ impl Viewer {
                     ctx.screen_rect().top() + 110.,
                 )
             });
+        let mut lock_clicked = false;
         let area = egui::Area::new(Id::new(("floating_trash", self.delete_area_revision)))
             .default_pos(start)
-            .movable(true)
+            .movable(!s.delete_pos_locked)
             .constrain(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -11242,7 +11366,7 @@ impl Viewer {
                 if (act || clicked) && usable {
                     if marking {
                         if let Some(p) = targets.first() {
-                            if !self.delete_selection.remove(p) {
+                            if !self.delete_selection.remove(p) && !self.mark_blocked(true, p) {
                                 self.delete_selection.insert(p.clone());
                             }
                         }
@@ -11250,29 +11374,39 @@ impl Viewer {
                         self.request_delete(targets);
                     }
                 }
-                let close = close_center(center, radius, s.close_size, s.close_angle);
-                let rect = Rect::from_center_size(close, Vec2::splat(s.close_size));
-                let r = self.hover.watch_in(
-                    HoverArea::Trash,
-                    ui.interact(rect, Id::new("trash_close"), Sense::click()),
-                    false,
-                );
-                ui.painter().circle_filled(
+                // The small buttons' border goes with the button's.
+                let border = s.delete_border.then(|| {
+                    let c = s.delete_border_color;
+                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+                });
+                let small = s.close_size;
+                let close = small_center(center, radius, small, s.close_angle, 0.);
+                let r = float_small_button(
+                    ui,
                     close,
-                    s.close_size / 2.,
-                    Color32::from_rgba_unmultiplied(32, 37, 46, (255. * s.delete_opacity) as u8),
-                );
-                ui.painter().circle_stroke(
-                    close,
-                    s.close_size / 2.,
-                    Stroke::new(1.0_f32, color(s.delete_border_color)),
-                );
+                    small,
+                    Id::new("trash_close"),
+                    s.delete_close_opacity,
+                    border,
+                )
+                .on_hover_text("Hide the floating trash button");
+                let r = self.hover.watch_in(HoverArea::Trash, r, false);
                 ui.painter().text(
                     close,
                     egui::Align2::CENTER_CENTER,
                     "×",
-                    egui::FontId::proportional(s.close_size * 0.7),
-                    Color32::from_white_alpha((255. * s.delete_opacity) as u8),
+                    egui::FontId::proportional(small * 0.7),
+                    Color32::from_white_alpha((255. * s.delete_close_opacity) as u8),
+                );
+                let at = small_center(center, radius, small, s.close_angle, -1.);
+                lock_clicked = float_lock_button(
+                    ui,
+                    at,
+                    small,
+                    Id::new("trash_lock"),
+                    s.delete_lock_opacity,
+                    border,
+                    s.delete_pos_locked,
                 );
                 if r.clicked() {
                     self.set_delete_float(false);
@@ -11281,51 +11415,40 @@ impl Viewer {
                     }
                 }
                 // Restore deleted beside the ×, one button further round.
-                let ring = radius + s.close_size / 2. + CLOSE_GAP;
-                let step = 2. * ((s.close_size + 4.) / (2. * ring)).clamp(0., 1.).asin();
-                let undo = close_center(
-                    center,
-                    radius,
-                    s.close_size,
-                    s.close_angle - step.to_degrees(),
-                );
+                let undo = small_center(center, radius, small, s.close_angle, 1.);
                 let restorable = self.restorable();
                 let can = restorable > 0 && !self.busy && !self.view_pending;
-                let r = ui
-                    .interact(
-                        Rect::from_center_size(undo, Vec2::splat(s.close_size)),
-                        Id::new("trash_undo"),
-                        Sense::click(),
-                    )
-                    .on_hover_text(if can {
-                        format!("Restore deleted ({restorable})")
-                    } else {
-                        "Nothing to restore".to_owned()
-                    });
+                let r = float_small_button(
+                    ui,
+                    undo,
+                    small,
+                    Id::new("trash_undo"),
+                    s.delete_undo_opacity,
+                    border,
+                )
+                .on_hover_text(if can {
+                    format!("Restore deleted ({restorable})")
+                } else {
+                    "Nothing to restore".to_owned()
+                });
                 let r = self.hover.watch_in(HoverArea::Trash, r, false);
                 let fade = if can { 1. } else { 0.4 };
-                ui.painter().circle_filled(
-                    undo,
-                    s.close_size / 2.,
-                    Color32::from_rgba_unmultiplied(32, 37, 46, (255. * s.delete_opacity) as u8),
-                );
-                ui.painter().circle_stroke(
-                    undo,
-                    s.close_size / 2.,
-                    Stroke::new(1.0_f32, color(s.delete_border_color)),
-                );
                 // An undo arrow (the monospace font has ↶).
                 ui.painter().text(
                     undo,
                     egui::Align2::CENTER_CENTER,
                     "↶",
-                    egui::FontId::monospace(s.close_size * 0.8),
-                    Color32::from_white_alpha((255. * s.delete_opacity * fade) as u8),
+                    egui::FontId::monospace(small * 0.8),
+                    Color32::from_white_alpha((255. * s.delete_undo_opacity * fade) as u8),
                 );
                 if r.clicked() && can {
                     self.request_restore();
                 }
             });
+        if lock_clicked {
+            self.lib.settings.delete_pos_locked = !self.lib.settings.delete_pos_locked;
+            self.changed();
+        }
         let p = area.response.rect.min;
         if self.lib.settings.delete_pos != Some([p.x, p.y]) {
             self.lib.settings.delete_pos = Some([p.x, p.y]);
@@ -11385,7 +11508,7 @@ impl Viewer {
                 "rescan" => self.dialog = Some(Dialog::Rescan),
                 "reindex" => self.dialog = Some(Dialog::Reindex),
                 "check_index" => self.check_index(),
-                "move_history" => self.open_move_history(),
+                "move_history" => self.show_move_history(),
                 "note_places" => {
                     self.lib.settings.save_note_pos = None;
                     self.lib.settings.close_note_pos = None;
@@ -12514,11 +12637,16 @@ impl Viewer {
                         "Colour on a marked image",
                     );
                 }
+                h.check(
+                    ui,
+                    &mut s.exclusive_marks,
+                    "Keep the marks apart: an image marked for the Recycle Bin cannot be marked to move, nor the other way round",
+                );
                 h.slider(
                     ui,
                     &mut s.delete_opacity,
                     0.02..=1.0,
-                    "Overall opacity (including border & close)",
+                    "Button opacity (with its border)",
                 );
                 h.check(ui, &mut s.delete_border, "Show border");
                 h.slider(
@@ -12538,21 +12666,92 @@ impl Viewer {
                     ui,
                     &mut s.close_size,
                     16.0..=64.0,
-                    "Close button diameter (px)",
+                    "Small buttons' diameter (×, restore deleted, lock) (px)",
+                );
+                h.slider(
+                    ui,
+                    &mut s.delete_close_opacity,
+                    0.02..=1.0,
+                    "× (hide) opacity",
+                );
+                h.slider(
+                    ui,
+                    &mut s.delete_undo_opacity,
+                    0.02..=1.0,
+                    "Restore deleted button opacity",
+                );
+                h.slider(
+                    ui,
+                    &mut s.delete_lock_opacity,
+                    0.02..=1.0,
+                    "Lock button opacity",
+                );
+                h.check(
+                    ui,
+                    &mut s.delete_pos_locked,
+                    "Locked in place (the lock beside the button)",
                 );
                 if h.button(ui, "Reset trash button position", false, true, false) {
                     s.delete_pos = None;
                     self.delete_area_revision += 1;
                 }
                 h.section(ui, "Floating Move button");
-                ui.horizontal(|ui| {
-                    h.note(ui, "Button colour");
-                    let c = s.move_color;
-                    let mut color = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                    if ui.color_edit_button_srgba(&mut color).changed() {
-                        s.move_color = color.to_srgba_unmultiplied();
-                    }
-                });
+                h.slider(
+                    ui,
+                    &mut s.move_size,
+                    48.0..=260.0,
+                    "Move button diameter (px)",
+                );
+                color_controls(ui, h, &mut s.move_color, "Move button color");
+                h.slider(
+                    ui,
+                    &mut s.move_opacity,
+                    0.02..=1.0,
+                    "Move button opacity (with its border)",
+                );
+                h.check(ui, &mut s.move_border, "Move button border");
+                h.slider(
+                    ui,
+                    &mut s.move_border_width,
+                    0.5..=12.0,
+                    "Move button border width (px)",
+                );
+                color_controls(ui, h, &mut s.move_border_color, "Move button border color");
+                h.slider(
+                    ui,
+                    &mut s.move_close_angle,
+                    0.0..=360.0,
+                    "Move button's × angle (degrees)",
+                );
+                h.slider(
+                    ui,
+                    &mut s.move_close_size,
+                    16.0..=64.0,
+                    "Move button's small buttons' diameter (×, restore marks, lock) (px)",
+                );
+                h.slider(
+                    ui,
+                    &mut s.move_close_opacity,
+                    0.02..=1.0,
+                    "Move button's × opacity",
+                );
+                h.slider(
+                    ui,
+                    &mut s.move_restore_opacity,
+                    0.02..=1.0,
+                    "Restore marks button opacity",
+                );
+                h.slider(
+                    ui,
+                    &mut s.move_lock_opacity,
+                    0.02..=1.0,
+                    "Move button's lock opacity",
+                );
+                h.check(ui, &mut s.move_pos_locked, "Move button locked in place");
+                if h.button(ui, "Reset Move button position", false, true, false) {
+                    s.move_pos = None;
+                    self.move_area_revision += 1;
+                }
                 h.check(
                     ui,
                     &mut s.move_marked_grey,
@@ -14323,7 +14522,7 @@ if self.hover.button(ui,"OK",false,true,false){close=true;}},
                     .on_hover_text("Where earlier moves took the images")
                     .clicked()
                 {
-                    self.open_move_history();
+                    self.show_move_history();
                 }
                 ui.horizontal(|ui| {
                     let ready = plan.items.as_ref().is_ok_and(|i| !i.is_empty());
@@ -14620,6 +14819,93 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             let _ = tx.send(Event::Moved(report));
         });
     }
+    /// Moves images back where the move made at `at` took them from (Undo in
+    /// the move history): each folder in a batch of its own, a name taken
+    /// meanwhile gets " (2)"; the images moved back leave the history.
+    fn undo_moves(&mut self, at: i64, items: Vec<(PathBuf, PathBuf)>) {
+        if self.busy || self.view_pending {
+            return;
+        }
+        let mut missing = 0;
+        let mut batches: std::collections::BTreeMap<PathBuf, Vec<MoveItem>> = Default::default();
+        for (a, b) in items {
+            let Some(folder) = a.parent().map(Path::to_path_buf) else {
+                continue;
+            };
+            if !b.is_file() {
+                missing += 1;
+                continue;
+            }
+            batches.entry(folder).or_default().push(MoveItem {
+                source: b,
+                target: a,
+                done: false,
+            });
+        }
+        if batches.is_empty() {
+            self.notify("Nothing to move back: the images are no longer where the move took them");
+            return;
+        }
+        for folder in batches.keys() {
+            if let Err(e) = std::fs::create_dir_all(folder) {
+                self.notify(format!("Cannot make {}: {e}", shown_path(folder)));
+                return;
+            }
+        }
+        if self.keywords_pending(batches.values().flatten().map(|i| i.source.as_path())) {
+            return;
+        }
+        if missing > 0 {
+            self.notify(format!(
+                "{missing} image(s) are no longer where the move took them: left out"
+            ));
+        }
+        self.busy = true;
+        self.busy_what = "Moving back…";
+        let control = Arc::new(operations::MoveControl::default());
+        let total = batches.values().map(Vec::len).sum();
+        control.total.store(total, Ordering::SeqCst);
+        self.move_control = Some(control.clone());
+        let verify = self.lib.settings.verified_move;
+        let tx = self.tx.clone();
+        let dir = self.tag_queue_dir.clone();
+        std::thread::spawn(move || {
+            let mut report = operations::MoveReport {
+                undo: true,
+                ..Default::default()
+            };
+            for batch in batches.into_values() {
+                let r = operations::move_batch_with(batch, verify, Conflict::Rename, &control);
+                report.moved.extend(r.moved);
+                report.skipped += r.skipped;
+                report.stopped += r.stopped;
+                report.conflict.extend(r.conflict);
+                if r.error.is_some() {
+                    report.error = r.error;
+                    break;
+                }
+            }
+            if let Some(dir) = dir.filter(|_| !report.moved.is_empty()) {
+                let back: Vec<PathBuf> = report.moved.iter().map(|(b, _)| b.clone()).collect();
+                if let Err(e) = crate::move_history::forget(&dir, at, &back) {
+                    eprintln!("noirview: move history not updated: {e:#}");
+                }
+            }
+            let _ = tx.send(Event::Moved(report));
+        });
+    }
+    /// The move history's window, or a note when there is none.
+    fn show_move_history(&mut self) {
+        self.open_move_history();
+        if self.move_history.as_ref().is_some_and(Vec::is_empty) {
+            self.move_history = None;
+            self.notify(if self.lib.settings.move_history_keep == 0 {
+                "Moves are not kept (Settings > Move & delete > Move history)"
+            } else {
+                "No moves kept yet"
+            });
+        }
+    }
     fn open_move_history(&mut self) {
         self.move_history = Some(
             self.tag_queue_dir
@@ -14637,6 +14923,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         let mut open = true;
         let mut go = None;
         let mut clear = false;
+        let mut undo: Option<(i64, Vec<(PathBuf, PathBuf)>)> = None;
+        let idle = !self.busy && !self.view_pending;
         egui::Window::new("Move history")
             .open(&mut open)
             .collapsible(false)
@@ -14647,7 +14935,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 let keep = self.lib.settings.move_history_keep;
                 if records.is_empty() {
                     ui.label(if keep == 0 {
-                        "Moves are not kept (Settings → Move & delete → Move history)."
+                        "Moves are not kept (Settings > Move & delete > Move history)."
                     } else {
                         "No moves kept yet."
                     });
@@ -14655,8 +14943,19 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 }
                 ui.horizontal(|ui| {
                     ui.label(format!(
-                        "The newest moves, of at most {keep} images in all (Settings → Move & delete)."
+                        "The newest moves, of at most {keep} images in all (Settings > Move & delete)."
                     ));
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Undo the last move").small())
+                        .on_hover_text("Move the images of the newest move back where they were")
+                        .clicked()
+                    {
+                        if let Some(r) = records.last() {
+                            undo = Some((r.at, r.items.clone()));
+                        }
+                    }
                     if self.history_clear_ask {
                         ui.label("Clear the whole history?");
                         if ui.small_button("Clear").clicked() {
@@ -14693,6 +14992,37 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                             .id_salt(("move_record", i, r.at))
                             .default_open(i + 1 == records.len())
                             .show(ui, |ui| {
+                                let picked: Vec<(PathBuf, PathBuf)> = r
+                                    .items
+                                    .iter()
+                                    .filter(|(_, b)| {
+                                        self.history_picks.contains(&(r.at, b.clone()))
+                                    })
+                                    .cloned()
+                                    .collect();
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(idle, egui::Button::new("Undo this move").small())
+                                        .on_hover_text("Move all its images back where they were")
+                                        .clicked()
+                                    {
+                                        undo = Some((r.at, r.items.clone()));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            idle && !picked.is_empty(),
+                                            egui::Button::new(format!(
+                                                "Undo the ticked ({})",
+                                                picked.len()
+                                            ))
+                                            .small(),
+                                        )
+                                        .on_hover_text("Move the ticked images back where they were")
+                                        .clicked()
+                                    {
+                                        undo = Some((r.at, picked.clone()));
+                                    }
+                                });
                                 for (label, folders) in [("From", &from), ("To", &to)] {
                                     for folder in folders {
                                         ui.horizontal(|ui| {
@@ -14730,6 +15060,19 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                                 .into_owned()
                                         };
                                         for (a, b) in r.items.iter().take(SHOWN) {
+                                            let key = (r.at, b.clone());
+                                            let mut on = self.history_picks.contains(&key);
+                                            if ui
+                                                .checkbox(&mut on, "")
+                                                .on_hover_text("Tick for Undo the ticked")
+                                                .changed()
+                                            {
+                                                if on {
+                                                    self.history_picks.insert(key);
+                                                } else {
+                                                    self.history_picks.remove(&key);
+                                                }
+                                            }
                                             ui.label(name(a)).on_hover_text(shown_path(a));
                                             arrow_mark(ui);
                                             ui.label(name(b)).on_hover_text(shown_path(b));
@@ -14756,18 +15099,25 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         }
                     });
             });
-        if clear {
+        if let Some((at, items)) = undo {
+            self.history_picks.retain(|(t, _)| *t != at);
+            self.move_history = Some(records);
+            self.undo_moves(at, items);
+        } else if clear {
             self.history_clear_ask = false;
             if let Some(dir) = &self.tag_queue_dir {
                 if let Err(e) = crate::move_history::clear(dir) {
                     self.notify(format!("Move history not cleared: {e:#}"));
                 }
             }
-            self.open_move_history();
+            self.history_picks.clear();
+            self.move_history = None;
+            self.notify("Move history cleared");
         } else if open {
             self.move_history = Some(records);
         } else {
             self.history_clear_ask = false;
+            self.history_picks.clear();
         }
         if let Some((folder, image)) = go {
             // In the grid, the page with the image.
@@ -15828,7 +16178,7 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             && pos.and_then(|p| ctx.layer_id_at(p)).is_some_and(|layer| {
                 // Also over the floating buttons: the wheel browses there.
                 layer.order == egui::Order::Background
-                    || layer.id == Id::new("floating_move")
+                    || layer.id == Id::new(("floating_move", self.move_area_revision))
                     || layer.id == Id::new(("floating_trash", self.delete_area_revision))
             });
         // The grid's own direction, if chosen: down for the next row / page.
@@ -17040,9 +17390,18 @@ mod tests {
         assert_eq!(v.tag_selection, HashSet::from([b.clone(), c.clone()]));
         v.tag_mode = false;
         v.select_paths(vec![b.clone()]);
-        assert_eq!(v.delete_selection, HashSet::from([a, b]));
+        assert_eq!(v.delete_selection, HashSet::from([a, b.clone()]));
         v.active_selection().clear();
         assert!(v.delete_selection.is_empty());
+        // Move on: Select all chooses images to move (not for the Recycle
+        // Bin), leaving out those marked for it.
+        v.delete_selection.insert(PathBuf::from("a"));
+        v.move_mode = true;
+        v.select_paths(vec![PathBuf::from("a"), b.clone(), c.clone()]);
+        assert_eq!(v.move_selection, HashSet::from([b, c]));
+        assert_eq!(v.delete_selection.len(), 1);
+        v.active_selection().clear();
+        assert!(v.move_selection.is_empty() && v.delete_selection.len() == 1);
     }
     #[test]
     fn saving_keywords_shows_its_own_progress_and_short_rereads_show_nothing() {
@@ -17546,6 +17905,37 @@ mod tests {
             )
         );
         assert!(records[0].items.iter().all(|(_, b)| b.exists()));
+        // Undo one ticked image: it goes back, and leaves the history.
+        let (a0, b0) = records[0].items[0].clone();
+        // (No folder is open here: the view the move scheduled never builds.)
+        v.view_pending = false;
+        v.undo_moves(records[0].at, vec![(a0.clone(), b0.clone())]);
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.busy {
+            v.poll(&ctx);
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a0.exists() && !b0.exists());
+        assert!(v.toast.as_ref().is_some_and(|(t, _)| t.contains("back")));
+        let records = v.move_history.clone().unwrap();
+        assert_eq!(records[0].items.len(), 1);
+        // The rest: the move is gone from the history (and its window).
+        let rest = records[0].items.clone();
+        v.view_pending = false;
+        v.undo_moves(records[0].at, rest);
+        while v.busy {
+            v.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(images.iter().all(|p| p.exists()));
+        assert!(v.move_history.is_none());
+        v.show_move_history();
+        assert!(v.move_history.is_none());
+        assert!(v
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("No moves")));
     }
     #[test]
     fn a_move_tells_what_it_does_and_can_be_paused_and_stopped() {
@@ -17626,6 +18016,31 @@ mod tests {
         assert!(lock.holds(1));
         lock.end_frame();
         assert!(!lock.holds(1));
+    }
+    #[test]
+    fn marks_kept_apart_refuse_an_image_marked_the_other_way() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 6);
+        let f = v.files.clone();
+        v.delete_selection.insert(f[1].clone());
+        // Off: both marks are allowed.
+        v.toggle_mark(&f[1]);
+        assert!(v.marked.contains(&f[1]));
+        v.toggle_mark(&f[1]);
+        v.lib.settings.exclusive_marks = true;
+        v.toggle_mark(&f[1]);
+        assert!(!v.marked.contains(&f[1]));
+        assert!(v
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("Recycle Bin")));
+        v.toggle_mark(&f[2]);
+        assert!(v.mark_blocked(true, &f[2]));
+        assert!(!v.mark_blocked(true, &f[3]));
+        // Select all for the Recycle Bin leaves the marked to move out.
+        v.select_all_shown();
+        assert!(!v.delete_selection.contains(&f[2]));
+        assert_eq!(v.delete_selection.len(), 5);
     }
     #[test]
     fn images_marked_with_the_floating_trash_button_are_deleted_together() {

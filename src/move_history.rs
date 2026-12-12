@@ -64,8 +64,25 @@ pub fn add(dir: &Path, record: Record, keep: usize) -> Result<()> {
     let mut records = read(dir);
     records.push(record);
     trim(&mut records, keep);
+    write(dir, &records)
+}
+
+/// The images of the move made at `at` that went back (by where they had
+/// gone) leave it; a move with none left goes.
+pub fn forget(dir: &Path, at: i64, back: &[PathBuf]) -> Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut records = read(dir);
+    for r in records.iter_mut().filter(|r| r.at == at) {
+        r.items.retain(|(_, b)| !back.contains(b));
+    }
+    records.retain(|r| !r.items.is_empty());
+    write(dir, &records)
+}
+
+fn write(dir: &Path, records: &[Record]) -> Result<()> {
+    let path = dir.join(FILE);
     let mut text = String::new();
-    for r in &records {
+    for r in records {
         text.push_str(&serde_json::to_string(r)?);
         text.push('\n');
     }
@@ -143,5 +160,13 @@ mod tests {
         assert_eq!(read(dir.path()).len(), 1);
         clear(dir.path()).unwrap();
         assert!(read(dir.path()).is_empty());
+        // Images moved back leave their move; a move with none left goes.
+        add(dir.path(), record(7, 3), 10).unwrap();
+        add(dir.path(), record(8, 1), 10).unwrap();
+        forget(dir.path(), 7, &[PathBuf::from("/to/0001.jpg")]).unwrap();
+        let kept = read(dir.path());
+        assert_eq!(kept[0].items.len(), 2);
+        forget(dir.path(), 8, &[PathBuf::from("/to/0000.jpg")]).unwrap();
+        assert_eq!(read(dir.path()).len(), 1);
     }
 }
