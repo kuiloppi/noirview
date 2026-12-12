@@ -202,6 +202,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "delete_color",
         "delete_marked_recolor",
         "exclusive_marks",
+        "delete_marked_grid",
         "delete_marked_color",
         "delete_opacity",
         "delete_border",
@@ -757,6 +758,9 @@ struct MoveGridSaved {
     filter: Filter,
     current: Option<PathBuf>,
     grid_normal: bool,
+    /// The images marked for the Recycle Bin (not those to move): Trash
+    /// instead of Move, and the marks stay when it closes.
+    trash: bool,
 }
 /// The Move dialog: what to move, how to name it, and the resulting plan
 /// (made again when the destination or the naming changes).
@@ -3535,6 +3539,11 @@ impl Viewer {
     /// The images the Marked / Selected to move filters allow (both on:
     /// those in both).
     fn filter_paths(&self) -> Option<std::sync::Arc<HashSet<PathBuf>>> {
+        if self.filter.trash {
+            return Some(std::sync::Arc::new(
+                self.delete_selection.iter().cloned().collect(),
+            ));
+        }
         let marked = || self.marked.iter().cloned().collect::<HashSet<_>>();
         let set = match (self.filter.marked, self.filter.chosen) {
             (false, false) => return None,
@@ -3550,7 +3559,7 @@ impl Viewer {
     /// The marks or the grid's Move selection changed: a filter by them
     /// shows the change.
     fn marks_changed(&mut self, marks: bool) {
-        if (marks && self.filter.marked) || (!marks && self.filter.chosen) {
+        if (marks && self.filter.marked) || (!marks && self.filter.chosen) || self.filter.trash {
             self.schedule_view(false);
         }
     }
@@ -4103,6 +4112,17 @@ impl Viewer {
                         self.lib.photos.remove(p);
                     }
                     self.remove_from_view(&done);
+                    for p in &done {
+                        self.delete_selection.remove(p);
+                    }
+                    if self.trash_grid() {
+                        // Back to the image view; marking goes on with the
+                        // marks left (if any).
+                        self.exit_move_grid();
+                    }
+                    if self.delete_marking && self.delete_selection.is_empty() && !self.grid {
+                        self.delete_marking = false;
+                    }
                     self.notify(format!("Moved {} image(s) to Recycle Bin", done.len()));
                     if !errors.is_empty() {
                         self.dialog = Some(Dialog::Error(errors.join("\n")));
@@ -6620,7 +6640,16 @@ impl Viewer {
             } else {
                 self.lib.settings.grid_move_marks
             };
-            if mark && self.marked.contains(path) {
+            if mark && self.trash_grid() {
+                let s = &self.lib.settings;
+                let at = corner_place(
+                    image_rect.shrink(6.),
+                    move_mark_size(&painter),
+                    &s.move_mark_corner,
+                    s.move_mark_offset,
+                );
+                paint_delete_mark(&painter, at);
+            } else if mark && self.marked.contains(path) {
                 let at = if self.move_grid.is_some() {
                     // Where set (corner and offset), inside the image box.
                     let s = &self.lib.settings;
@@ -8413,10 +8442,19 @@ impl Viewer {
         };
         let all = self.move_grid_all();
         let moving = self.move_grid.is_some();
+        let trash = self.trash_grid();
         let shown = |item: GridItem| match item {
             // One page going on downwards: the arrows step it.
             PrevPage | NextPage if all => true,
             Folder | FloatingTrash if moving => false,
+            // The trash grid: its images are the marks; Trash deletes them.
+            Destination | KeepNames | MoveMarked | Move | Tags | SelectBoth | SelectView
+            | SelectFolder | Clear | Restore
+                if trash =>
+            {
+                false
+            }
+            Trash if trash => true,
             _ => shown(item),
         };
         let item = |key: &str| {
@@ -8435,9 +8473,14 @@ impl Viewer {
         };
         let (on_bar, grouped) = split_places(&items);
         let mut out: Vec<GridItem> = on_bar.iter().filter_map(|k| item(k)).collect();
+        let mut group: Vec<GridItem> = grouped.iter().filter_map(|k| item(k)).collect();
+        // The trash grid always has its Trash (even if hidden from the bar).
+        if trash && !out.contains(&Trash) && !group.contains(&Trash) {
+            out.push(Trash);
+        }
         out.push(Status);
         let bar = out.len();
-        out.extend(grouped.iter().filter_map(|k| item(k)));
+        out.append(&mut group);
         (out, bar)
     }
     /// The grid's controls (text buttons or the icon bar) on one line. Items
@@ -8720,7 +8763,11 @@ impl Viewer {
                     count_badge(ui, r.rect, marked, RED);
                 }
                 if r.clicked() {
-                    self.request_delete(self.delete_selection.iter().cloned().collect());
+                    if self.trash_grid() {
+                        self.request_delete(self.delete_marked());
+                    } else {
+                        self.request_delete(self.delete_selection.iter().cloned().collect());
+                    }
                 }
             }
             SelectBoth => {
@@ -10093,6 +10140,8 @@ impl Viewer {
                         let marked = self.delete_marked();
                         if marked.is_empty() {
                             self.notify("Mark images with the floating trash button first");
+                        } else if self.lib.settings.delete_marked_grid {
+                            self.enter_trash_grid();
                         } else {
                             self.request_delete(marked);
                         }
@@ -10760,6 +10809,22 @@ impl Viewer {
             self.notify("Mark images with the floating Move button first");
             return;
         }
+        self.open_marked_grid(false);
+    }
+    /// The images marked for the Recycle Bin in the single view: a grid of
+    /// only them (the Move grid's look) with Trash and Cancel; × on a tile
+    /// takes its mark off.
+    fn enter_trash_grid(&mut self) {
+        if self.delete_selection.is_empty() {
+            self.notify("Mark images with the floating trash button first");
+            return;
+        }
+        self.open_marked_grid(true);
+    }
+    fn trash_grid(&self) -> bool {
+        self.move_grid.as_ref().is_some_and(|g| g.trash)
+    }
+    fn open_marked_grid(&mut self, trash: bool) {
         if self.busy || self.view_pending {
             return;
         }
@@ -10767,9 +10832,11 @@ impl Viewer {
             filter: self.filter.clone(),
             current: self.current.clone(),
             grid_normal: self.grid_normal,
+            trash,
         });
         self.filter = Filter {
-            marked: true,
+            marked: !trash,
+            trash,
             ..Default::default()
         };
         self.lib.settings.enter_move_grid_settings();
@@ -10799,7 +10866,10 @@ impl Viewer {
         self.grid_normal = saved.grid_normal;
         self.grid_viewer = None;
         self.preview = None;
-        self.delete_selection.clear();
+        // The trash grid's marks are the Recycle Bin marks: they stay.
+        if !saved.trash {
+            self.delete_selection.clear();
+        }
         self.tag_selection.clear();
         self.tag_mode = false;
         self.move_mode = false;
@@ -10815,6 +10885,15 @@ impl Viewer {
     }
     /// The Move grid's ×: an image taken off the marked images.
     fn take_off_marked(&mut self, path: &Path) {
+        if self.trash_grid() {
+            self.delete_selection.remove(path);
+            self.marks_changed(true);
+            if self.delete_selection.is_empty() {
+                self.notify("No images marked for the Recycle Bin left");
+                self.exit_move_grid();
+            }
+            return;
+        }
         self.marked.retain(|p| p != path);
         self.delete_selection.remove(path);
         self.marks_changed(true);
@@ -12637,6 +12716,11 @@ impl Viewer {
                         "Colour on a marked image",
                     );
                 }
+                h.check(
+                    ui,
+                    &mut s.delete_marked_grid,
+                    "The bar's trash button shows the marked images in a grid first (Trash there deletes them)",
+                );
                 h.check(
                     ui,
                     &mut s.exclusive_marks,
@@ -19133,6 +19217,51 @@ mod tests {
             "the group waits for the popup"
         );
         assert!(v.popup.is_some());
+    }
+    #[test]
+    fn the_trash_grid_shows_the_images_marked_for_the_recycle_bin() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 6);
+        let files = v.files.clone();
+        v.current = Some(files[4].clone());
+        v.toggle_delete_marking();
+        for p in [&files[1], &files[3], &files[5]] {
+            v.delete_selection.insert(p.clone());
+        }
+        v.enter_trash_grid();
+        finish_view(&mut v, &ctx);
+        assert!(v.grid && v.trash_grid());
+        assert_eq!(
+            &v.visible.as_slice(),
+            &[files[1].clone(), files[3].clone(), files[5].clone()]
+        );
+        // Trash and Cancel; nothing of moving or selecting.
+        let (items, _) = v.grid_items(true);
+        assert!(items.contains(&GridItem::Trash) && items.contains(&GridItem::CancelMarked));
+        for item in [
+            GridItem::Destination,
+            GridItem::KeepNames,
+            GridItem::MoveMarked,
+            GridItem::SelectBoth,
+            GridItem::Clear,
+        ] {
+            assert!(!items.contains(&item), "{item:?}");
+        }
+        // × takes a mark off.
+        v.take_off_marked(&files[3]);
+        finish_view(&mut v, &ctx);
+        assert_eq!(&v.visible.as_slice(), &[files[1].clone(), files[5].clone()]);
+        // Cancel: back to the image; the marks stay.
+        v.exit_move_grid();
+        finish_view(&mut v, &ctx);
+        assert!(!v.grid && v.move_grid.is_none());
+        assert_eq!(v.current, Some(files[4].clone()));
+        assert_eq!(v.delete_selection.len(), 2);
+        // Trash from the grid: a confirmation of the marked images.
+        v.enter_trash_grid();
+        finish_view(&mut v, &ctx);
+        v.request_delete(v.delete_marked());
+        assert!(matches!(&v.dialog, Some(Dialog::Delete(p)) if p.len() == 2));
     }
     #[test]
     fn the_move_grid_shows_the_marked_images_and_goes_back_to_the_image() {

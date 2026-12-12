@@ -787,6 +787,9 @@ pub struct Settings {
     /// An image marked for the Recycle Bin cannot be marked (or chosen) to
     /// move, and one marked to move cannot be marked for the Recycle Bin.
     pub exclusive_marks: bool,
+    /// The bar's trash button while marking for the Recycle Bin opens a grid
+    /// of the marked images (as the Move grid) instead of asking at once.
+    pub delete_marked_grid: bool,
     pub delete_opacity: f32,
     pub delete_border: bool,
     pub delete_border_width: f32,
@@ -1079,6 +1082,7 @@ impl Default for Settings {
             delete_color: [221, 55, 76, 255],
             delete_marked_recolor: false,
             exclusive_marks: false,
+            delete_marked_grid: true,
             delete_marked_color: [96, 98, 104, 255],
             delete_opacity: 0.92,
             delete_border: true,
@@ -1679,12 +1683,21 @@ pub struct Filter {
     /// in the grid's Move selected mode.
     pub marked: bool,
     pub chosen: bool,
-    /// The images `marked` / `chosen` allow, filled in when a view is built.
+    /// Only the images marked for the Recycle Bin (the single view's trash
+    /// marks: their grid).
+    pub trash: bool,
+    /// The images `marked` / `chosen` / `trash` allow, filled in when a view
+    /// is built.
     pub allowed: Option<std::sync::Arc<std::collections::HashSet<PathBuf>>>,
 }
 impl Filter {
     pub fn active(&self) -> bool {
-        !self.tags.is_empty() || self.favorite || self.elite || self.marked || self.chosen
+        !self.tags.is_empty()
+            || self.favorite
+            || self.elite
+            || self.marked
+            || self.chosen
+            || self.trash
     }
     /// `matches`, and among the images `marked` / `chosen` allow.
     pub fn matches_path(&self, path: &Path, m: &PhotoMeta) -> bool {
@@ -1698,7 +1711,8 @@ impl Filter {
                 && self.favorite == other.favorite
                 && self.elite == other.elite
                 && self.marked == other.marked
-                && self.chosen == other.chosen)
+                && self.chosen == other.chosen
+                && self.trash == other.trash)
     }
     pub fn matches(&self, m: &PhotoMeta) -> bool {
         let tags = self.tags.is_empty()
