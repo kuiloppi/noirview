@@ -1019,6 +1019,15 @@ impl Hover {
         truncate: bool,
     ) -> egui::Response {
         let job = path_label(ui, prefix, path, file, tail, color);
+        self.job_note(ui, job, truncate)
+    }
+    /// A prepared text (a path's colours) as a note.
+    fn job_note(
+        &mut self,
+        ui: &mut egui::Ui,
+        job: egui::text::LayoutJob,
+        truncate: bool,
+    ) -> egui::Response {
         let words = job.text.clone();
         let mut label = egui::Label::new(job);
         if truncate {
@@ -1405,6 +1414,21 @@ fn text_path_job(
             0.,
             if lit { coloured.clone() } else { plain.clone() },
         );
+    }
+    job
+}
+/// A small muted path with `suffix` after it (lists of files).
+fn small_path_label(
+    ui: &egui::Ui,
+    path: &Path,
+    file: bool,
+    tail: &PathTail,
+    suffix: &str,
+) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let mut job = path_job("", path, file, tail, font.clone(), MUTED);
+    if !suffix.is_empty() {
+        job.append(suffix, 0., egui::text::TextFormat::simple(font, MUTED));
     }
     job
 }
@@ -11325,7 +11349,7 @@ impl Viewer {
                             format!("{} / {}", at + 1, self.visible.len()),
                             s.move_counter_size,
                             s.move_counter_gap,
-                            (255. * s.move_counter_opacity * opacity) as u8,
+                            (255. * s.move_counter_opacity) as u8,
                         );
                     }
                 }
@@ -11601,7 +11625,7 @@ impl Viewer {
                             format!("{} / {}", at + 1, self.visible.len()),
                             s.delete_counter_size,
                             s.delete_counter_gap,
-                            (255. * s.delete_counter_opacity * opacity) as u8,
+                            (255. * s.delete_counter_opacity) as u8,
                         );
                     }
                 }
@@ -13613,12 +13637,14 @@ impl Viewer {
                     h.note(ui, "Keywords are cached in a local SQLite index. Only new or changed images are read again; the open folder is watched for changes.");
                     if let Some(store) = &self.store {
                         if let Some(parent) = store.path.parent() {
-                            h.note(
+                            h.path_note(
                                 ui,
-                                format!(
-                                    "Keyword index: {}",
-                                    parent.join("catalog.sqlite3").display()
-                                ),
+                                "Keyword index: ",
+                                &parent.join("catalog.sqlite3"),
+                                true,
+                                &tail,
+                                None,
+                                false,
                             );
                         }
                     }
@@ -14045,13 +14071,17 @@ impl Viewer {
                                         "while it is open (not watched)"
                                     };
                                     ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Label::new(format!(
-                                                "{} · {when}",
-                                                folder.display()
-                                            ))
-                                            .truncate(),
+                                        let mut job =
+                                            path_label(ui, "", folder, false, &tail, None);
+                                        job.append(
+                                            &format!(" · {when}"),
+                                            0.,
+                                            egui::text::TextFormat::simple(
+                                                egui::TextStyle::Body.resolve(ui.style()),
+                                                ui.visuals().text_color(),
+                                            ),
                                         );
+                                        ui.add(egui::Label::new(job).truncate());
                                         if h.button(ui, "Remove", false, true, false) {
                                             remove = Some(i);
                                         }
@@ -14169,17 +14199,14 @@ impl Viewer {
                         );
                         // The newest few here; all of them in their own window.
                         for file in files.iter().take(3) {
-                            h.note(
+                            let job = small_path_label(
                                 ui,
-                                RichText::new(format!(
-                                    "{} · {}: {}",
-                                    file.path.display(),
-                                    file.kinds(),
-                                    file.reason
-                                ))
-                                .small()
-                                .color(MUTED),
+                                &file.path,
+                                true,
+                                &tail,
+                                &format!(" · {}: {}", file.kinds(), file.reason),
                             );
+                            h.job_note(ui, job, false);
                         }
                         ui.horizontal(|ui| {
                             if h.button(
@@ -14304,18 +14331,22 @@ impl Viewer {
                             format!("Thumbnail cache, last write error: {error}"),
                         );
                     }
-                    h.note(
-                        ui,
-                        if s.thumbnail_cache_dir.as_os_str().is_empty() {
-                            "Thumbnail cache folder: default (inside the NoirView data folder)"
-                                .to_owned()
-                        } else {
-                            format!(
-                                "Thumbnail cache folder: {}",
-                                s.thumbnail_cache_dir.join(CACHE_FOLDER).display()
-                            )
-                        },
-                    );
+                    if s.thumbnail_cache_dir.as_os_str().is_empty() {
+                        h.note(
+                            ui,
+                            "Thumbnail cache folder: default (inside the NoirView data folder)",
+                        );
+                    } else {
+                        h.path_note(
+                            ui,
+                            "Thumbnail cache folder: ",
+                            &s.thumbnail_cache_dir.join(CACHE_FOLDER),
+                            false,
+                            &tail,
+                            None,
+                            false,
+                        );
+                    }
                     ui.horizontal(|ui| {
                         if h.button(ui, "Choose cache folder", false, true, false) {
                             actions.push("cache_dir");
@@ -14445,10 +14476,8 @@ impl Viewer {
                                 remove = Some(i);
                             }
                             h.note(ui, p.file_name().unwrap_or_default().to_string_lossy());
-                            h.note(
-                                ui,
-                                RichText::new(p.display().to_string()).small().color(MUTED),
-                            );
+                            let job = small_path_label(ui, p, true, &tail, "");
+                            h.job_note(ui, job, false);
                         });
                     });
                 }
@@ -14529,16 +14558,23 @@ impl Viewer {
             9 => {
                 if h.section(ui, "Backups & restore") {
                     if let Some(store) = &self.store {
-                        h.note(
+                        h.path_note(
                             ui,
-                            format!("State: {}", crate::state::database_path(store).display()),
+                            "State: ",
+                            &crate::state::database_path(store),
+                            true,
+                            &tail,
+                            None,
+                            false,
                         );
-                        h.note(
+                        h.path_note(
                             ui,
-                            format!(
-                                "Primary backups: {}",
-                                store.exe_dir.join("backups").display()
-                            ),
+                            "Primary backups: ",
+                            &store.exe_dir.join("backups"),
+                            false,
+                            &tail,
+                            None,
+                            false,
                         );
                     }
                     h.note(ui, "Primary backups are stored beside the executable. That folder must be writable.");
@@ -15244,7 +15280,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 let files = crate::failures::by_file(&recent);
                 egui::ScrollArea::vertical().max_height(420.).auto_shrink([false, true]).show(ui, |ui| {
                     for file in &files {
-                        ui.label(RichText::new(file.path.display().to_string()).strong());
+                        ui.label(path_label(ui, "", &file.path, true, &self.lib.settings.path_tail_other, Some(ui.visuals().strong_text_color())));
                         ui.label(RichText::new(format!("{}: {}", file.kinds(), file.reason)).small().color(MUTED));
                         ui.add_space(4.);
                     }
@@ -19979,6 +20015,42 @@ mod tests {
         assert_eq!(v.lib.settings.hover_preview_ms, 1200);
         v.exit_move_grid();
         assert_eq!(v.lib.settings.hover_preview_ms, 400);
+    }
+    #[test]
+    fn paths_on_the_settings_pages_have_their_last_folders_coloured() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 3);
+        v.lib.settings.destination = PathBuf::from("/home/a/Kuvat/Kesa");
+        v.lib.settings.thumbnail_cache_dir = PathBuf::from("/home/a/Cache");
+        v.lib.settings.path_tail_settings.folders = 2;
+        v.lib.settings.path_tail_settings.no_slashes = true;
+        let yellow = {
+            let [r, g, b, a] = v.lib.settings.path_tail_settings.color;
+            Color32::from_rgba_unmultiplied(r, g, b, a)
+        };
+        // The coloured parts of the texts drawn on a page.
+        let coloured = |v: &mut Viewer, page: usize| {
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    v.settings_controls(ui, page, &mut false, &mut vec![]);
+                });
+            });
+            let mut parts = vec![];
+            for shape in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &shape.shape {
+                    for section in &t.galley.job.sections {
+                        if section.format.color == yellow {
+                            parts.push(t.galley.job.text[section.byte_range.clone()].to_owned());
+                        }
+                    }
+                }
+            }
+            parts
+        };
+        assert!(coloured(&mut v, 4).contains(&"Kuvat Kesa".to_owned()));
+        assert!(coloured(&mut v, 6).iter().any(|p| p.starts_with("Cache ")));
+        v.lib.settings.path_tail_settings.on = false;
+        assert!(coloured(&mut v, 4).is_empty());
     }
     #[test]
     fn settings_sections_fold_and_stay_folded() {
