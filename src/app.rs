@@ -2633,6 +2633,10 @@ pub struct Viewer {
     fast_browsing: bool,
     /// This frame had input (smaller work slices, `view_build::slice`).
     frame_input: bool,
+    /// An image chosen by itself when images came into an empty view:
+    /// until the user does anything, the list's first image is shown as
+    /// more arrive (they come in any order).
+    auto_first: Option<PathBuf>,
     window_focused: bool,
     /// The open folder's images (each path once, shared with the view).
     files: crate::model::Files,
@@ -3051,6 +3055,7 @@ impl Viewer {
             recent_steps: Default::default(),
             fast_browsing: false,
             frame_input: false,
+            auto_first: None,
             window_focused: true,
             files: Default::default(),
             visible: VisibleFiles::default(),
@@ -3850,6 +3855,8 @@ impl Viewer {
         }
         if done && self.retire.available() {
             let built = self.view_build.take().unwrap().finish();
+            let before = self.current.clone();
+            let was_empty = self.visible.is_empty();
             self.retire.retire((
                 std::mem::replace(&mut self.visible, built.visible),
                 std::mem::replace(&mut self.nav, built.nav),
@@ -3868,6 +3875,15 @@ impl Viewer {
                 );
             }
             self.current = built.current;
+            if self.auto_first.is_some() && self.auto_first == before {
+                // Still the image chosen by itself: the list's first.
+                self.current = self.visible.path_at(0);
+                self.auto_first = self.current.clone();
+            } else if was_empty && before.is_none() && self.current.is_some() {
+                self.auto_first = self.current.clone();
+            } else {
+                self.auto_first = None;
+            }
             if lost && !self.grid {
                 // Random and Shuffle go on with an image not shown yet this
                 // round, not the one that happens to be at the deleted one's
@@ -15600,11 +15616,14 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                 })
                                 .unwrap_or_default();
                             let (from, to) = r.folders();
-                            let dest = to.first().map(|p| shown_path(p)).unwrap_or_default();
-                            egui::CollapsingHeader::new(format!(
-                                "{when} · {} image(s) to {dest}",
-                                r.items.len()
-                            ))
+                            let head = format!("{when} · {} image(s) to ", r.items.len());
+                            let title: egui::WidgetText = match to.first() {
+                                Some(dest) => {
+                                    path_label(ui, &head, dest, false, &tail, None).into()
+                                }
+                                None => head.into(),
+                            };
+                            egui::CollapsingHeader::new(title)
                             .id_salt(("move_record", i, r.at))
                             .default_open(i + 1 == records.len())
                             .show(ui, |ui| {
@@ -16911,6 +16930,16 @@ fn order_controls(ui: &mut egui::Ui, h: &mut Hover, order: &mut Order, id: &str)
 impl eframe::App for Viewer {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.frame_input = !raw.events.is_empty();
+        if raw.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::MouseWheel { .. }
+            )
+        }) {
+            self.auto_first = None;
+        }
         self.window_focused = raw.focused;
         // Unit tests drive these process-wide gates themselves.
         if !cfg!(test) {
@@ -18976,6 +19005,64 @@ mod tests {
         );
         v.navigate(false);
         assert_eq!(v.current.as_deref(), Some(Path::new("/p/04.jpg")));
+    }
+    #[test]
+    fn images_copied_into_an_emptied_folder_show_the_first_of_the_list() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 3);
+        // As the app: a new list only once the old ones can be let go.
+        let wait = |v: &mut Viewer| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !v.retire.available() {
+                v.retire.pump();
+                assert!(Instant::now() < end, "retire stalled");
+                std::thread::yield_now();
+            }
+        };
+        let arrive = |v: &mut Viewer, files: crate::model::Files| {
+            wait(v);
+            v.files_arrived(files);
+            finish_view(v, &ctx);
+        };
+        // Everything deleted in NoirView: nothing is shown.
+        let all = v.files.to_vec();
+        arrive(&mut v, crate::model::Files::default());
+        wait(&mut v);
+        v.files.retain(|_| false);
+        v.remove_from_view(&all);
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.current, None);
+        let list = |names: &[u32]| -> crate::model::Files {
+            names
+                .iter()
+                .map(|n| PathBuf::from(format!("/p/{n:03}.jpg")))
+                .collect()
+        };
+        // Copied in from Explorer: the 114th comes first, the others after.
+        arrive(&mut v, list(&[114]));
+        assert_eq!(v.current.as_deref(), Some(Path::new("/p/114.jpg")));
+        arrive(&mut v, list(&[100, 114, 120]));
+        arrive(&mut v, list(&(1..=150).collect::<Vec<_>>()));
+        assert_eq!(v.current.as_deref(), Some(Path::new("/p/001.jpg")));
+        // Once the user does something, the image shown stays.
+        let key = egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let mut raw = egui::RawInput {
+            events: vec![key],
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut v, &ctx, &mut raw);
+        v.navigate(true);
+        assert_eq!(v.current.as_deref(), Some(Path::new("/p/002.jpg")));
+        let mut more = list(&(1..=150).collect::<Vec<_>>()).to_vec();
+        more.push(PathBuf::from("/p/000.jpg"));
+        arrive(&mut v, more.into());
+        assert_eq!(v.current.as_deref(), Some(Path::new("/p/002.jpg")));
     }
     #[test]
     fn the_round_notice_goes_after_new_images_and_turning_it_off_starts_over() {
