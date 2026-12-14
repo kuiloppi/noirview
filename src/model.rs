@@ -630,6 +630,11 @@ pub struct Settings {
     /// Folder paths shown with forward slashes (D:/Photos) instead of
     /// backslashes.
     pub path_forward_slashes: bool,
+    /// Paths on the Settings pages: the last folders in their own colour.
+    pub path_tail_settings: PathTail,
+    /// Paths elsewhere (title, Info, Move dialog, move history): the last
+    /// folders in their own colour.
+    pub path_tail_other: PathTail,
     /// The image view's title shows the folder before the image name.
     pub image_title_folder: bool,
     /// Where each kind of file dialog was last left (Windows; screen pixels).
@@ -672,6 +677,8 @@ pub struct Settings {
     pub move_grid_frame: bool,
     /// Settings' search allows typos and word starts.
     pub settings_search_loose: bool,
+    /// Settings sections folded shut ("page/title").
+    pub settings_folded: BTreeSet<String>,
     /// Opacity of the outlines round settings that match the search.
     pub settings_search_opacity: f32,
     pub move_grid_frame_width: f32,
@@ -802,6 +809,17 @@ pub struct Settings {
     pub delete_close_opacity: f32,
     pub delete_undo_opacity: f32,
     pub delete_lock_opacity: f32,
+    /// The restore and lock buttons' own diameters (the ×: `close_size`),
+    /// and the lock's picture's size in its button.
+    pub delete_undo_size: f32,
+    pub delete_lock_size: f32,
+    pub delete_lock_icon: f32,
+    /// The image's place (`23 / 41`) above the trash button (single image
+    /// view): text size, gap to the button and opacity.
+    pub delete_counter: bool,
+    pub delete_counter_size: f32,
+    pub delete_counter_gap: f32,
+    pub delete_counter_opacity: f32,
     pub delete_pos_locked: bool,
     /// The floating Move button's own look, as the trash button's: size,
     /// opacity, border, its small buttons (×, restore marks, lock) and
@@ -816,6 +834,13 @@ pub struct Settings {
     pub move_close_opacity: f32,
     pub move_restore_opacity: f32,
     pub move_lock_opacity: f32,
+    pub move_restore_size: f32,
+    pub move_lock_size: f32,
+    pub move_lock_icon: f32,
+    /// The colour of `move_marked_grey` (the Move button on a marked image).
+    pub move_marked_color: [u8; 4],
+    /// The trash grid's tiles show the "✖ TRASH" mark.
+    pub trash_grid_marks: bool,
     pub move_pos_locked: bool,
     /// The keyword-saving note and the closing notice: text size, opacity
     /// and where each was moved (None: the default place).
@@ -951,6 +976,8 @@ impl Default for Settings {
             round_notice_image_only: true,
             preview_close_move_dir: "any".into(),
             path_forward_slashes: false,
+            path_tail_settings: PathTail::default(),
+            path_tail_other: PathTail::default(),
             image_title_folder: false,
             title_raise: 0.,
             dialog_places: BTreeMap::new(),
@@ -975,6 +1002,7 @@ impl Default for Settings {
             move_mark_offset: [0., 30.],
             move_grid_frame: true,
             settings_search_loose: false,
+            settings_folded: BTreeSet::new(),
             settings_search_opacity: 1.,
             move_grid_frame_width: 4.,
             move_grid_frame_color: [90, 160, 255, 255],
@@ -1093,6 +1121,13 @@ impl Default for Settings {
             delete_close_opacity: 0.92,
             delete_undo_opacity: 0.92,
             delete_lock_opacity: 0.92,
+            delete_undo_size: 26.,
+            delete_lock_size: 22.,
+            delete_lock_icon: 0.55,
+            delete_counter: false,
+            delete_counter_size: 16.,
+            delete_counter_gap: 6.,
+            delete_counter_opacity: 0.8,
             delete_pos_locked: false,
             move_size: 100.,
             move_opacity: 0.92,
@@ -1104,6 +1139,11 @@ impl Default for Settings {
             move_close_opacity: 0.92,
             move_restore_opacity: 0.92,
             move_lock_opacity: 0.92,
+            move_restore_size: 26.,
+            move_lock_size: 22.,
+            move_lock_icon: 0.55,
+            move_marked_color: [96, 98, 104, 255],
+            trash_grid_marks: true,
             move_pos_locked: false,
             save_note_size: 14.,
             save_note_opacity: 0.95,
@@ -1157,6 +1197,71 @@ impl Default for Settings {
 }
 /// `path` as shown to the user: without Windows' `\\?\` prefix (`\\?\UNC\` → `\\`),
 /// which canonical paths carry.
+/// How a shown path's last folders stand out: on, how many, without the
+/// separators between them, and their colour.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PathTail {
+    pub on: bool,
+    pub folders: u32,
+    pub no_slashes: bool,
+    pub color: [u8; 4],
+}
+impl Default for PathTail {
+    fn default() -> Self {
+        Self {
+            on: true,
+            folders: 1,
+            no_slashes: false,
+            color: [236, 202, 72, 255],
+        }
+    }
+}
+/// A shown path split into plain and coloured parts. `folder_end` is where
+/// its folder part ends (the text after it, such as a file name, stays
+/// plain); the last `tail.folders` folders before it are coloured, and with
+/// `no_slashes` the separators between them become spaces.
+pub fn path_segments(text: &str, folder_end: usize, tail: &PathTail) -> Vec<(String, bool)> {
+    let folder_end = folder_end.min(text.len());
+    let sep = |c: char| c == '\\' || c == '/';
+    let folder = &text[..folder_end];
+    let core = folder.trim_end_matches(sep);
+    if !tail.on || tail.folders == 0 || core.is_empty() {
+        return vec![(text.to_owned(), false)];
+    }
+    let mut start = core.len();
+    let mut left = tail.folders;
+    while left > 0 {
+        match core[..start].trim_end_matches(sep).rfind(sep) {
+            Some(i) => {
+                start = i + 1;
+                left -= 1;
+            }
+            None => {
+                start = 0;
+                break;
+            }
+        }
+    }
+    let mut coloured = core[start..].to_owned();
+    if tail.no_slashes {
+        coloured = coloured
+            .split(sep)
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let mut out = Vec::new();
+    if start > 0 {
+        out.push((core[..start].to_owned(), false));
+    }
+    out.push((coloured, true));
+    let rest = &text[core.len()..];
+    if !rest.is_empty() {
+        out.push((rest.to_owned(), false));
+    }
+    out
+}
 pub fn shown_path(path: &Path) -> String {
     let s = path.display().to_string();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
@@ -1483,6 +1588,7 @@ pub const DEFAULT_PROFILE: &str = "Default";
 /// profiles themselves and remembered places.
 pub const PROFILE_EXCLUDED: &[&str] = &[
     "profiles",
+    "settings_folded",
     "active_profile",
     "dialog_places",
     "move_grid_own",
@@ -2811,6 +2917,52 @@ fn listing_key(path: &Path) -> std::ffi::OsString {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shown_path_colours_its_last_folders() {
+        let t = |folders, no_slashes| PathTail {
+            on: true,
+            folders,
+            no_slashes,
+            color: [0; 4],
+        };
+        let parts = |text: &str, end, tail| path_segments(text, end, &tail);
+        let p = r"C:\Pics\2024\Summer\a.jpg";
+        let end = p.rfind('\\').unwrap() + 1;
+        assert_eq!(
+            parts(p, end, t(1, false)),
+            vec![
+                (r"C:\Pics\2024\".to_owned(), false),
+                ("Summer".to_owned(), true),
+                (r"\a.jpg".to_owned(), false)
+            ]
+        );
+        assert_eq!(
+            parts(p, end, t(2, true)),
+            vec![
+                (r"C:\Pics\".to_owned(), false),
+                ("2024 Summer".to_owned(), true),
+                (r"\a.jpg".to_owned(), false)
+            ]
+        );
+        // A folder path: all of it is the folder part.
+        let f = "/home/a/kept/";
+        assert_eq!(
+            parts(f, f.len(), t(1, false)),
+            vec![
+                ("/home/a/".to_owned(), false),
+                ("kept".to_owned(), true),
+                ("/".to_owned(), false)
+            ]
+        );
+        // More folders than the path has: all of it.
+        assert_eq!(
+            parts("D:/x", 4, t(5, false)),
+            vec![("D:/x".to_owned(), true)]
+        );
+        let mut off = t(1, false);
+        off.on = false;
+        assert_eq!(parts(p, end, off), vec![(p.to_owned(), false)]);
+    }
     #[test]
     fn shown_paths_have_no_windows_verbatim_prefix() {
         assert_eq!(shown_path(Path::new(r"\\?\C:\Pics\kept")), r"C:\Pics\kept");

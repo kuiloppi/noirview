@@ -76,6 +76,8 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "fullscreen_image_only",
         "image_title_folder",
         "path_forward_slashes",
+        "path_tail_settings",
+        "path_tail_other",
         "title_raise",
     ],
     &[
@@ -214,6 +216,13 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "delete_undo_opacity",
         "delete_lock_opacity",
         "delete_pos_locked",
+        "delete_undo_size",
+        "delete_lock_size",
+        "delete_lock_icon",
+        "delete_counter",
+        "delete_counter_size",
+        "delete_counter_gap",
+        "delete_counter_opacity",
         "move_color",
         "move_size",
         "move_opacity",
@@ -226,6 +235,10 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "move_restore_opacity",
         "move_lock_opacity",
         "move_pos_locked",
+        "move_restore_size",
+        "move_lock_size",
+        "move_lock_icon",
+        "move_marked_color",
         "move_counter",
         "move_counter_size",
         "move_counter_gap",
@@ -252,6 +265,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "move_grid_row",
         "move_grid_browse",
         "move_grid_marks",
+        "trash_grid_marks",
         "move_x_color",
         "move_x_corner",
         "move_x_offset",
@@ -360,8 +374,10 @@ struct TagJob {
 struct FloatLock {
     /// The button (0: trash, 1: move) holding the pointer, and where.
     held: Option<(u8, Pos2)>,
-    /// Let go there: not held again until the pointer leaves the zone.
-    wait_leave: bool,
+    /// Let go there (a bit per button): not held again until the pointer
+    /// leaves that button's zone. Each its own: the other button's zone,
+    /// which the pointer is not in, must not clear it.
+    wait_leave: u8,
     /// The buttons whose zone was drawn this frame.
     seen: u8,
     /// A left press acted: the button's own click on its release is not a
@@ -395,10 +411,13 @@ impl FloatLock {
     ) -> (LockStep, Option<Pos2>) {
         self.seen |= 1 << button;
         let inside = pointer.is_some_and(|p| p.distance(zone.0) <= zone.1);
+        let bit = 1u8 << button;
         if !allowed {
             if self.holds(button) {
                 self.held = None;
-                self.wait_leave = inside;
+                if inside {
+                    self.wait_leave |= bit;
+                }
                 return (LockStep::Released, None);
             }
             return (LockStep::Nothing, None);
@@ -406,7 +425,7 @@ impl FloatLock {
         if let Some((_, at)) = self.held.filter(|(b, _)| *b == button) {
             if clicks.1 {
                 self.held = None;
-                self.wait_leave = true;
+                self.wait_leave |= bit;
                 return (LockStep::Released, None);
             }
             // Off the window too (a fast move): put back.
@@ -418,12 +437,10 @@ impl FloatLock {
             };
             return (step, warp);
         }
-        if self.held.is_none() {
-            if !inside {
-                self.wait_leave = false;
-            } else if !self.wait_leave {
-                self.held = Some((button, zone.0));
-            }
+        if !inside {
+            self.wait_leave &= !bit;
+        } else if self.held.is_none() && self.wait_leave & bit == 0 {
+            self.held = Some((button, zone.0));
         }
         (LockStep::Nothing, None)
     }
@@ -852,6 +869,11 @@ struct Hover {
     found: Vec<String>,
     /// Where the first match was drawn.
     first_found: Option<Rect>,
+    /// Settings sections folded shut ("page/title"), the page drawn, and
+    /// its sections as drawn (key, open).
+    folded: std::collections::BTreeSet<String>,
+    fold_page: usize,
+    fold_seen: Vec<(String, bool)>,
 }
 impl Hover {
     /// A control, text or title with the search words: outlined, listed.
@@ -983,12 +1005,73 @@ impl Hover {
         self.found(ui, r.rect, &words);
         r
     }
-    /// A section's title within a Settings page (found by the search too).
-    fn section(&mut self, ui: &mut egui::Ui, title: &str) {
+    /// A path with its last folders in their own colour (found by the
+    /// search too).
+    #[allow(clippy::too_many_arguments)]
+    fn path_note(
+        &mut self,
+        ui: &mut egui::Ui,
+        prefix: &str,
+        path: &Path,
+        file: bool,
+        tail: &PathTail,
+        color: Option<Color32>,
+        truncate: bool,
+    ) -> egui::Response {
+        let job = path_label(ui, prefix, path, file, tail, color);
+        let words = job.text.clone();
+        let mut label = egui::Label::new(job);
+        if truncate {
+            label = label.truncate();
+        }
+        let r = ui.add(label);
+        self.found(ui, r.rect, &words);
+        r
+    }
+    /// A section's title within a Settings page (found by the search
+    /// too); a click folds or unfolds it. Whether its settings are shown
+    /// (always while searching).
+    fn section(&mut self, ui: &mut egui::Ui, title: &str) -> bool {
         ui.add_space(14.);
-        let r = ui.label(RichText::new(title).strong().size(15.).color(GREEN));
-        self.found(ui, r.rect, title);
+        let key = format!("{}/{title}", self.fold_page);
+        let row = ui.horizontal(|ui| {
+            ui.add_space(14.);
+            ui.label(RichText::new(title).strong().size(15.).color(GREEN));
+        });
+        let rect = row.response.rect;
+        let r = ui
+            .interact(rect, ui.id().with(("section", &key)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if r.clicked() && self.search.is_empty() && !self.folded.remove(&key) {
+            self.folded.insert(key.clone());
+        }
+        let shut = self.folded.contains(&key);
+        let open = !shut || !self.search.is_empty();
+        let c = Pos2::new(rect.left() + 5., rect.center().y);
+        let points = if open {
+            vec![
+                c + Vec2::new(-4.5, -2.5),
+                c + Vec2::new(4.5, -2.5),
+                c + Vec2::new(0., 3.5),
+            ]
+        } else {
+            vec![
+                c + Vec2::new(-2.5, -4.5),
+                c + Vec2::new(3.5, 0.),
+                c + Vec2::new(-2.5, 4.5),
+            ]
+        };
+        let color = if r.hovered() {
+            GREEN
+        } else {
+            GREEN.gamma_multiply(0.7)
+        };
+        ui.painter()
+            .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        self.found(ui, rect, title);
+        self.fold_seen.push((key, !shut));
         ui.add_space(2.);
+        open
     }
     fn check(&mut self, ui: &mut egui::Ui, value: &mut bool, label: &str) {
         let r = ui.checkbox(value, label);
@@ -1282,7 +1365,75 @@ fn page_order_label(order: crate::model::Order) -> &'static str {
 /// NOIRVIEW, "/" and the title on one baseline: each glyph's baseline is
 /// known, so the smaller title is placed by it, then raised by `raise`
 /// points. A long title is cut with "…" (the whole of it on hover).
-fn title_line(ui: &mut egui::Ui, title: Option<String>, width: f32, raise: f32) {
+/// `prefix` and then a shown path whose last folders stand out (see
+/// `PathTail`); a file's own name stays plain.
+fn path_job(
+    prefix: &str,
+    path: &Path,
+    file: bool,
+    tail: &PathTail,
+    font: egui::FontId,
+    base: Color32,
+) -> egui::text::LayoutJob {
+    let text = shown_path(path);
+    let end = if file {
+        text.rfind(['\\', '/']).map_or(0, |i| i + 1)
+    } else {
+        text.len()
+    };
+    text_path_job(prefix, &text, end, tail, font, base)
+}
+fn text_path_job(
+    prefix: &str,
+    text: &str,
+    folder_end: usize,
+    tail: &PathTail,
+    font: egui::FontId,
+    base: Color32,
+) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    let plain = TextFormat::simple(font.clone(), base);
+    if !prefix.is_empty() {
+        job.append(prefix, 0., plain.clone());
+    }
+    let [r, g, b, a] = tail.color;
+    let coloured = TextFormat::simple(font, Color32::from_rgba_unmultiplied(r, g, b, a));
+    for (part, lit) in path_segments(text, folder_end, tail) {
+        job.append(
+            &part,
+            0.,
+            if lit { coloured.clone() } else { plain.clone() },
+        );
+    }
+    job
+}
+/// A path label in the body font and text colour (or `color`).
+fn path_label(
+    ui: &egui::Ui,
+    prefix: &str,
+    path: &Path,
+    file: bool,
+    tail: &PathTail,
+    color: Option<Color32>,
+) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    path_job(
+        prefix,
+        path,
+        file,
+        tail,
+        font,
+        color.unwrap_or_else(|| ui.visuals().text_color()),
+    )
+}
+fn title_line(
+    ui: &mut egui::Ui,
+    title: Option<(String, usize)>,
+    tail_style: &PathTail,
+    width: f32,
+    raise: f32,
+) {
     use egui::text::{LayoutJob, TextFormat};
     let format =
         |size: f32, color: Color32| TextFormat::simple(egui::FontId::proportional(size), color);
@@ -1298,8 +1449,15 @@ fn title_line(ui: &mut egui::Ui, title: Option<String>, width: f32, raise: f32) 
             .and_then(|r| r.glyphs.first())
             .map_or(g.size().y, |glyph| glyph.pos.y)
     };
-    let tail = title.as_ref().map(|t| {
-        let mut job = LayoutJob::single_section(t.clone(), format(12., MUTED));
+    let tail = title.as_ref().map(|(t, folder_end)| {
+        let mut job = text_path_job(
+            "",
+            t,
+            *folder_end,
+            tail_style,
+            egui::FontId::proportional(12.),
+            MUTED,
+        );
         job.wrap.max_width = (width - head.size().x - 8.).max(40.);
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
@@ -1316,7 +1474,7 @@ fn title_line(ui: &mut egui::Ui, title: Option<String>, width: f32, raise: f32) 
         Sense::hover(),
     );
     let origin = rect.min;
-    if let (Some(t), Some(title)) = (&tail, &title) {
+    if let (Some(t), Some((title, _))) = (&tail, &title) {
         if t.elided {
             response.on_hover_text(title.clone());
         }
@@ -1939,7 +2097,9 @@ fn bar_buttons_editor(
     s: &mut crate::model::Settings,
     tab: &mut &'static str,
 ) {
-    h.section(ui, "Buttons on the bars");
+    if !h.section(ui, "Buttons on the bars") {
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         for (bar, label) in [
             ("toolbar", "Toolbar"),
@@ -2161,12 +2321,45 @@ fn close_center(center: Pos2, radius: f32, close_size: f32, angle: f32) -> Pos2 
     let a = angle.to_radians();
     center + Vec2::new(a.cos(), -a.sin()) * (radius + close_size / 2. + CLOSE_GAP)
 }
-/// The `k`th small button round a floating button: 0 the × (at `angle`),
-/// 1 the next one clockwise, -1 the one before it.
-fn small_center(center: Pos2, radius: f32, size: f32, angle: f32, k: f32) -> Pos2 {
+/// A small button round a floating button: `k` 0 the × (at `angle`, its
+/// diameter `x`), 1 the next one clockwise, -1 the one before it (diameter
+/// `size`); each just clear of the ×.
+fn small_center(center: Pos2, radius: f32, x: f32, size: f32, angle: f32, k: f32) -> Pos2 {
+    if k == 0. {
+        return close_center(center, radius, x, angle);
+    }
     let ring = radius + size / 2. + CLOSE_GAP;
-    let step = 2. * ((size + 4.) / (2. * ring)).clamp(0., 1.).asin();
+    let apart = (x + size) / 2. + 4.;
+    let step = 2. * (apart / (2. * ring)).clamp(0., 1.).asin();
     close_center(center, radius, size, angle - k * step.to_degrees())
+}
+/// The image's place (`23 / 41`) above a floating button: text `size`,
+/// `gap` above its top, `alpha`; on a layer of its own (`id`).
+fn paint_place_above(
+    ctx: &egui::Context,
+    id: &'static str,
+    top: Pos2,
+    text: String,
+    size: f32,
+    gap: f32,
+    alpha: u8,
+) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new(id)));
+    let anchor = top - Vec2::new(0., gap);
+    let galley = painter.layout_no_wrap(
+        text,
+        egui::FontId::proportional(size),
+        Color32::from_white_alpha(alpha),
+    );
+    let rect = egui::Align2::CENTER_BOTTOM
+        .anchor_size(anchor, galley.size())
+        .expand2(Vec2::new(size * 0.35, size * 0.1));
+    painter.rect_filled(
+        rect,
+        size * 0.3,
+        Color32::from_black_alpha((alpha as f32 * 0.55) as u8),
+    );
+    painter.galley(rect.center() - galley.size() / 2., galley, Color32::WHITE);
 }
 /// A small round button beside a floating button (×, restore, lock),
 /// dark, with `opacity` and a border unless `border` is none.
@@ -2199,6 +2392,7 @@ fn float_small_button(
     r
 }
 /// The lock beside a floating button: a locked button stays where it is.
+#[allow(clippy::too_many_arguments)]
 fn float_lock_button(
     ui: &mut egui::Ui,
     at: Pos2,
@@ -2207,6 +2401,7 @@ fn float_lock_button(
     opacity: f32,
     border: Option<Color32>,
     locked: bool,
+    icon: f32,
 ) -> bool {
     let r = float_small_button(ui, at, size, id, opacity, border).on_hover_text(if locked {
         "Unlock: the button can be dragged again"
@@ -2214,12 +2409,28 @@ fn float_lock_button(
         "Lock the button where it is"
     });
     let fade = if locked { 1. } else { 0.55 };
-    crate::icons::paint(
-        ui.painter(),
-        at,
-        if locked { Icon::Lock } else { Icon::Unlock },
-        Color32::from_white_alpha((255. * opacity * fade) as u8),
-    );
+    let color = Color32::from_white_alpha((255. * opacity * fade) as u8);
+    // A padlock as large as set (a share of the button): a body and a
+    // shackle, open when unlocked.
+    let u = size * icon.clamp(0.2, 1.);
+    let stroke = Stroke::new((u * 0.09).max(1.), color);
+    let body = Rect::from_center_size(at + Vec2::new(0., u * 0.18), Vec2::new(u * 0.62, u * 0.46));
+    let p = ui.painter();
+    p.rect_stroke(body, u * 0.06, stroke, egui::StrokeKind::Middle);
+    let (l, r2) = (body.left() + u * 0.13, body.right() - u * 0.13);
+    let top = body.top() - u * 0.3;
+    let right_end = if locked { body.top() } else { top + u * 0.1 };
+    p.add(egui::Shape::line(
+        vec![
+            Pos2::new(l, body.top()),
+            Pos2::new(l, top + u * 0.08),
+            Pos2::new(l + u * 0.06, top),
+            Pos2::new(r2 - u * 0.06, top),
+            Pos2::new(r2, top + u * 0.08),
+            Pos2::new(r2, right_end),
+        ],
+        stroke,
+    ));
     r.clicked()
 }
 fn tag_label(name: &str) -> std::borrow::Cow<'_, str> {
@@ -2595,6 +2806,8 @@ pub struct Viewer {
     /// matches per page.
     settings_last_query: String,
     settings_counts: Vec<usize>,
+    /// The shown Settings page's sections as last drawn (key, open).
+    settings_sections: Vec<(String, bool)>,
     /// A profile to switch to (Settings or the right-click menu).
     pending_profile: Option<String>,
     /// Naming a profile: the one renamed (none: a new one) and the text.
@@ -2924,6 +3137,7 @@ impl Viewer {
             settings_scrolled: None,
             settings_last_query: String::new(),
             settings_counts: Vec::new(),
+            settings_sections: Vec::new(),
             pending_profile: None,
             profile_edit: None,
             favorite_anchor: None,
@@ -5793,13 +6007,14 @@ impl Viewer {
                     return;
                 }
                 ui.add_space(14.);
-                let title = self.top_title(grid_tiles);
+                let title = self.top_title_parts(grid_tiles);
+                let tail_style = self.lib.settings.path_tail_other;
                 let raise = self.lib.settings.title_raise.clamp(-6., 6.);
                 ui.horizontal(|ui| {
                     ui.add_space(20.);
                     // Room is left for Info, ? and Settings at the right.
                     let width = (ui.available_width() - 240.).max(160.);
-                    title_line(ui, title, width, raise);
+                    title_line(ui, title, &tail_style, width, raise);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(16.);
                         if self
@@ -5892,7 +6107,12 @@ impl Viewer {
     /// The top bar's text after NOIRVIEW: the shown image's name, or on the
     /// grid page its first and last image (or the first and "…"), with the
     /// folder and the number of images when chosen (Settings → Image view).
+    #[cfg(test)]
     fn top_title(&mut self, grid_tiles: bool) -> Option<String> {
+        self.top_title_parts(grid_tiles).map(|(t, _)| t)
+    }
+    /// The top title and where its folder part ends (0: none).
+    fn top_title_parts(&mut self, grid_tiles: bool) -> Option<(String, usize)> {
         let name = |p: &Path| {
             p.file_name()
                 .unwrap_or_default()
@@ -5902,7 +6122,7 @@ impl Viewer {
         let forward = self.lib.settings.path_forward_slashes;
         let folder = |p: &Path| {
             p.parent().map(|dir| {
-                let text = format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR);
+                let text = format!("{}{}", shown_path(dir), std::path::MAIN_SEPARATOR);
                 if forward {
                     text.replace('\\', "/")
                 } else {
@@ -5912,8 +6132,11 @@ impl Viewer {
         };
         if !grid_tiles {
             let p = self.current.as_deref()?;
-            let dir = folder(p).filter(|_| self.lib.settings.image_title_folder);
-            return Some(dir.unwrap_or_default() + &name(p));
+            let dir = folder(p)
+                .filter(|_| self.lib.settings.image_title_folder)
+                .unwrap_or_default();
+            let end = dir.len();
+            return Some((dir + &name(p), end));
         }
         let (page, _) = self.page_paths();
         let first = page.first()?;
@@ -5924,6 +6147,7 @@ impl Viewer {
                 title.push_str(&dir);
             }
         }
+        let end = title.len();
         title.push_str(&name(first));
         if s.grid_caption_range {
             if let Some(last) = page.last().filter(|l| *l != first) {
@@ -5936,7 +6160,7 @@ impl Viewer {
         if s.grid_caption_count {
             title.push_str(&format!(" ({} images)", self.visible.len()));
         }
-        Some(title)
+        Some((title, end))
     }
     fn draw_image(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, area: Rect) {
         let Some(path) = self.current.clone() else {
@@ -6635,7 +6859,9 @@ impl Viewer {
             }
             // Marked to move in the single view: the same mark (it changes
             // nothing in the grid).
-            let mark = if self.move_grid.is_some() {
+            let mark = if self.trash_grid() {
+                self.lib.settings.trash_grid_marks
+            } else if self.move_grid.is_some() {
                 self.lib.settings.move_grid_marks
             } else {
                 self.lib.settings.grid_move_marks
@@ -11066,7 +11292,11 @@ impl Viewer {
             .constrain(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let margin = close_margin(s.move_close_size);
+                let margin = close_margin(
+                    s.move_close_size
+                        .max(s.move_restore_size)
+                        .max(s.move_lock_size),
+                );
                 let (rect, _) =
                     ui.allocate_exact_size(Vec2::splat(size + margin * 2.), Sense::hover());
                 let center = rect.center();
@@ -11080,7 +11310,7 @@ impl Viewer {
                 // Marking: a ring in the marking colour, full when marked
                 // (and a grey button, if chosen).
                 let fill = if self.marking && marked && s.move_marked_grey {
-                    [96, 98, 104, s.move_color[3]]
+                    s.move_marked_color
                 } else {
                     s.move_color
                 };
@@ -11088,28 +11318,15 @@ impl Viewer {
                 // The image's place above the button.
                 if s.move_counter {
                     if let Some(at) = self.visible.position_of_path(&current) {
-                        let size = s.move_counter_size;
-                        let alpha = (255. * s.move_counter_opacity * opacity) as u8;
-                        let painter = ui.ctx().layer_painter(egui::LayerId::new(
-                            egui::Order::Foreground,
-                            Id::new("floating_move_counter"),
-                        ));
-                        let anchor = center - Vec2::new(0., radius + s.move_counter_gap);
-                        let text = format!("{} / {}", at + 1, self.visible.len());
-                        let galley = painter.layout_no_wrap(
-                            text,
-                            egui::FontId::proportional(size),
-                            Color32::from_white_alpha(alpha),
+                        paint_place_above(
+                            ui.ctx(),
+                            "floating_move_counter",
+                            center - Vec2::new(0., radius),
+                            format!("{} / {}", at + 1, self.visible.len()),
+                            s.move_counter_size,
+                            s.move_counter_gap,
+                            (255. * s.move_counter_opacity * opacity) as u8,
                         );
-                        let rect = egui::Align2::CENTER_BOTTOM
-                            .anchor_size(anchor, galley.size())
-                            .expand2(Vec2::new(size * 0.35, size * 0.1));
-                        painter.rect_filled(
-                            rect,
-                            size * 0.3,
-                            Color32::from_black_alpha((alpha as f32 * 0.55) as u8),
-                        );
-                        painter.galley(rect.center() - galley.size() / 2., galley, Color32::WHITE);
                     }
                 }
                 let ring = if self.marking {
@@ -11120,7 +11337,8 @@ impl Viewer {
                 } else {
                     Stroke::new(s.move_border_width, color(s.move_border_color))
                 };
-                if self.marking || s.move_border {
+                // The marking ring is the border while marking (none without).
+                if s.move_border {
                     ui.painter().circle_stroke(center, radius, ring);
                 }
                 let border = s.move_border.then(|| {
@@ -11173,7 +11391,7 @@ impl Viewer {
                     }
                 }
                 let small = s.move_close_size;
-                let close = small_center(center, radius, small, s.move_close_angle, 0.);
+                let close = small_center(center, radius, small, small, s.move_close_angle, 0.);
                 let r = float_small_button(
                     ui,
                     close,
@@ -11191,15 +11409,23 @@ impl Viewer {
                     egui::FontId::proportional(small * 0.7),
                     Color32::from_white_alpha((255. * s.move_close_opacity) as u8),
                 );
-                let at = small_center(center, radius, small, s.move_close_angle, -1.);
+                let at = small_center(
+                    center,
+                    radius,
+                    small,
+                    s.move_lock_size,
+                    s.move_close_angle,
+                    -1.,
+                );
                 lock_clicked = float_lock_button(
                     ui,
                     at,
-                    small,
+                    s.move_lock_size,
                     Id::new("move_lock"),
                     s.move_lock_opacity,
                     border,
                     s.move_pos_locked,
+                    s.move_lock_icon,
                 );
                 if r.clicked() {
                     // Closing the button ends marking and clears its marks
@@ -11210,11 +11436,18 @@ impl Viewer {
                 // While marking: the marks cleared last can come back.
                 if self.marking && !self.previous_marks.is_empty() {
                     // Beside the × on its right, as the trash button's restore.
-                    let at = small_center(center, radius, small, s.move_close_angle, 1.);
+                    let at = small_center(
+                        center,
+                        radius,
+                        small,
+                        s.move_restore_size,
+                        s.move_close_angle,
+                        1.,
+                    );
                     let r = float_small_button(
                         ui,
                         at,
-                        small,
+                        s.move_restore_size,
                         Id::new("move_restore"),
                         s.move_restore_opacity,
                         border,
@@ -11327,7 +11560,8 @@ impl Viewer {
             .constrain(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                let margin = close_margin(s.close_size);
+                let margin =
+                    close_margin(s.close_size.max(s.delete_undo_size).max(s.delete_lock_size));
                 let (rect, _) =
                     ui.allocate_exact_size(Vec2::splat(size + margin * 2.), Sense::hover());
                 let center = rect.center();
@@ -11354,6 +11588,23 @@ impl Viewer {
                     s.delete_color
                 };
                 ui.painter().circle_filled(center, radius, color(fill));
+                // The image's place above the button (single image view).
+                if s.delete_counter && single {
+                    if let Some(at) = targets
+                        .first()
+                        .and_then(|p| self.visible.position_of_path(p))
+                    {
+                        paint_place_above(
+                            ui.ctx(),
+                            "floating_trash_counter",
+                            center - Vec2::new(0., radius),
+                            format!("{} / {}", at + 1, self.visible.len()),
+                            s.delete_counter_size,
+                            s.delete_counter_gap,
+                            (255. * s.delete_counter_opacity * opacity) as u8,
+                        );
+                    }
+                }
                 if s.delete_border {
                     ui.painter().circle_stroke(
                         center,
@@ -11394,7 +11645,8 @@ impl Viewer {
                 } else {
                     response
                 };
-                if marking {
+                // The marking ring is the border while marking (none without).
+                if marking && s.delete_border {
                     ui.painter().circle_stroke(
                         center,
                         radius,
@@ -11459,7 +11711,7 @@ impl Viewer {
                     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
                 });
                 let small = s.close_size;
-                let close = small_center(center, radius, small, s.close_angle, 0.);
+                let close = small_center(center, radius, small, small, s.close_angle, 0.);
                 let r = float_small_button(
                     ui,
                     close,
@@ -11477,15 +11729,23 @@ impl Viewer {
                     egui::FontId::proportional(small * 0.7),
                     Color32::from_white_alpha((255. * s.delete_close_opacity) as u8),
                 );
-                let at = small_center(center, radius, small, s.close_angle, -1.);
+                let at = small_center(
+                    center,
+                    radius,
+                    small,
+                    s.delete_lock_size,
+                    s.close_angle,
+                    -1.,
+                );
                 lock_clicked = float_lock_button(
                     ui,
                     at,
-                    small,
+                    s.delete_lock_size,
                     Id::new("trash_lock"),
                     s.delete_lock_opacity,
                     border,
                     s.delete_pos_locked,
+                    s.delete_lock_icon,
                 );
                 if r.clicked() {
                     self.set_delete_float(false);
@@ -11494,13 +11754,14 @@ impl Viewer {
                     }
                 }
                 // Restore deleted beside the ×, one button further round.
-                let undo = small_center(center, radius, small, s.close_angle, 1.);
+                let undo_size = s.delete_undo_size;
+                let undo = small_center(center, radius, small, undo_size, s.close_angle, 1.);
                 let restorable = self.restorable();
                 let can = restorable > 0 && !self.busy && !self.view_pending;
                 let r = float_small_button(
                     ui,
                     undo,
-                    small,
+                    undo_size,
                     Id::new("trash_undo"),
                     s.delete_undo_opacity,
                     border,
@@ -11517,7 +11778,7 @@ impl Viewer {
                     undo,
                     egui::Align2::CENTER_CENTER,
                     "↶",
-                    egui::FontId::monospace(small * 0.8),
+                    egui::FontId::monospace(undo_size * 0.8),
                     Color32::from_white_alpha((255. * s.delete_undo_opacity * fade) as u8),
                 );
                 if r.clicked() && can {
@@ -11691,13 +11952,51 @@ impl Viewer {
                         } else {
                             text
                         };
-                        let r = ui.add_sized(
-                            [160., 26.],
-                            egui::Button::new(text).selected(chosen).frame(chosen),
-                        );
-                        if self.hover.watch(r, false).clicked() {
-                            self.settings_tab = i;
-                        }
+                        // The chosen page: a smaller button after its name
+                        // folds or unfolds all its sections.
+                        let fold = chosen
+                            && counts.is_empty()
+                            && self.settings_sections.len() > 1
+                            && self
+                                .settings_sections
+                                .first()
+                                .is_some_and(|(k, _)| k.starts_with(&format!("{i}/")));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.;
+                            let r = ui.add_sized(
+                                [if fold { 132. } else { 160. }, 26.],
+                                egui::Button::new(text).selected(chosen).frame(chosen),
+                            );
+                            if self.hover.watch(r, false).clicked() {
+                                self.settings_tab = i;
+                            }
+                            if fold {
+                                let any_open = self.settings_sections.iter().any(|(_, o)| *o);
+                                let r = ui
+                                    .add_sized(
+                                        [26., 22.],
+                                        egui::Button::new(
+                                            RichText::new(if any_open { "−" } else { "+" })
+                                                .size(13.),
+                                        ),
+                                    )
+                                    .on_hover_text(if any_open {
+                                        "Fold all sections of this page"
+                                    } else {
+                                        "Unfold all sections of this page"
+                                    });
+                                if self.hover.watch(r, false).clicked() {
+                                    let folded = &mut self.lib.settings.settings_folded;
+                                    for (key, _) in &self.settings_sections {
+                                        if any_open {
+                                            folded.insert(key.clone());
+                                        } else {
+                                            folded.remove(key);
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     }
                 },
             );
@@ -11748,6 +12047,7 @@ impl Viewer {
                         }
                         self.hover.first_found = None;
                         self.settings_controls(ui, self.settings_tab, invalidate, actions);
+                        self.settings_sections = std::mem::take(&mut self.hover.fold_seen);
                         // A new search or page: the first match in view.
                         let key = (self.hover.search.clone(), self.settings_tab);
                         if let Some(rect) = self.hover.first_found.take() {
@@ -11880,10 +12180,13 @@ impl Viewer {
                 }
             });
         });
+        self.hover.fold_page = page;
+        self.hover.fold_seen.clear();
+        self.hover.folded = std::mem::take(&mut self.lib.settings.settings_folded);
         // Calls needing all of `self` come before the settings are borrowed.
         match page {
             2 => self.grid_target_switch(ui),
-            SETTINGS_PROFILES => self.profile_page(ui),
+            SETTINGS_PROFILES if self.hover.section(ui, "Profiles") => self.profile_page(ui),
             _ => {}
         }
         let pregen_pause = self.pregen_pause();
@@ -11892,404 +12195,455 @@ impl Viewer {
             .first()
             .is_some_and(|path| self.lib.settings.first_views_for(&path));
         let s = &mut self.lib.settings;
+        let tail = s.path_tail_settings;
         let h = &mut self.hover;
         match page {
             0 => {
-                h.section(ui, "Image");
-                h.note(ui, "Image sizing");
-                ui.horizontal_wrapped(|ui| {
-                    for mode in [DisplayMode::Fit, DisplayMode::Fill, DisplayMode::ShrinkOnly] {
-                        if h.button(ui, mode.label(), s.view_mode() == mode, true, false) {
-                            s.display_mode = Some(mode);
+                if h.section(ui, "Image") {
+                    h.note(ui, "Image sizing");
+                    ui.horizontal_wrapped(|ui| {
+                        for mode in [DisplayMode::Fit, DisplayMode::Fill, DisplayMode::ShrinkOnly] {
+                            if h.button(ui, mode.label(), s.view_mode() == mode, true, false) {
+                                s.display_mode = Some(mode);
+                            }
                         }
-                    }
-                });
-                h.note(ui, "Fit shows the whole image. Fill covers the window and crops the edges, keeping the aspect ratio. Shrink only does not enlarge small images.");
-                h.check(
-                    ui,
-                    &mut s.animate_gif,
-                    "Play animated GIFs (single image view and the big image from the grid)",
-                );
-                ui.add_enabled_ui(s.animate_gif, |ui| {
-                    h.slider(
+                    });
+                    h.note(ui, "Fit shows the whole image. Fill covers the window and crops the edges, keeping the aspect ratio. Shrink only does not enlarge small images.");
+                    h.check(
                         ui,
-                        &mut s.animation_mb,
-                        64..=8192,
-                        "Animated GIF memory limit (MB)",
+                        &mut s.animate_gif,
+                        "Play animated GIFs (single image view and the big image from the grid)",
                     );
-                });
-                h.note(ui, RichText::new("Frames are kept decoded in video memory while the GIF is shown. A larger animation shows its first frame; grid thumbnails always show the first frame.").color(MUTED));
-                h.section(ui, "Magnifier");
-                h.check(
-                    ui,
-                    &mut s.magnifier,
-                    "Hold the left mouse button for a magnifying glass",
-                );
-                h.slider(ui, &mut s.lens_px, 80.0..=700.0, "Lens diameter (px)");
-                h.slider(ui, &mut s.lens_zoom, 1.1..=12.0, "Lens magnification");
-                h.check(ui, &mut s.lens_border, "Magnifier border");
-                h.check(ui, &mut s.lens_soft_edges, "Soft magnifier edges");
-                h.slider(ui, &mut s.lens_feather_px, 1.0..=60.0, "Edge softness (px)");
-                h.check(ui, &mut s.lens_full_window, "Full-window zoom");
-                h.note(ui, "Hold and move the left mouse button to magnify. Full-window zoom follows the pointer across the image viewing area; release to restore the view.");
-                h.section(ui, "While an image loads");
-                h.check(
-                    ui,
-                    &mut s.jpeg_preview,
-                    "Show a quick preview while the image loads",
-                );
-                h.note(ui, "Uses cached thumbnails, embedded JPEG previews or reduced JPEG decoding. Magnification waits for full detail.");
-                h.check(
+                    ui.add_enabled_ui(s.animate_gif, |ui| {
+                        h.slider(
+                            ui,
+                            &mut s.animation_mb,
+                            64..=8192,
+                            "Animated GIF memory limit (MB)",
+                        );
+                    });
+                    h.note(ui, RichText::new("Frames are kept decoded in video memory while the GIF is shown. A larger animation shows its first frame; grid thumbnails always show the first frame.").color(MUTED));
+                }
+                if h.section(ui, "Magnifier") {
+                    h.check(
+                        ui,
+                        &mut s.magnifier,
+                        "Hold the left mouse button for a magnifying glass",
+                    );
+                    h.slider(ui, &mut s.lens_px, 80.0..=700.0, "Lens diameter (px)");
+                    h.slider(ui, &mut s.lens_zoom, 1.1..=12.0, "Lens magnification");
+                    h.check(ui, &mut s.lens_border, "Magnifier border");
+                    h.check(ui, &mut s.lens_soft_edges, "Soft magnifier edges");
+                    h.slider(ui, &mut s.lens_feather_px, 1.0..=60.0, "Edge softness (px)");
+                    h.check(ui, &mut s.lens_full_window, "Full-window zoom");
+                    h.note(ui, "Hold and move the left mouse button to magnify. Full-window zoom follows the pointer across the image viewing area; release to restore the view.");
+                }
+                if h.section(ui, "While an image loads") {
+                    h.check(
+                        ui,
+                        &mut s.jpeg_preview,
+                        "Show a quick preview while the image loads",
+                    );
+                    h.note(ui, "Uses cached thumbnails, embedded JPEG previews or reduced JPEG decoding. Magnification waits for full detail.");
+                    h.check(
                     ui,
                     &mut s.fast_browse_previews,
                     "While browsing fast, show quick previews and load full images when you stop",
                 );
-                ui.add_enabled_ui(s.fast_browse_previews, |ui| {
-                    h.slider(
+                    ui.add_enabled_ui(s.fast_browse_previews, |ui| {
+                        h.slider(
+                            ui,
+                            &mut s.fast_browse_rate,
+                            2..=12,
+                            "Fast from this many images a second",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.fast_browse_pause_ms,
+                            50..=800,
+                            "Pause before the full image is read (ms)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.fast_browse_ahead,
+                            4..=48,
+                            "Previews prepared ahead while fast",
+                        );
+                    });
+                    h.note(ui, "Previews come from the thumbnail and first-view caches; the full image is read once browsing pauses, so a hard disk is not kept busy with images you pass. A shorter pause sharpens sooner but may start reads you then skip. Sharp previews need first views (Performance > First views).");
+                    h.check(
                         ui,
-                        &mut s.fast_browse_rate,
-                        2..=12,
-                        "Fast from this many images a second",
+                        &mut s.keep_previous_image,
+                        "Keep the previous image on screen until the next one is ready",
                     );
-                    h.slider(
+                    h.check(
                         ui,
-                        &mut s.fast_browse_pause_ms,
-                        50..=800,
-                        "Pause before the full image is read (ms)",
+                        &mut s.fullscreen_image_only,
+                        "Fullscreen shows only the image (no top bar, image number or notices)",
                     );
-                    h.slider(
+                }
+                if h.section(ui, "Title") {
+                    h.check(
                         ui,
-                        &mut s.fast_browse_ahead,
-                        4..=48,
-                        "Previews prepared ahead while fast",
+                        &mut s.image_title_folder,
+                        "Image view title: the folder before the image name",
                     );
-                });
-                h.note(ui, "Previews come from the thumbnail and first-view caches; the full image is read once browsing pauses, so a hard disk is not kept busy with images you pass. A shorter pause sharpens sooner but may start reads you then skip. Sharp previews need first views (Performance > First views).");
-                h.check(
-                    ui,
-                    &mut s.keep_previous_image,
-                    "Keep the previous image on screen until the next one is ready",
-                );
-                h.check(
-                    ui,
-                    &mut s.fullscreen_image_only,
-                    "Fullscreen shows only the image (no top bar, image number or notices)",
-                );
-                h.section(ui, "Title");
-                h.check(
-                    ui,
-                    &mut s.image_title_folder,
-                    "Image view title: the folder before the image name",
-                );
-                h.check(
-                    ui,
-                    &mut s.path_forward_slashes,
-                    "Show folder paths with forward slashes (D:/Photos)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.title_raise,
-                    -6.0..=6.0,
-                    "Raise the title beside NOIRVIEW (px, 0 = same baseline)",
-                );
-            }
-            1 => {
-                h.section(ui, "Order");
-                order_controls(ui, h, &mut s.order, "browse_order");
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "Sort images by");
-                    for k in crate::sorting::SortKey::ALL {
-                        if h.button(ui, k.label(), s.sort_key == k, true, false) {
-                            s.sort_key = k;
+                    h.check(
+                        ui,
+                        &mut s.path_forward_slashes,
+                        "Show folder paths with forward slashes (D:/Photos)",
+                    );
+                    for (which, t) in [
+                        ("on the Settings pages", &mut s.path_tail_settings),
+                        (
+                            "elsewhere (title, Info, Move dialog, move history)",
+                            &mut s.path_tail_other,
+                        ),
+                    ] {
+                        h.check(
+                            ui,
+                            &mut t.on,
+                            &format!("Paths {which}: the last folders in their own colour"),
+                        );
+                        if t.on {
+                            h.slider(
+                                ui,
+                                &mut t.folders,
+                                1..=8,
+                                &format!("Paths {which}: how many last folders"),
+                            );
+                            h.check(
+                                ui,
+                                &mut t.no_slashes,
+                                &format!("Paths {which}: no slashes between the coloured folders"),
+                            );
+                            color_controls(
+                                ui,
+                                h,
+                                &mut t.color,
+                                &format!("Paths {which}: colour of the last folders"),
+                            );
                         }
                     }
-                    if h.button(ui, "Descending", s.sort_descending, true, false) {
-                        s.sort_descending = !s.sort_descending;
-                    }
-                });
-                h.section(ui, "Mouse wheel");
-                h.check(ui, &mut s.wheel_up_next, "Scroll up for next image");
-                h.check(
+                    h.slider(
+                        ui,
+                        &mut s.title_raise,
+                        -6.0..=6.0,
+                        "Raise the title beside NOIRVIEW (px, 0 = same baseline)",
+                    );
+                }
+            }
+            1 => {
+                if h.section(ui, "Order") {
+                    order_controls(ui, h, &mut s.order, "browse_order");
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "Sort images by");
+                        for k in crate::sorting::SortKey::ALL {
+                            if h.button(ui, k.label(), s.sort_key == k, true, false) {
+                                s.sort_key = k;
+                            }
+                        }
+                        if h.button(ui, "Descending", s.sort_descending, true, false) {
+                            s.sort_descending = !s.sort_descending;
+                        }
+                    });
+                }
+                if h.section(ui, "Mouse wheel") {
+                    h.check(ui, &mut s.wheel_up_next, "Scroll up for next image");
+                    h.check(
                     ui,
                     &mut s.random_wheel_both,
                     "Random / Shuffle order: scrolling either way shows a new image (no history)",
                 );
-                h.note(
+                    h.note(
                     ui,
                     "On: scroll up for Next, down for Previous. Off reverses the wheel direction.",
                 );
-                h.section(ui, "History");
-                h.slider(
-                    ui,
-                    &mut s.history_limit,
-                    2..=100_000,
-                    "History length (visits)",
-                );
-                h.note(ui, format!("Recent trail: {} / {} visits. Includes the current image and repeated visits. Distant visits are forgotten at the limit.",self.nav.history_len(),self.nav.history_limit()));
-                h.note(ui, "Changing the browsing order starts a new trail at the current image. Within one order, Previous follows the recorded trail.");
-                h.check(
-                    ui,
-                    &mut s.keep_selected_tags,
-                    "Keep selected tags when the image changes (with tag lock)",
-                );
-                h.section(ui, "Round notice");
-                h.check(
-                    ui,
-                    &mut s.round_notice,
-                    "Tell me when all images have been shown (In order, Shuffle)",
-                );
-                ui.add_enabled_ui(s.round_notice, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        h.note(ui, "As");
-                        if h.button(ui, "a notice", !s.round_notice_dialog, true, false) {
-                            s.round_notice_dialog = false;
-                        }
-                        if h.button(ui, "a dialog", s.round_notice_dialog, true, false) {
-                            s.round_notice_dialog = true;
-                        }
-                    });
-                });
-                ui.add_enabled_ui(s.round_notice && !s.round_notice_dialog, |ui| {
+                }
+                if h.section(ui, "History") {
                     h.slider(
                         ui,
-                        &mut s.round_notice_size,
-                        10.0..=120.0,
-                        "Notice text size",
+                        &mut s.history_limit,
+                        2..=100_000,
+                        "History length (visits)",
                     );
-                    h.slider(
-                        ui,
-                        &mut s.round_notice_secs,
-                        0.5..=60.0,
-                        "Notice shown for (s)",
-                    );
-                    h.slider(
-                        ui,
-                        &mut s.round_notice_opacity,
-                        0.05..=1.0,
-                        "Notice opacity",
-                    );
-                    h.slider(
-                        ui,
-                        &mut s.round_notice_images,
-                        0..=50,
-                        "…or gone after this many new images (0 = only the time)",
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        h.check(ui, &mut s.round_notice_fade, "Fade in and out");
-                        ui.add_enabled_ui(s.round_notice_fade, |ui| {
-                            h.slider(ui, &mut s.round_notice_fade_ms, 50..=2000, "Fade (ms)");
-                        });
-                    });
+                    h.note(ui, format!("Recent trail: {} / {} visits. Includes the current image and repeated visits. Distant visits are forgotten at the limit.",self.nav.history_len(),self.nav.history_limit()));
+                    h.note(ui, "Changing the browsing order starts a new trail at the current image. Within one order, Previous follows the recorded trail.");
                     h.check(
                         ui,
-                        &mut s.round_notice_image_only,
-                        "Also in fullscreen showing only the image",
+                        &mut s.keep_selected_tags,
+                        "Keep selected tags when the image changes (with tag lock)",
                     );
-                    ui.horizontal_wrapped(|ui| {
-                        h.note(ui, "Notice place");
-                        for (value, label) in
-                            [("top", "Top"), ("center", "Centre"), ("bottom", "Bottom")]
-                        {
-                            if h.button(ui, label, s.round_notice_place == value, true, false) {
-                                s.round_notice_place = value.to_owned();
+                }
+                if h.section(ui, "Round notice") {
+                    h.check(
+                        ui,
+                        &mut s.round_notice,
+                        "Tell me when all images have been shown (In order, Shuffle)",
+                    );
+                    ui.add_enabled_ui(s.round_notice, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            h.note(ui, "As");
+                            if h.button(ui, "a notice", !s.round_notice_dialog, true, false) {
+                                s.round_notice_dialog = false;
                             }
-                        }
-                        h.note(ui, "Colour");
-                        let c = s.round_notice_color;
-                        let mut color = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                        if ui.color_edit_button_srgba(&mut color).changed() {
-                            s.round_notice_color = color.to_srgba_unmultiplied();
-                        }
+                            if h.button(ui, "a dialog", s.round_notice_dialog, true, false) {
+                                s.round_notice_dialog = true;
+                            }
+                        });
                     });
-                });
-                h.note(ui, RichText::new("In the image view: once every image of the list has been shown, a new round begins. The toolbar's round button (in the group by default) turns this on and off.").color(MUTED));
-                h.section(ui, "Window edges");
-                h.check(
-                    ui,
-                    &mut s.edges,
-                    "Browse by hovering at the left / right edge",
-                );
-                h.slider(
-                    ui,
-                    &mut s.side_px,
-                    2.0..=800.0,
-                    "Side activation strip (px)",
-                );
-                h.slider(ui, &mut s.side_ms, 0..=4000, "Side activation delay (ms)");
-                h.check(
-                    ui,
-                    &mut s.top_delete,
-                    "Move image to Recycle Bin at the top edge",
-                );
-                h.slider(ui, &mut s.top_px, 2.0..=600.0, "Top activation strip (px)");
-                h.slider(ui, &mut s.top_ms, 0..=6000, "Top activation delay (ms)");
-                h.note(ui, RichText::new("Strips cover at most 45 % of the window. With a 0 ms top delay and no confirmation, touching the top edge moves the image to the Recycle Bin at once.").color(MUTED));
-                h.section(ui, "Slideshow");
-                h.slider(ui, &mut s.slideshow_secs, 0.5..=120.0, "Seconds per image");
-                order_controls(ui, h, &mut s.slideshow_order, "slide_order");
-                h.slider(
-                    ui,
-                    &mut s.slideshow_side_px,
-                    2.0..=800.0,
-                    "Slideshow side strip (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.slideshow_side_ms,
-                    0..=4000,
-                    "Slideshow side delay (ms)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.slideshow_top_px,
-                    2.0..=600.0,
-                    "Slideshow top strip (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.slideshow_top_ms,
-                    0..=4000,
-                    "Slideshow pause / resume delay (ms)",
-                );
-                h.note(
-                    ui,
-                    "During a slideshow the top edge pauses / resumes; it never deletes.",
-                );
+                    ui.add_enabled_ui(s.round_notice && !s.round_notice_dialog, |ui| {
+                        h.slider(
+                            ui,
+                            &mut s.round_notice_size,
+                            10.0..=120.0,
+                            "Notice text size",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.round_notice_secs,
+                            0.5..=60.0,
+                            "Notice shown for (s)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.round_notice_opacity,
+                            0.05..=1.0,
+                            "Notice opacity",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.round_notice_images,
+                            0..=50,
+                            "…or gone after this many new images (0 = only the time)",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            h.check(ui, &mut s.round_notice_fade, "Fade in and out");
+                            ui.add_enabled_ui(s.round_notice_fade, |ui| {
+                                h.slider(ui, &mut s.round_notice_fade_ms, 50..=2000, "Fade (ms)");
+                            });
+                        });
+                        h.check(
+                            ui,
+                            &mut s.round_notice_image_only,
+                            "Also in fullscreen showing only the image",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            h.note(ui, "Notice place");
+                            for (value, label) in
+                                [("top", "Top"), ("center", "Centre"), ("bottom", "Bottom")]
+                            {
+                                if h.button(ui, label, s.round_notice_place == value, true, false) {
+                                    s.round_notice_place = value.to_owned();
+                                }
+                            }
+                            h.note(ui, "Colour");
+                            let c = s.round_notice_color;
+                            let mut color = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+                            if ui.color_edit_button_srgba(&mut color).changed() {
+                                s.round_notice_color = color.to_srgba_unmultiplied();
+                            }
+                        });
+                    });
+                    h.note(ui, RichText::new("In the image view: once every image of the list has been shown, a new round begins. The toolbar's round button (in the group by default) turns this on and off.").color(MUTED));
+                }
+                if h.section(ui, "Window edges") {
+                    h.check(
+                        ui,
+                        &mut s.edges,
+                        "Browse by hovering at the left / right edge",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.side_px,
+                        2.0..=800.0,
+                        "Side activation strip (px)",
+                    );
+                    h.slider(ui, &mut s.side_ms, 0..=4000, "Side activation delay (ms)");
+                    h.check(
+                        ui,
+                        &mut s.top_delete,
+                        "Move image to Recycle Bin at the top edge",
+                    );
+                    h.slider(ui, &mut s.top_px, 2.0..=600.0, "Top activation strip (px)");
+                    h.slider(ui, &mut s.top_ms, 0..=6000, "Top activation delay (ms)");
+                    h.note(ui, RichText::new("Strips cover at most 45 % of the window. With a 0 ms top delay and no confirmation, touching the top edge moves the image to the Recycle Bin at once.").color(MUTED));
+                }
+                if h.section(ui, "Slideshow") {
+                    h.slider(ui, &mut s.slideshow_secs, 0.5..=120.0, "Seconds per image");
+                    order_controls(ui, h, &mut s.slideshow_order, "slide_order");
+                    h.slider(
+                        ui,
+                        &mut s.slideshow_side_px,
+                        2.0..=800.0,
+                        "Slideshow side strip (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.slideshow_side_ms,
+                        0..=4000,
+                        "Slideshow side delay (ms)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.slideshow_top_px,
+                        2.0..=600.0,
+                        "Slideshow top strip (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.slideshow_top_ms,
+                        0..=4000,
+                        "Slideshow pause / resume delay (ms)",
+                    );
+                    h.note(
+                        ui,
+                        "During a slideshow the top edge pauses / resumes; it never deletes.",
+                    );
+                }
             }
             2 => {
-                h.section(ui, "Pages");
-                h.slider(
-                    ui,
-                    &mut s.thumbnail_count,
-                    1..=64,
-                    "Images per thumbnail page",
-                );
-                h.check(
-                    ui,
-                    &mut s.grid_round_full,
-                    "Round page size up to fill the grid",
-                );
-                h.note(ui, "When a page size leaves empty cells, it is rounded up to the next full grid, if the folder has enough images. − / + then step between full sizes.");
-                h.check(
-                    ui,
-                    &mut s.grid_page_arrows,
-                    "Previous / Next page arrows in the grid controls",
-                );
-                h.check(
-                    ui,
-                    &mut s.grid_open_at_current,
-                    "Open the grid at the page of the image being viewed",
-                );
-                h.check(
-                    ui,
-                    &mut s.grid_random_both,
-                    "Random / Shuffle page order: both directions show a new page (no history)",
-                );
-                h.check(
+                if h.section(ui, "Pages") {
+                    h.slider(
+                        ui,
+                        &mut s.thumbnail_count,
+                        1..=64,
+                        "Images per thumbnail page",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.grid_round_full,
+                        "Round page size up to fill the grid",
+                    );
+                    h.note(ui, "When a page size leaves empty cells, it is rounded up to the next full grid, if the folder has enough images. − / + then step between full sizes.");
+                    h.check(
+                        ui,
+                        &mut s.grid_page_arrows,
+                        "Previous / Next page arrows in the grid controls",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.grid_open_at_current,
+                        "Open the grid at the page of the image being viewed",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.grid_random_both,
+                        "Random / Shuffle page order: both directions show a new page (no history)",
+                    );
+                    h.check(
                     ui,
                     &mut s.filter_per_view,
                     "Separate filters for the grid and the image view (off: one filter for both)",
                 );
-                h.check(
-                    ui,
-                    &mut s.grid_wheel_pages,
-                    "Mouse wheel changes the grid page",
-                );
-                h.check(
-                    ui,
-                    &mut s.grid_wheel_down_next,
-                    "In the grid, scroll down for the next row or page (like a page scrolls)",
-                );
-                h.check(
+                    h.check(
+                        ui,
+                        &mut s.grid_wheel_pages,
+                        "Mouse wheel changes the grid page",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.grid_wheel_down_next,
+                        "In the grid, scroll down for the next row or page (like a page scrolls)",
+                    );
+                    h.check(
                     ui,
                     &mut s.grid_wheel_sideways,
                     "Sideways scrolling changes the grid page too (tilted wheel, touchpad, Shift+wheel)",
                 );
-                if s.grid_wheel_sideways {
+                    if s.grid_wheel_sideways {
+                        h.check(
+                            ui,
+                            &mut s.grid_sideways_left_next,
+                            "Scroll left for the next row or page (instead of right)",
+                        );
+                    }
                     h.check(
-                        ui,
-                        &mut s.grid_sideways_left_next,
-                        "Scroll left for the next row or page (instead of right)",
-                    );
-                }
-                h.check(
                     ui,
                     &mut s.grid_page_wrap,
                     "Grid pages wrap around: back from the first page to the last, on from the last to the first (In order pages)",
                 );
-                h.check(
+                    h.check(
                     ui,
                     &mut s.grid_position_bar,
                     "Position bar beside the grid: where the page lies in the whole list; click or drag it to go anywhere (In order pages)",
                 );
-                ui.add_enabled_ui(s.grid_position_bar, |ui| {
-                    h.slider(
-                        ui,
-                        &mut s.grid_position_bar_pages,
-                        2..=200,
-                        "…when the list has at least this many pages",
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        h.note(ui, "Bar at the");
-                        for (side, label) in [
-                            ("right", "Right"),
-                            ("left", "Left"),
-                            ("top", "Top"),
-                            ("bottom", "Bottom"),
-                        ] {
-                            if h.button(ui, label, s.grid_position_bar_side == side, true, false) {
-                                s.grid_position_bar_side = side.to_string();
+                    ui.add_enabled_ui(s.grid_position_bar, |ui| {
+                        h.slider(
+                            ui,
+                            &mut s.grid_position_bar_pages,
+                            2..=200,
+                            "…when the list has at least this many pages",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            h.note(ui, "Bar at the");
+                            for (side, label) in [
+                                ("right", "Right"),
+                                ("left", "Left"),
+                                ("top", "Top"),
+                                ("bottom", "Bottom"),
+                            ] {
+                                if h.button(
+                                    ui,
+                                    label,
+                                    s.grid_position_bar_side == side,
+                                    true,
+                                    false,
+                                ) {
+                                    s.grid_position_bar_side = side.to_string();
+                                }
                             }
-                        }
+                        });
+                        h.check(
+                            ui,
+                            &mut s.grid_position_bar_label,
+                            "While dragging, show the page in a small box beside the handle",
+                        );
                     });
                     h.check(
-                        ui,
-                        &mut s.grid_position_bar_label,
-                        "While dragging, show the page in a small box beside the handle",
-                    );
-                });
-                h.check(
                     ui,
                     &mut s.grid_scroll_on,
                     "The page scrolls on: the wheel and page arrows bring the next page up instead of turning the page (In order pages)",
                 );
-                ui.add_enabled_ui(s.grid_scroll_on, |ui| {
+                    ui.add_enabled_ui(s.grid_scroll_on, |ui| {
+                        h.check(
+                            ui,
+                            &mut s.grid_scroll_row,
+                            "One row at a time (instead of a page)",
+                        );
+                    });
                     h.check(
                         ui,
-                        &mut s.grid_scroll_row,
-                        "One row at a time (instead of a page)",
+                        &mut s.confirm_preset_remove,
+                        "Confirm before removing a page-size button",
                     );
-                });
-                h.check(
-                    ui,
-                    &mut s.confirm_preset_remove,
-                    "Confirm before removing a page-size button",
-                );
-                h.section(ui, "Opening");
-                ui.horizontal_wrapped(|ui| {
-                    use crate::model::GridStartMode as M;
-                    h.note(ui, "Grid opens in");
-                    for (mode, label) in [
-                        (M::Selection, "Selection mode"),
-                        (M::Normal, "Normal mode"),
-                        (M::LastUsed, "Last used mode"),
-                    ] {
-                        if h.button(ui, label, s.grid_start_mode == mode, true, false) {
-                            s.grid_start_mode = mode;
+                }
+                if h.section(ui, "Opening") {
+                    ui.horizontal_wrapped(|ui| {
+                        use crate::model::GridStartMode as M;
+                        h.note(ui, "Grid opens in");
+                        for (mode, label) in [
+                            (M::Selection, "Selection mode"),
+                            (M::Normal, "Normal mode"),
+                            (M::LastUsed, "Last used mode"),
+                        ] {
+                            if h.button(ui, label, s.grid_start_mode == mode, true, false) {
+                                s.grid_start_mode = mode;
+                            }
                         }
-                    }
-                });
-                h.section(ui, "Controls");
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "Grid controls");
-                    if h.button(ui, "Text buttons", !s.grid_bar_icons, true, false) {
-                        s.grid_bar_icons = false;
-                    }
-                    if h.button(ui, "Icon bar", s.grid_bar_icons, true, false) {
-                        s.grid_bar_icons = true;
-                    }
-                });
-                ui.add_enabled_ui(!s.grid_bar_icons, |ui| {
+                    });
+                }
+                if h.section(ui, "Controls") {
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "Grid controls");
+                        if h.button(ui, "Text buttons", !s.grid_bar_icons, true, false) {
+                            s.grid_bar_icons = false;
+                        }
+                        if h.button(ui, "Icon bar", s.grid_bar_icons, true, false) {
+                            s.grid_bar_icons = true;
+                        }
+                    });
+                    ui.add_enabled_ui(!s.grid_bar_icons, |ui| {
                     h.check(ui, &mut s.grid_controls_top, "Text buttons at the top");
                     h.check(
                         ui,
@@ -12297,13 +12651,13 @@ impl Viewer {
                         "Hide the floating toolbar on the grid page with the text buttons (they then also have Open folder and the floating trash)",
                     );
                 });
-                h.check(
+                    h.check(
                     ui,
                     &mut s.grid_bar_fixed_width,
                     "Grid controls keep their width (page number and counts take the room of their widest value)",
                 );
-                h.note(ui, RichText::new("Controls that do not fit in the window go behind » at the right end, which shows them in a bar above.").color(MUTED));
-                ui.add_enabled_ui(s.grid_bar_icons, |ui| {
+                    h.note(ui, RichText::new("Controls that do not fit in the window go behind » at the right end, which shows them in a bar above.").color(MUTED));
+                    ui.add_enabled_ui(s.grid_bar_icons, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         h.note(ui, "Icon bar");
                         if h.button(ui, "Always shown", s.grid_bar_fixed, true, false) {
@@ -12332,1008 +12686,1103 @@ impl Viewer {
                     );
                     h.note(ui, RichText::new("Always shown: the grid leaves room for the bar. Opening at the bottom edge: the lock icon on the bar (or the grid lock in Display settings) keeps it open. Without the toolbar the bar also has Filter, Open folder and the floating trash button.").color(MUTED));
                 });
-                // Icon colours, and box and text colours of the text buttons.
-                for (title, which) in [
-                    ("Icon bar colours", 0),
-                    ("Text button box colours", 1),
-                    ("Text button text colours", 2),
-                ] {
-                    egui::CollapsingHeader::new(title).show(ui, |ui| {
-                        let (colors, default) = match which {
-                            0 => (&mut s.grid_bar_colors, ICON_COLOR),
-                            1 => (&mut s.grid_text_colors, TEXT_BUTTON_FILL),
-                            _ => (&mut s.grid_text_font_colors, ICON_COLOR),
-                        };
-                        for (key, name, _) in GRID_BUTTONS {
-                            if which > 0 && *key == "lock" {
-                                continue;
+                    // Icon colours, and box and text colours of the text buttons.
+                    for (title, which) in [
+                        ("Icon bar colours", 0),
+                        ("Text button box colours", 1),
+                        ("Text button text colours", 2),
+                    ] {
+                        egui::CollapsingHeader::new(title).show(ui, |ui| {
+                            let (colors, default) = match which {
+                                0 => (&mut s.grid_bar_colors, ICON_COLOR),
+                                1 => (&mut s.grid_text_colors, TEXT_BUTTON_FILL),
+                                _ => (&mut s.grid_text_font_colors, ICON_COLOR),
+                            };
+                            for (key, name, _) in GRID_BUTTONS {
+                                if which > 0 && *key == "lock" {
+                                    continue;
+                                }
+                                let mut color = colors.get(*key).copied().unwrap_or(default);
+                                color_controls(ui, h, &mut color, name);
+                                if color != default || colors.contains_key(*key) {
+                                    colors.insert((*key).to_owned(), color);
+                                }
                             }
-                            let mut color = colors.get(*key).copied().unwrap_or(default);
-                            color_controls(ui, h, &mut color, name);
-                            if color != default || colors.contains_key(*key) {
-                                colors.insert((*key).to_owned(), color);
+                            if h.button(ui, "Reset colours", false, !colors.is_empty(), false) {
+                                colors.clear();
                             }
-                        }
-                        if h.button(ui, "Reset colours", false, !colors.is_empty(), false) {
-                            colors.clear();
-                        }
-                    });
+                        });
+                    }
                 }
-                h.section(ui, "Under the images and the title");
-                h.check(
-                    ui,
-                    &mut s.grid_keep_tag_mode,
-                    "Keep grid tag mode and palette open after saving keywords",
-                );
-                h.check(
-                    ui,
-                    &mut s.grid_show_marks,
-                    "Show keywords and Favorite / Elite under grid images",
-                );
-                ui.add_enabled_ui(s.grid_show_marks, |ui| {
+                if h.section(ui, "Under the images and the title") {
                     h.check(
                         ui,
-                        &mut s.grid_marks_icons,
-                        "Favorite / Elite as icons only (♥ / ★)",
+                        &mut s.grid_keep_tag_mode,
+                        "Keep grid tag mode and palette open after saving keywords",
                     );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "Grid page title");
-                    if h.button(ui, "first – last image", s.grid_caption_range, true, false) {
-                        s.grid_caption_range = true;
-                    }
-                    if h.button(ui, "first image – ...", !s.grid_caption_range, true, false) {
-                        s.grid_caption_range = false;
-                    }
-                });
-                h.check(
-                    ui,
-                    &mut s.grid_caption_folder,
-                    "Grid page title: the folder before the image name",
-                );
-                h.check(
-                    ui,
-                    &mut s.grid_caption_count,
-                    "Grid page title: the number of images at the end",
-                );
-                h.section(ui, "Hover preview");
-                h.check(
-                    ui,
-                    &mut s.grid_hover_preview,
-                    "Hover preview: rest on a grid image to show it larger",
-                );
-                h.slider(
-                    ui,
-                    &mut s.hover_preview_ms,
-                    150..=3000,
-                    "Hover preview delay (ms)",
-                );
-                h.check(
-                    ui,
-                    &mut s.hover_circle,
-                    "Hover preview starts only from a circle in the middle of the image",
-                );
-                h.slider(
-                    ui,
-                    &mut s.hover_circle_pct,
-                    10.0..=100.0,
-                    "Circle diameter (% of the image's shorter side)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.hover_circle_reveal_px,
-                    0.0..=400.0,
-                    "Show the circle when the pointer is this close (px)",
-                );
-                h.check(
-                    ui,
-                    &mut s.hover_circle_fade,
-                    "Fade the circle in as the pointer approaches",
-                );
-                h.check(
-                    ui,
-                    &mut s.hover_circle_always,
-                    "Always show the circle on every image (faint)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.hover_circle_opacity,
-                    0.004..=1.0,
-                    "Circle opacity",
-                );
-                h.slider(
-                    ui,
-                    &mut s.hover_circle_width,
-                    0.5..=4.0,
-                    "Circle line width (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.preview_size,
-                    40.0..=100.0,
-                    "Preview size (% of the grid area)",
-                );
-                h.check(
-                    ui,
-                    &mut s.preview_close_top,
-                    "Close the preview from a top strip",
-                );
-                h.check(
-                    ui,
-                    &mut s.preview_close_left,
-                    "Close the preview from a left strip",
-                );
-                h.check(
-                    ui,
-                    &mut s.preview_close_right,
-                    "Close the preview from a right strip",
-                );
-                h.check(
-                    ui,
-                    &mut s.preview_close_click,
-                    "Close the preview with a left click",
-                );
-                h.slider(
-                    ui,
-                    &mut s.preview_close_px,
-                    2.0..=800.0,
-                    "Preview closing strip size (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.preview_close_ms,
-                    0..=3000,
-                    "Preview closing delay (ms)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.preview_close_move_px,
-                    0.0..=1000.0,
-                    "Close the preview when the pointer moves this far (px, 0 = off)",
-                );
-                ui.add_enabled_ui(s.preview_close_move_px > 0., |ui| {
+                    h.check(
+                        ui,
+                        &mut s.grid_show_marks,
+                        "Show keywords and Favorite / Elite under grid images",
+                    );
+                    ui.add_enabled_ui(s.grid_show_marks, |ui| {
+                        h.check(
+                            ui,
+                            &mut s.grid_marks_icons,
+                            "Favorite / Elite as icons only (♥ / ★)",
+                        );
+                    });
                     ui.horizontal_wrapped(|ui| {
-                        h.note(ui, "In this direction");
-                        for (value, label) in [
-                            ("any", "Any"),
-                            ("up", "Up"),
-                            ("down", "Down"),
-                            ("left", "Left"),
-                            ("right", "Right"),
-                        ] {
-                            if h.button(ui, label, s.preview_close_move_dir == value, true, false) {
-                                s.preview_close_move_dir = value.to_owned();
-                            }
+                        h.note(ui, "Grid page title");
+                        if h.button(ui, "first – last image", s.grid_caption_range, true, false) {
+                            s.grid_caption_range = true;
+                        }
+                        if h.button(ui, "first image – ...", !s.grid_caption_range, true, false) {
+                            s.grid_caption_range = false;
                         }
                     });
-                });
-                h.note(
-                    ui,
-                    "The preview also closes with the gesture and with Escape.",
-                );
-                h.section(ui, "Selection");
-                h.check(
-                    ui,
-                    &mut s.normal_keeps_selection,
-                    "Keep the trash / tag selection when switching to Normal mode",
-                );
-                h.note(
+                    h.check(
+                        ui,
+                        &mut s.grid_caption_folder,
+                        "Grid page title: the folder before the image name",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.grid_caption_count,
+                        "Grid page title: the number of images at the end",
+                    );
+                }
+                if h.section(ui, "Hover preview") {
+                    h.check(
+                        ui,
+                        &mut s.grid_hover_preview,
+                        "Hover preview: rest on a grid image to show it larger",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.hover_preview_ms,
+                        150..=3000,
+                        "Hover preview delay (ms)",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.hover_circle,
+                        "Hover preview starts only from a circle in the middle of the image",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.hover_circle_pct,
+                        10.0..=100.0,
+                        "Circle diameter (% of the image's shorter side)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.hover_circle_reveal_px,
+                        0.0..=400.0,
+                        "Show the circle when the pointer is this close (px)",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.hover_circle_fade,
+                        "Fade the circle in as the pointer approaches",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.hover_circle_always,
+                        "Always show the circle on every image (faint)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.hover_circle_opacity,
+                        0.004..=1.0,
+                        "Circle opacity",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.hover_circle_width,
+                        0.5..=4.0,
+                        "Circle line width (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.preview_size,
+                        40.0..=100.0,
+                        "Preview size (% of the grid area)",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.preview_close_top,
+                        "Close the preview from a top strip",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.preview_close_left,
+                        "Close the preview from a left strip",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.preview_close_right,
+                        "Close the preview from a right strip",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.preview_close_click,
+                        "Close the preview with a left click",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.preview_close_px,
+                        2.0..=800.0,
+                        "Preview closing strip size (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.preview_close_ms,
+                        0..=3000,
+                        "Preview closing delay (ms)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.preview_close_move_px,
+                        0.0..=1000.0,
+                        "Close the preview when the pointer moves this far (px, 0 = off)",
+                    );
+                    ui.add_enabled_ui(s.preview_close_move_px > 0., |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            h.note(ui, "In this direction");
+                            for (value, label) in [
+                                ("any", "Any"),
+                                ("up", "Up"),
+                                ("down", "Down"),
+                                ("left", "Left"),
+                                ("right", "Right"),
+                            ] {
+                                if h.button(
+                                    ui,
+                                    label,
+                                    s.preview_close_move_dir == value,
+                                    true,
+                                    false,
+                                ) {
+                                    s.preview_close_move_dir = value.to_owned();
+                                }
+                            }
+                        });
+                    });
+                    h.note(
+                        ui,
+                        "The preview also closes with the gesture and with Escape.",
+                    );
+                }
+                if h.section(ui, "Selection") {
+                    h.check(
+                        ui,
+                        &mut s.normal_keeps_selection,
+                        "Keep the trash / tag selection when switching to Normal mode",
+                    );
+                    h.note(
                     ui,
                     "When off, Normal mode clears the selection; Restore selection brings it back.",
                 );
-                h.check(
-                    ui,
-                    &mut s.selection_flash,
-                    "Flash the button on Select all / Clear / Restore selection",
-                );
-                h.check(
-                    ui,
-                    &mut s.selection_toast,
-                    "Show a large message on Select all / Clear / Restore selection",
-                );
-                h.slider(
-                    ui,
-                    &mut s.selection_toast_size,
-                    14.0..=48.0,
-                    "Message text size",
-                );
-                h.slider(
-                    ui,
-                    &mut s.selection_toast_width,
-                    200.0..=1600.0,
-                    "Message box width (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.selection_toast_height,
-                    60.0..=800.0,
-                    "Message box height (px)",
-                );
-                h.section(ui, "Big image from the grid");
-                h.check(
+                    h.check(
+                        ui,
+                        &mut s.selection_flash,
+                        "Flash the button on Select all / Clear / Restore selection",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.selection_toast,
+                        "Show a large message on Select all / Clear / Restore selection",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.selection_toast_size,
+                        14.0..=48.0,
+                        "Message text size",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.selection_toast_width,
+                        200.0..=1600.0,
+                        "Message box width (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.selection_toast_height,
+                        60.0..=800.0,
+                        "Message box height (px)",
+                    );
+                }
+                if h.section(ui, "Big image from the grid") {
+                    h.check(
                     ui,
                     &mut s.grid_viewer_browse,
                     "Browse images in the big image opened from the grid (the grid page follows)",
                 );
-                if s.grid_viewer_browse {
-                    h.check(
+                    if s.grid_viewer_browse {
+                        h.check(
+                            ui,
+                            &mut s.grid_viewer_grid_order,
+                            "…in the grid's page order (instead of the single image view's order)",
+                        );
+                    }
+                    h.slider(
                         ui,
-                        &mut s.grid_viewer_grid_order,
-                        "…in the grid's page order (instead of the single image view's order)",
+                        &mut s.grid_hold_ms,
+                        100..=1500,
+                        "Big image: hold longer than this for the magnifier (ms)",
                     );
-                }
-                h.slider(
-                    ui,
-                    &mut s.grid_hold_ms,
-                    100..=1500,
-                    "Big image: hold longer than this for the magnifier (ms)",
-                );
-                h.note(
+                    h.note(
                     ui,
                     "In the big image opened from the grid, a shorter click returns to the grid.",
                 );
-                h.check(
-                    ui,
-                    &mut s.magnify_on_move,
-                    "Big image: moving while pressed starts the magnifier at once",
-                );
-                h.check(
+                    h.check(
+                        ui,
+                        &mut s.magnify_on_move,
+                        "Big image: moving while pressed starts the magnifier at once",
+                    );
+                    h.check(
                     ui,
                     &mut s.magnify_at_once,
                     "Big image: magnify at once on press (a quick click still returns to the grid)",
                 );
+                }
             }
             3 => {
-                h.section(ui, "Toolbar");
-                h.slider(ui, &mut s.bar_width, 340.0..=1600.0, "Toolbar width (px)");
-                s.initialize_tag_width();
-                h.slider(
-                    ui,
-                    s.tags_max_width.as_mut().unwrap(),
-                    340.0..=1600.0,
-                    "Tags maximum width (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.bar_height,
-                    40.0..=160.0,
-                    "Toolbar minimum height (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.bar_bottom,
-                    0.0..=1500.0,
-                    "Distance from bottom, image view (px)",
-                );
-                let mut grid = s.bar_bottom_grid();
-                h.slider(
-                    ui,
-                    &mut grid,
-                    0.0..=1500.0,
-                    "Distance from bottom, grid (px)",
-                );
-                s.bar_bottom_grid = Some(grid);
-                h.check(
-                    ui,
-                    &mut s.bar_locked,
-                    if s.bar_lock_universal {
-                        "Lock the toolbar open (everywhere)"
-                    } else {
-                        "Lock the toolbar open in the image view"
-                    },
-                );
-                ui.add_enabled_ui(!s.bar_lock_universal, |ui| {
+                if h.section(ui, "Toolbar") {
+                    h.slider(ui, &mut s.bar_width, 340.0..=1600.0, "Toolbar width (px)");
+                    s.initialize_tag_width();
+                    h.slider(
+                        ui,
+                        s.tags_max_width.as_mut().unwrap(),
+                        340.0..=1600.0,
+                        "Tags maximum width (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.bar_height,
+                        40.0..=160.0,
+                        "Toolbar minimum height (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.bar_bottom,
+                        0.0..=1500.0,
+                        "Distance from bottom, image view (px)",
+                    );
+                    let mut grid = s.bar_bottom_grid();
+                    h.slider(
+                        ui,
+                        &mut grid,
+                        0.0..=1500.0,
+                        "Distance from bottom, grid (px)",
+                    );
+                    s.bar_bottom_grid = Some(grid);
                     h.check(
                         ui,
-                        &mut s.bar_locked_grid,
-                        "Lock the toolbar open in the grid",
+                        &mut s.bar_locked,
+                        if s.bar_lock_universal {
+                            "Lock the toolbar open (everywhere)"
+                        } else {
+                            "Lock the toolbar open in the image view"
+                        },
                     );
-                });
-                h.check(
-                    ui,
-                    &mut s.bar_lock_universal,
-                    "Universal lock: one lock for the image view and the grid",
-                );
-                h.note(ui, RichText::new("A locked toolbar stays open: the bottom edge and Escape do not close it. The lock icon at its right end switches the lock of the current view. The image view and the grid keep their own distance from the bottom; the toolbar always stays on screen.").color(MUTED));
-                h.slider(
-                    ui,
-                    &mut s.bar_offset,
-                    -600.0..=600.0,
-                    "Horizontal offset (px)",
-                );
-                color_controls(ui, h, &mut s.bar_color, "Toolbar color");
-                h.check(
-                    ui,
-                    &mut s.show_favorites_button,
-                    "Show Favorites button in toolbar",
-                );
-                h.slider(
-                    ui,
-                    &mut s.bar_edge_px,
-                    2.0..=100.0,
-                    "Bottom activation strip (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.bar_delay_ms,
-                    0..=3000,
-                    "Toolbar activation delay (ms)",
-                );
-                bar_buttons_editor(ui, h, s, &mut self.bar_buttons_tab);
-                h.section(ui, "Hover activation");
-                h.check(
-                    ui,
-                    &mut s.hover,
-                    "Activate controls by hovering (toolbar, grid, menus, dialogs)",
-                );
-                let mut trash = s.hover_trash();
-                h.check(
-                    ui,
-                    &mut trash,
-                    "Activate the floating trash button by hovering",
-                );
-                s.hover_trash = Some(trash);
-                let mut moving = s.hover_move();
-                h.check(
-                    ui,
-                    &mut moving,
-                    "Activate the floating Move button by hovering",
-                );
-                s.hover_move = Some(moving);
-                let mut settings = s.hover_settings();
-                h.check(
-                    ui,
-                    &mut settings,
-                    "Activate Settings window controls by hovering",
-                );
-                s.hover_settings = Some(settings);
-                h.slider(ui, &mut s.hover_ms, 0..=4000, "Control dwell delay (ms)");
-                h.slider(
-                    ui,
-                    &mut s.destructive_ms,
-                    0..=6000,
-                    "Destructive action dwell delay (ms)",
-                );
-                h.check(
-                    ui,
-                    &mut s.hover_ring,
-                    "Show the progress ring while hovering a control",
-                );
-                h.note(ui, RichText::new("The progress ring shows when a control will activate. Leave a control or edge to re-arm it.").color(MUTED));
-                h.section(ui, "Floating trash button");
-                h.slider(ui, &mut s.delete_size, 48.0..=260.0, "Diameter (px)");
-                color_controls(ui, h, &mut s.delete_color, "Button color");
-                h.check(
-                    ui,
-                    &mut s.delete_marked_recolor,
-                    "While marking (single image view), another colour on a marked image",
-                );
-                if s.delete_marked_recolor {
-                    color_controls(
+                    ui.add_enabled_ui(!s.bar_lock_universal, |ui| {
+                        h.check(
+                            ui,
+                            &mut s.bar_locked_grid,
+                            "Lock the toolbar open in the grid",
+                        );
+                    });
+                    h.check(
                         ui,
-                        h,
-                        &mut s.delete_marked_color,
-                        "Colour on a marked image",
+                        &mut s.bar_lock_universal,
+                        "Universal lock: one lock for the image view and the grid",
                     );
+                    h.note(ui, RichText::new("A locked toolbar stays open: the bottom edge and Escape do not close it. The lock icon at its right end switches the lock of the current view. The image view and the grid keep their own distance from the bottom; the toolbar always stays on screen.").color(MUTED));
+                    h.slider(
+                        ui,
+                        &mut s.bar_offset,
+                        -600.0..=600.0,
+                        "Horizontal offset (px)",
+                    );
+                    color_controls(ui, h, &mut s.bar_color, "Toolbar color");
+                    h.check(
+                        ui,
+                        &mut s.show_favorites_button,
+                        "Show Favorites button in toolbar",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.bar_edge_px,
+                        2.0..=100.0,
+                        "Bottom activation strip (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.bar_delay_ms,
+                        0..=3000,
+                        "Toolbar activation delay (ms)",
+                    );
+                    bar_buttons_editor(ui, h, s, &mut self.bar_buttons_tab);
                 }
-                h.check(
+                if h.section(ui, "Hover activation") {
+                    h.check(
+                        ui,
+                        &mut s.hover,
+                        "Activate controls by hovering (toolbar, grid, menus, dialogs)",
+                    );
+                    let mut trash = s.hover_trash();
+                    h.check(
+                        ui,
+                        &mut trash,
+                        "Activate the floating trash button by hovering",
+                    );
+                    s.hover_trash = Some(trash);
+                    let mut moving = s.hover_move();
+                    h.check(
+                        ui,
+                        &mut moving,
+                        "Activate the floating Move button by hovering",
+                    );
+                    s.hover_move = Some(moving);
+                    let mut settings = s.hover_settings();
+                    h.check(
+                        ui,
+                        &mut settings,
+                        "Activate Settings window controls by hovering",
+                    );
+                    s.hover_settings = Some(settings);
+                    h.slider(ui, &mut s.hover_ms, 0..=4000, "Control dwell delay (ms)");
+                    h.slider(
+                        ui,
+                        &mut s.destructive_ms,
+                        0..=6000,
+                        "Destructive action dwell delay (ms)",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.hover_ring,
+                        "Show the progress ring while hovering a control",
+                    );
+                    h.note(ui, RichText::new("The progress ring shows when a control will activate. Leave a control or edge to re-arm it.").color(MUTED));
+                }
+                if h.section(ui, "Floating trash button") {
+                    h.slider(ui, &mut s.delete_size, 48.0..=260.0, "Diameter (px)");
+                    color_controls(ui, h, &mut s.delete_color, "Button color");
+                    h.check(
+                        ui,
+                        &mut s.delete_marked_recolor,
+                        "While marking (single image view), another colour on a marked image",
+                    );
+                    if s.delete_marked_recolor {
+                        color_controls(
+                            ui,
+                            h,
+                            &mut s.delete_marked_color,
+                            "Colour on a marked image",
+                        );
+                    }
+                    h.check(
                     ui,
                     &mut s.delete_marked_grid,
                     "The bar's trash button shows the marked images in a grid first (Trash there deletes them)",
                 );
-                h.check(
+                    h.check(
                     ui,
                     &mut s.exclusive_marks,
                     "Keep the marks apart: an image marked for the Recycle Bin cannot be marked to move, nor the other way round",
                 );
-                h.slider(
+                    h.slider(
+                        ui,
+                        &mut s.delete_opacity,
+                        0.02..=1.0,
+                        "Button opacity (with its border)",
+                    );
+                    h.check(ui, &mut s.delete_border, "Show border");
+                    h.slider(
+                        ui,
+                        &mut s.delete_border_width,
+                        0.5..=12.0,
+                        "Border width (px)",
+                    );
+                    color_controls(ui, h, &mut s.delete_border_color, "Border color");
+                    h.slider(
+                        ui,
+                        &mut s.close_angle,
+                        0.0..=360.0,
+                        "Close button angle (degrees)",
+                    );
+                    h.slider(ui, &mut s.close_size, 16.0..=64.0, "× (hide) diameter (px)");
+                    h.slider(
+                        ui,
+                        &mut s.delete_close_opacity,
+                        0.02..=1.0,
+                        "× (hide) opacity",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.delete_undo_size,
+                        12.0..=64.0,
+                        "Restore deleted button diameter (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.delete_undo_opacity,
+                        0.02..=1.0,
+                        "Restore deleted button opacity",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.delete_lock_size,
+                        12.0..=64.0,
+                        "Lock button diameter (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.delete_lock_opacity,
+                        0.02..=1.0,
+                        "Lock button opacity",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.delete_lock_icon,
+                        0.2..=1.0,
+                        "Lock picture size (share of its button)",
+                    );
+                    h.check(
                     ui,
-                    &mut s.delete_opacity,
-                    0.02..=1.0,
-                    "Button opacity (with its border)",
+                    &mut s.delete_counter,
+                    "Show the image's place (23 / 41) above the trash button (single image view)",
                 );
-                h.check(ui, &mut s.delete_border, "Show border");
-                h.slider(
-                    ui,
-                    &mut s.delete_border_width,
-                    0.5..=12.0,
-                    "Border width (px)",
-                );
-                color_controls(ui, h, &mut s.delete_border_color, "Border color");
-                h.slider(
-                    ui,
-                    &mut s.close_angle,
-                    0.0..=360.0,
-                    "Close button angle (degrees)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.close_size,
-                    16.0..=64.0,
-                    "Small buttons' diameter (×, restore deleted, lock) (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.delete_close_opacity,
-                    0.02..=1.0,
-                    "× (hide) opacity",
-                );
-                h.slider(
-                    ui,
-                    &mut s.delete_undo_opacity,
-                    0.02..=1.0,
-                    "Restore deleted button opacity",
-                );
-                h.slider(
-                    ui,
-                    &mut s.delete_lock_opacity,
-                    0.02..=1.0,
-                    "Lock button opacity",
-                );
-                h.check(
-                    ui,
-                    &mut s.delete_pos_locked,
-                    "Locked in place (the lock beside the button)",
-                );
-                if h.button(ui, "Reset trash button position", false, true, false) {
-                    s.delete_pos = None;
-                    self.delete_area_revision += 1;
+                    if s.delete_counter {
+                        h.slider(
+                            ui,
+                            &mut s.delete_counter_size,
+                            9.0..=40.0,
+                            "Trash button's place text size (px)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.delete_counter_gap,
+                            0.0..=60.0,
+                            "Trash button's place gap (px)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.delete_counter_opacity,
+                            0.1..=1.0,
+                            "Trash button's place opacity",
+                        );
+                    }
+                    h.check(
+                        ui,
+                        &mut s.delete_pos_locked,
+                        "Locked in place (the lock beside the button)",
+                    );
+                    if h.button(ui, "Reset trash button position", false, true, false) {
+                        s.delete_pos = None;
+                        self.delete_area_revision += 1;
+                    }
                 }
-                h.section(ui, "Floating Move button");
-                h.slider(
-                    ui,
-                    &mut s.move_size,
-                    48.0..=260.0,
-                    "Move button diameter (px)",
-                );
-                color_controls(ui, h, &mut s.move_color, "Move button color");
-                h.slider(
-                    ui,
-                    &mut s.move_opacity,
-                    0.02..=1.0,
-                    "Move button opacity (with its border)",
-                );
-                h.check(ui, &mut s.move_border, "Move button border");
-                h.slider(
-                    ui,
-                    &mut s.move_border_width,
-                    0.5..=12.0,
-                    "Move button border width (px)",
-                );
-                color_controls(ui, h, &mut s.move_border_color, "Move button border color");
-                h.slider(
-                    ui,
-                    &mut s.move_close_angle,
-                    0.0..=360.0,
-                    "Move button's × angle (degrees)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.move_close_size,
-                    16.0..=64.0,
-                    "Move button's small buttons' diameter (×, restore marks, lock) (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.move_close_opacity,
-                    0.02..=1.0,
-                    "Move button's × opacity",
-                );
-                h.slider(
-                    ui,
-                    &mut s.move_restore_opacity,
-                    0.02..=1.0,
-                    "Restore marks button opacity",
-                );
-                h.slider(
-                    ui,
-                    &mut s.move_lock_opacity,
-                    0.02..=1.0,
-                    "Move button's lock opacity",
-                );
-                h.check(ui, &mut s.move_pos_locked, "Move button locked in place");
-                if h.button(ui, "Reset Move button position", false, true, false) {
-                    s.move_pos = None;
-                    self.move_area_revision += 1;
+                if h.section(ui, "Floating Move button") {
+                    h.slider(
+                        ui,
+                        &mut s.move_size,
+                        48.0..=260.0,
+                        "Move button diameter (px)",
+                    );
+                    color_controls(ui, h, &mut s.move_color, "Move button color");
+                    h.slider(
+                        ui,
+                        &mut s.move_opacity,
+                        0.02..=1.0,
+                        "Move button opacity (with its border)",
+                    );
+                    h.check(ui, &mut s.move_border, "Move button border");
+                    h.slider(
+                        ui,
+                        &mut s.move_border_width,
+                        0.5..=12.0,
+                        "Move button border width (px)",
+                    );
+                    color_controls(ui, h, &mut s.move_border_color, "Move button border color");
+                    h.slider(
+                        ui,
+                        &mut s.move_close_angle,
+                        0.0..=360.0,
+                        "Move button's × angle (degrees)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.move_close_size,
+                        16.0..=64.0,
+                        "Move button's × diameter (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.move_close_opacity,
+                        0.02..=1.0,
+                        "Move button's × opacity",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.move_restore_size,
+                        12.0..=64.0,
+                        "Restore marks button diameter (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.move_restore_opacity,
+                        0.02..=1.0,
+                        "Restore marks button opacity",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.move_lock_size,
+                        12.0..=64.0,
+                        "Move button's lock diameter (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.move_lock_opacity,
+                        0.02..=1.0,
+                        "Move button's lock opacity",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.move_lock_icon,
+                        0.2..=1.0,
+                        "Move button's lock picture size (share of its button)",
+                    );
+                    h.check(ui, &mut s.move_pos_locked, "Move button locked in place");
+                    if h.button(ui, "Reset Move button position", false, true, false) {
+                        s.move_pos = None;
+                        self.move_area_revision += 1;
+                    }
+                    h.check(
+                        ui,
+                        &mut s.move_marked_grey,
+                        "While marking, another colour on a marked image",
+                    );
+                    if s.move_marked_grey {
+                        color_controls(
+                            ui,
+                            h,
+                            &mut s.move_marked_color,
+                            "Move button colour on a marked image",
+                        );
+                    }
+                    h.check(
+                        ui,
+                        &mut s.move_counter,
+                        "Show the image's place (23 / 41) above the button",
+                    );
+                    if s.move_counter {
+                        h.slider(
+                            ui,
+                            &mut s.move_counter_size,
+                            9.0..=40.0,
+                            "Place text size (px)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.move_counter_gap,
+                            0.0..=60.0,
+                            "Place gap to the button (px)",
+                        );
+                        h.slider(ui, &mut s.move_counter_opacity, 0.1..=1.0, "Place opacity");
+                    }
                 }
-                h.check(
-                    ui,
-                    &mut s.move_marked_grey,
-                    "While marking, grey button on a marked image",
-                );
-                h.check(
-                    ui,
-                    &mut s.move_counter,
-                    "Show the image's place (23 / 41) above the button",
-                );
-                if s.move_counter {
-                    h.slider(
+                if h.section(ui, "Lock zone (floating buttons)") {
+                    h.check(
                         ui,
-                        &mut s.move_counter_size,
-                        9.0..=40.0,
-                        "Place text size (px)",
+                        &mut s.float_lock,
+                        "Lock zone in the floating trash and Move buttons",
                     );
-                    h.slider(
-                        ui,
-                        &mut s.move_counter_gap,
-                        0.0..=60.0,
-                        "Place gap to the button (px)",
-                    );
-                    h.slider(ui, &mut s.move_counter_opacity, 0.1..=1.0, "Place opacity");
-                }
-                h.section(ui, "Lock zone (floating buttons)");
-                h.check(
-                    ui,
-                    &mut s.float_lock,
-                    "Lock zone in the floating trash and Move buttons",
-                );
-                h.note(ui, RichText::new("The pointer that enters the zone stays there: a left click deletes, moves or marks the image shown (as the button), a right click lets the pointer go, and the wheel browses meanwhile. A window that opens (a confirmation, the Move dialog) or Esc lets it go too.").color(MUTED));
-                if s.float_lock {
-                    h.slider(
-                        ui,
-                        &mut s.float_lock_size,
-                        8.0..=160.0,
-                        "Zone diameter (px)",
-                    );
-                    h.slider(
-                        ui,
-                        &mut s.float_lock_at[0],
-                        -1.0..=1.0,
-                        "Zone place across (button radii from its centre)",
-                    );
-                    h.slider(
-                        ui,
-                        &mut s.float_lock_at[1],
-                        -1.0..=1.0,
-                        "Zone place down (button radii from its centre)",
-                    );
-                    color_controls(ui, h, &mut s.float_lock_color, "Zone color");
-                    h.slider(ui, &mut s.float_lock_opacity, 0.02..=1.0, "Zone opacity");
+                    h.note(ui, RichText::new("The pointer that enters the zone stays there: a left click deletes, moves or marks the image shown (as the button), a right click lets the pointer go, and the wheel browses meanwhile. A window that opens (a confirmation, the Move dialog) or Esc lets it go too.").color(MUTED));
+                    if s.float_lock {
+                        h.slider(
+                            ui,
+                            &mut s.float_lock_size,
+                            8.0..=160.0,
+                            "Zone diameter (px)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.float_lock_at[0],
+                            -1.0..=1.0,
+                            "Zone place across (button radii from its centre)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.float_lock_at[1],
+                            -1.0..=1.0,
+                            "Zone place down (button radii from its centre)",
+                        );
+                        color_controls(ui, h, &mut s.float_lock_color, "Zone color");
+                        h.slider(ui, &mut s.float_lock_opacity, 0.02..=1.0, "Zone opacity");
+                    }
                 }
             }
             4 => {
-                h.section(ui, "Recycle Bin");
-                h.check(
-                    ui,
-                    &mut s.confirm_delete,
-                    "Confirm before moving images to Recycle Bin",
-                );
-                h.check(
-                    ui,
-                    &mut s.confirm_restore,
-                    "Confirm before restoring deleted images",
-                );
-                h.check(
-                    ui,
-                    &mut s.forget_deletion_on_close,
-                    "Forget the last deletion when NoirView closes",
-                );
-                h.note(ui, RichText::new("Restore deleted (toolbar, grid bar, right-click menu, Ctrl+Z) moves the last deleted images back from the Recycle Bin and shows the first one. Off: it also works after a restart.").color(MUTED));
-                h.section(ui, "Moving");
-                h.note(ui, "Move destination");
-                h.note(ui, s.destination.display().to_string());
-                if h.button(
-                    ui,
-                    "Choose destination",
-                    false,
-                    !self.busy && !self.view_pending,
-                    false,
-                ) {
-                    actions.push("destination");
-                }
-                h.check(
-                    ui,
-                    &mut s.verified_move,
-                    "Verify moved files with SHA-256 and keep a recovery journal",
-                );
-                h.number(
-                    ui,
-                    &mut s.move_history_keep,
-                    " images",
-                    "Move history: keep the newest moves of this many images (0: none)",
-                );
-                if h.button(ui, "Move history…", false, true, false) {
-                    actions.push("move_history");
-                }
-                h.check(
-                    ui,
-                    &mut s.move_keep_names,
-                    "Keep the original file names when moving (default in the Move dialog)",
-                );
-                h.slider(ui, &mut s.move_digits, 1..=8, "Digits in sequence names");
-                h.check(
-                    ui,
-                    &mut s.move_fill_gaps,
-                    "Sequence names fill free numbers in the destination first",
-                );
-                let example = format!("{:0w$}", 1, w = s.move_digits.clamp(1, 8));
-                h.note(ui, RichText::new(format!("Without keeping the names they become {example}.ext and on (the format and extension stay intact), after the highest such number already in the destination; past the last number of that width it goes on with one digit more. Clashing original names get \" (2)\" and so on.")).color(MUTED));
-                h.note(ui, "The move includes all images in the opened folder scope, even with an active filter.");
-                if h.button(
-                    ui,
-                    "Recover interrupted moves…",
-                    false,
-                    !self.busy && !self.view_pending && !s.destination.as_os_str().is_empty(),
-                    false,
-                ) {
-                    actions.push("recover");
-                }
-                h.section(ui, "Marking and the Move grid");
-                h.note(ui, RichText::new("Single image view. Its toolbar button: a click shows the floating Move button (moves the image shown); holding starts marking images to move, and while marking a click opens the Move grid of the marked images (holding stops marking). The Move grid works like the grid (hover preview, tags, selections, Trash, page size) with Move, Destination (hold: favorites), Keep names and Cancel on its icon bar; a click on a thumbnail shows it big.").color(MUTED));
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "Move grid pages");
-                    if h.button(ui, "Pages", !s.move_grid_all, true, false) {
-                        s.move_grid_all = false;
-                    }
-                    if h.button(
-                        ui,
-                        "All on one page (scrolls on)",
-                        s.move_grid_all,
-                        true,
-                        false,
-                    ) {
-                        s.move_grid_all = true;
-                    }
-                });
-                h.slider(
-                    ui,
-                    &mut s.move_grid_count,
-                    1..=crate::grid_layout::MAX_COUNT,
-                    "Images per page",
-                );
-                h.check(
-                    ui,
-                    &mut s.move_grid_round_full,
-                    "Round page size up to fill the grid",
-                );
-                ui.add_enabled_ui(s.move_grid_all, |ui| {
+                if h.section(ui, "Recycle Bin") {
                     h.check(
                         ui,
-                        &mut s.move_grid_row,
-                        "One row at a time (instead of a page)",
+                        &mut s.confirm_delete,
+                        "Confirm before moving images to Recycle Bin",
                     );
-                });
-                h.note(ui, RichText::new("All on one page: the page goes on downwards; the wheel and the page arrows bring the next page (or row) up instead of turning the page.").color(MUTED));
-                h.check(
-                    ui,
-                    &mut s.move_grid_browse,
-                    "The big image from the Move grid browses the marked images",
-                );
-                h.check(
-                    ui,
-                    &mut s.move_grid_marks,
-                    "Show the \"✔ MOVE\" mark on the Move grid's thumbnails",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "× on the thumbnails: colour");
-                    let c = s.move_x_color;
-                    let mut color = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                    if ui.color_edit_button_srgba(&mut color).changed() {
-                        s.move_x_color = color.to_srgba_unmultiplied();
+                    h.check(
+                        ui,
+                        &mut s.confirm_restore,
+                        "Confirm before restoring deleted images",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.forget_deletion_on_close,
+                        "Forget the last deletion when NoirView closes",
+                    );
+                    h.note(ui, RichText::new("Restore deleted (toolbar, grid bar, right-click menu, Ctrl+Z) moves the last deleted images back from the Recycle Bin and shows the first one. Off: it also works after a restart.").color(MUTED));
+                }
+                if h.section(ui, "Moving") {
+                    h.note(ui, "Move destination");
+                    h.path_note(
+                        ui,
+                        "",
+                        &s.destination,
+                        false,
+                        &s.path_tail_settings,
+                        None,
+                        false,
+                    );
+                    if h.button(
+                        ui,
+                        "Choose destination",
+                        false,
+                        !self.busy && !self.view_pending,
+                        false,
+                    ) {
+                        actions.push("destination");
                     }
-                });
-                corner_controls(ui, h, "× place", &mut s.move_x_corner, &mut s.move_x_offset);
-                corner_controls(
-                    ui,
-                    h,
-                    "\"✔ MOVE\" mark place",
-                    &mut s.move_mark_corner,
-                    &mut s.move_mark_offset,
-                );
-                h.check(
-                    ui,
-                    &mut s.move_grid_frame,
-                    "A frame round the window while the Move grid is open",
-                );
-                ui.add_enabled_ui(s.move_grid_frame, |ui| {
+                    h.check(
+                        ui,
+                        &mut s.verified_move,
+                        "Verify moved files with SHA-256 and keep a recovery journal",
+                    );
+                    h.number(
+                        ui,
+                        &mut s.move_history_keep,
+                        " images",
+                        "Move history: keep the newest moves of this many images (0: none)",
+                    );
+                    if h.button(ui, "Move history…", false, true, false) {
+                        actions.push("move_history");
+                    }
+                    h.check(
+                        ui,
+                        &mut s.move_keep_names,
+                        "Keep the original file names when moving (default in the Move dialog)",
+                    );
+                    h.slider(ui, &mut s.move_digits, 1..=8, "Digits in sequence names");
+                    h.check(
+                        ui,
+                        &mut s.move_fill_gaps,
+                        "Sequence names fill free numbers in the destination first",
+                    );
+                    let example = format!("{:0w$}", 1, w = s.move_digits.clamp(1, 8));
+                    h.note(ui, RichText::new(format!("Without keeping the names they become {example}.ext and on (the format and extension stay intact), after the highest such number already in the destination; past the last number of that width it goes on with one digit more. Clashing original names get \" (2)\" and so on.")).color(MUTED));
+                    h.note(ui, "The move includes all images in the opened folder scope, even with an active filter.");
+                    if h.button(
+                        ui,
+                        "Recover interrupted moves…",
+                        false,
+                        !self.busy && !self.view_pending && !s.destination.as_os_str().is_empty(),
+                        false,
+                    ) {
+                        actions.push("recover");
+                    }
+                }
+                if h.section(ui, "Marking and the Move grid") {
+                    h.note(ui, RichText::new("Single image view. Its toolbar button: a click shows the floating Move button (moves the image shown); holding starts marking images to move, and while marking a click opens the Move grid of the marked images (holding stops marking). The Move grid works like the grid (hover preview, tags, selections, Trash, page size) with Move, Destination (hold: favorites), Keep names and Cancel on its icon bar; a click on a thumbnail shows it big.").color(MUTED));
                     ui.horizontal_wrapped(|ui| {
-                        h.note(ui, "Frame colour");
-                        let c = s.move_grid_frame_color;
-                        let mut color = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                        if ui.color_edit_button_srgba(&mut color).changed() {
-                            s.move_grid_frame_color = color.to_srgba_unmultiplied();
+                        h.note(ui, "Move grid pages");
+                        if h.button(ui, "Pages", !s.move_grid_all, true, false) {
+                            s.move_grid_all = false;
+                        }
+                        if h.button(
+                            ui,
+                            "All on one page (scrolls on)",
+                            s.move_grid_all,
+                            true,
+                            false,
+                        ) {
+                            s.move_grid_all = true;
                         }
                     });
                     h.slider(
                         ui,
-                        &mut s.move_grid_frame_width,
-                        1.0..=24.0,
-                        "Frame width (px)",
+                        &mut s.move_grid_count,
+                        1..=crate::grid_layout::MAX_COUNT,
+                        "Images per page",
                     );
-                    h.slider(
+                    h.check(
                         ui,
-                        &mut s.move_grid_frame_opacity,
-                        0.05..=1.0,
-                        "Frame opacity",
+                        &mut s.move_grid_round_full,
+                        "Round page size up to fill the grid",
                     );
-                });
-                h.slider(ui, &mut s.move_x_size, 12.0..=48.0, "× size (px)");
-                h.slider(ui, &mut s.move_x_opacity, 0.1..=1.0, "× opacity");
-                h.check(
+                    ui.add_enabled_ui(s.move_grid_all, |ui| {
+                        h.check(
+                            ui,
+                            &mut s.move_grid_row,
+                            "One row at a time (instead of a page)",
+                        );
+                    });
+                    h.note(ui, RichText::new("All on one page: the page goes on downwards; the wheel and the page arrows bring the next page (or row) up instead of turning the page.").color(MUTED));
+                    h.check(
+                        ui,
+                        &mut s.move_grid_browse,
+                        "The big image from the Move grid browses the marked images",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.move_grid_marks,
+                        "Show the \"✔ MOVE\" mark on the Move grid's thumbnails",
+                    );
+                    h.check(
                     ui,
-                    &mut s.grid_move_marks,
-                    "Show the marks on the grid's thumbnails too",
+                    &mut s.trash_grid_marks,
+                    "Show the \"✖ TRASH\" mark on the trash grid's thumbnails (the images marked for the Recycle Bin)",
                 );
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "× on the thumbnails: colour");
+                        let c = s.move_x_color;
+                        let mut color = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+                        if ui.color_edit_button_srgba(&mut color).changed() {
+                            s.move_x_color = color.to_srgba_unmultiplied();
+                        }
+                    });
+                    corner_controls(ui, h, "× place", &mut s.move_x_corner, &mut s.move_x_offset);
+                    corner_controls(
+                        ui,
+                        h,
+                        "\"✔ MOVE\" mark place",
+                        &mut s.move_mark_corner,
+                        &mut s.move_mark_offset,
+                    );
+                    h.check(
+                        ui,
+                        &mut s.move_grid_frame,
+                        "A frame round the window while the Move grid is open",
+                    );
+                    ui.add_enabled_ui(s.move_grid_frame, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            h.note(ui, "Frame colour");
+                            let c = s.move_grid_frame_color;
+                            let mut color = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+                            if ui.color_edit_button_srgba(&mut color).changed() {
+                                s.move_grid_frame_color = color.to_srgba_unmultiplied();
+                            }
+                        });
+                        h.slider(
+                            ui,
+                            &mut s.move_grid_frame_width,
+                            1.0..=24.0,
+                            "Frame width (px)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.move_grid_frame_opacity,
+                            0.05..=1.0,
+                            "Frame opacity",
+                        );
+                    });
+                    h.slider(ui, &mut s.move_x_size, 12.0..=48.0, "× size (px)");
+                    h.slider(ui, &mut s.move_x_opacity, 0.1..=1.0, "× opacity");
+                    h.check(
+                        ui,
+                        &mut s.grid_move_marks,
+                        "Show the marks on the grid's thumbnails too",
+                    );
+                }
             }
             5 => {
-                h.section(ui, "Folders");
-                h.check(
-                    ui,
-                    &mut s.recursive,
-                    "Include subfolders when opening a folder",
-                );
-                h.check(
+                if h.section(ui, "Folders") {
+                    h.check(
+                        ui,
+                        &mut s.recursive,
+                        "Include subfolders when opening a folder",
+                    );
+                    h.check(
                     ui,
                     &mut s.folder_gone_window,
                     "Say in a window when the open folder is removed or renamed (off: a short notice)",
                 );
-                if self.settings_scroll.take() == Some("favorites") {
-                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    if self.settings_scroll.take() == Some("favorites") {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
                 }
-                h.section(ui, "Favorite folders");
-                h.note(ui, RichText::new("Hold Open folder (toolbar or grid) to open one of these; the list can also add or remove the open folder.").color(MUTED));
-                h.check(
-                    ui,
-                    &mut s.remember_favorite_places,
-                    "Favorite folders open where browsing left them",
-                );
-                h.note(ui, RichText::new("Kept for each profile (and for no profile) and across restarts, with the browsing order: Shuffle goes on with the images not yet shown, new ones included. Go to image 1 starts over; deleted images are skipped.").color(MUTED));
-                let mut remove = None;
-                let mut swap = None;
-                let count = s.favorite_folders.len();
-                egui::Grid::new("favorite_folders")
-                    .num_columns(4)
-                    .spacing(Vec2::new(8., 4.))
-                    .show(ui, |ui| {
-                        for (i, f) in s.favorite_folders.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                if h.button(ui, "⏶", false, i > 0, false) {
-                                    swap = Some((i, i - 1));
-                                }
-                                if h.button(ui, "⏷", false, i + 1 < count, false) {
-                                    swap = Some((i, i + 1));
-                                }
-                            });
-                            let own = f
-                                .path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            ui.add(
-                                egui::TextEdit::singleline(&mut f.name)
-                                    .desired_width(160.)
-                                    .hint_text(own),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(f.path.display().to_string()).color(MUTED),
-                                )
-                                .truncate(),
-                            );
-                            ui.horizontal(|ui| {
-                                if h.button(ui, "Change…", false, true, false) {
-                                    self.favorite_pick = Some(i);
-                                    actions.push("favorite");
-                                }
-                                if h.button(ui, "Remove", false, true, true) {
-                                    remove = Some(i);
-                                }
-                            });
-                            ui.end_row();
+                if h.section(ui, "Favorite folders") {
+                    h.note(ui, RichText::new("Hold Open folder (toolbar or grid) to open one of these; the list can also add or remove the open folder.").color(MUTED));
+                    h.check(
+                        ui,
+                        &mut s.remember_favorite_places,
+                        "Favorite folders open where browsing left them",
+                    );
+                    h.note(ui, RichText::new("Kept for each profile (and for no profile) and across restarts, with the browsing order: Shuffle goes on with the images not yet shown, new ones included. Go to image 1 starts over; deleted images are skipped.").color(MUTED));
+                    let mut remove = None;
+                    let mut swap = None;
+                    let count = s.favorite_folders.len();
+                    egui::Grid::new("favorite_folders")
+                        .num_columns(4)
+                        .spacing(Vec2::new(8., 4.))
+                        .show(ui, |ui| {
+                            for (i, f) in s.favorite_folders.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if h.button(ui, "⏶", false, i > 0, false) {
+                                        swap = Some((i, i - 1));
+                                    }
+                                    if h.button(ui, "⏷", false, i + 1 < count, false) {
+                                        swap = Some((i, i + 1));
+                                    }
+                                });
+                                let own = f
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut f.name)
+                                        .desired_width(160.)
+                                        .hint_text(own),
+                                );
+                                h.path_note(ui, "", &f.path, false, &tail, Some(MUTED), true);
+                                ui.horizontal(|ui| {
+                                    if h.button(ui, "Change…", false, true, false) {
+                                        self.favorite_pick = Some(i);
+                                        actions.push("favorite");
+                                    }
+                                    if h.button(ui, "Remove", false, true, true) {
+                                        remove = Some(i);
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                    if let Some((a, b)) = swap {
+                        s.favorite_folders.swap(a, b);
+                    }
+                    if let Some(i) = remove {
+                        s.favorite_folders.remove(i);
+                    }
+                    ui.horizontal(|ui| {
+                        if h.button(ui, "Add a folder…", false, true, false) {
+                            self.favorite_pick = None;
+                            actions.push("favorite");
+                        }
+                        let open = self
+                            .folder
+                            .clone()
+                            .filter(|f| !s.favorite_folders.iter().any(|x| x.path == *f));
+                        if h.button(ui, "Add the open folder", false, open.is_some(), false) {
+                            if let Some(path) = open {
+                                s.favorite_folders.push(crate::model::FavoriteFolder {
+                                    name: String::new(),
+                                    path,
+                                });
+                            }
                         }
                     });
-                if let Some((a, b)) = swap {
-                    s.favorite_folders.swap(a, b);
+                    h.note(
+                        ui,
+                        RichText::new("An empty name shows the folder's own name.").color(MUTED),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "In the list as");
+                        for (value, label) in [
+                            ("buttons", "buttons"),
+                            ("text", "/name"),
+                            ("icon", "🗀 name"),
+                        ] {
+                            if h.button(ui, label, s.favorite_style == value, true, false) {
+                                s.favorite_style = value.to_owned();
+                            }
+                        }
+                    });
                 }
-                if let Some(i) = remove {
-                    s.favorite_folders.remove(i);
-                }
-                ui.horizontal(|ui| {
-                    if h.button(ui, "Add a folder…", false, true, false) {
-                        self.favorite_pick = None;
-                        actions.push("favorite");
-                    }
-                    let open = self
-                        .folder
-                        .clone()
-                        .filter(|f| !s.favorite_folders.iter().any(|x| x.path == *f));
-                    if h.button(ui, "Add the open folder", false, open.is_some(), false) {
-                        if let Some(path) = open {
-                            s.favorite_folders.push(crate::model::FavoriteFolder {
-                                name: String::new(),
-                                path,
-                            });
+                if h.section(ui, "Keywords and tags") {
+                    h.note(ui, "Keywords are cached in a local SQLite index. Only new or changed images are read again; the open folder is watched for changes.");
+                    if let Some(store) = &self.store {
+                        if let Some(parent) = store.path.parent() {
+                            h.note(
+                                ui,
+                                format!(
+                                    "Keyword index: {}",
+                                    parent.join("catalog.sqlite3").display()
+                                ),
+                            );
                         }
                     }
-                });
-                h.note(
-                    ui,
-                    RichText::new("An empty name shows the folder's own name.").color(MUTED),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "In the list as");
-                    for (value, label) in [
-                        ("buttons", "buttons"),
-                        ("text", "/name"),
-                        ("icon", "🗀 name"),
-                    ] {
-                        if h.button(ui, label, s.favorite_style == value, true, false) {
-                            s.favorite_style = value.to_owned();
-                        }
-                    }
-                });
-                h.section(ui, "Keywords and tags");
-                h.note(ui, "Keywords are cached in a local SQLite index. Only new or changed images are read again; the open folder is watched for changes.");
-                if let Some(store) = &self.store {
-                    if let Some(parent) = store.path.parent() {
+                    if let Some(progress) = self.last_index {
                         h.note(
                             ui,
                             format!(
-                                "Keyword index: {}",
-                                parent.join("catalog.sqlite3").display()
+                                "Last index: {} checked · {} cached · {} read · {:.2}s",
+                                progress.total,
+                                progress.cached,
+                                progress.read,
+                                progress.elapsed.as_secs_f32()
                             ),
                         );
                     }
-                }
-                if let Some(progress) = self.last_index {
-                    h.note(
+                    if h.button(ui, "Rebuild keyword index…", false, !self.busy, false) {
+                        actions.push("reindex");
+                    }
+                    if h.button(
                         ui,
-                        format!(
-                            "Last index: {} checked · {} cached · {} read · {:.2}s",
-                            progress.total,
-                            progress.cached,
-                            progress.read,
-                            progress.elapsed.as_secs_f32()
-                        ),
-                    );
-                }
-                if h.button(ui, "Rebuild keyword index…", false, !self.busy, false) {
-                    actions.push("reindex");
-                }
-                if h.button(
-                    ui,
-                    "Check keyword index",
-                    false,
-                    self.folder.is_some(),
-                    false,
-                ) {
-                    actions.push("check_index");
-                }
-                h.note(ui, "Compares the open folder's images and the keywords NoirView shows with the keyword index, and changes nothing.");
+                        "Check keyword index",
+                        false,
+                        self.folder.is_some(),
+                        false,
+                    ) {
+                        actions.push("check_index");
+                    }
+                    h.note(ui, "Compares the open folder's images and the keywords NoirView shows with the keyword index, and changes nothing.");
 
-                h.note(ui, "Tags shows My tags by default. Additional includes image keywords with yellow borders. Use + to create your own tags.");
-                h.note(ui, "Remove tags hides words from the palette; existing image keywords remain unchanged.");
-                h.note(
+                    h.note(ui, "Tags shows My tags by default. Additional includes image keywords with yellow borders. Use + to create your own tags.");
+                    h.note(ui, "Remove tags hides words from the palette; existing image keywords remain unchanged.");
+                    h.note(
                     ui,
                     "JPEG: XMP + Windows Tags. PNG/WebP: embedded XMP. Other formats: image.ext.xmp sidecars.",
                 );
-                h.section(ui, "Keyword saving note");
-                h.note(ui, "While keywords are saved, a note shows how far it is, with pause and cancel buttons. Closing NoirView meanwhile shows a notice and waits for the saves (or Close now pauses them). Saves left unwritten go on when NoirView next starts. Drag either note to move it; NoirView remembers where.");
-                h.slider(
-                    ui,
-                    &mut s.save_note_size,
-                    8.0..=48.0,
-                    "Keyword saving note: text size",
-                );
-                h.slider(
-                    ui,
-                    &mut s.save_note_opacity,
-                    0.1..=1.0,
-                    "Keyword saving note: opacity",
-                );
-                h.check(
-                    ui,
-                    &mut self.save_note_preview,
-                    "Show the keyword saving note now (to place it)",
-                );
-                if h.button(
-                    ui,
-                    "Put the notes back in their places",
-                    false,
-                    s.save_note_pos.is_some() || s.close_note_pos.is_some(),
-                    false,
-                ) {
-                    actions.push("note_places");
                 }
-                if h.button(ui, "Rescan current folder…", false, !self.busy, false) {
-                    actions.push("rescan");
+                if h.section(ui, "Keyword saving note") {
+                    h.note(ui, "While keywords are saved, a note shows how far it is, with pause and cancel buttons. Closing NoirView meanwhile shows a notice and waits for the saves (or Close now pauses them). Saves left unwritten go on when NoirView next starts. Drag either note to move it; NoirView remembers where.");
+                    h.slider(
+                        ui,
+                        &mut s.save_note_size,
+                        8.0..=48.0,
+                        "Keyword saving note: text size",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.save_note_opacity,
+                        0.1..=1.0,
+                        "Keyword saving note: opacity",
+                    );
+                    h.check(
+                        ui,
+                        &mut self.save_note_preview,
+                        "Show the keyword saving note now (to place it)",
+                    );
+                    if h.button(
+                        ui,
+                        "Put the notes back in their places",
+                        false,
+                        s.save_note_pos.is_some() || s.close_note_pos.is_some(),
+                        false,
+                    ) {
+                        actions.push("note_places");
+                    }
+                    if h.button(ui, "Rescan current folder…", false, !self.busy, false) {
+                        actions.push("rescan");
+                    }
                 }
-                h.section(ui, "Watched folders");
-                h.check(
-                    ui,
-                    &mut s.watch_folders,
-                    "Keep thumbnails and keywords of these folders up to date",
-                );
-                h.note(ui, "With Settings > Performance > \"Prepare first views for all images in the background\" (Aggressive loading, in every folder or in watched folders) the watcher also prepares first views of the images in these folders, new images included.");
-                let mut remove = None;
-                let (thumbs, proxies) = (
-                    self.images.disk_cache.clone(),
-                    self.images.proxy_cache.clone(),
-                );
-                for (i, folder) in s.watched_folders.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(folder.path.display().to_string()).truncate());
-                        h.check(ui, &mut folder.subfolders, "Subfolders");
-                        if h.button(ui, "Remove", false, true, false) {
-                            remove = Some(i);
-                        }
-                    });
-                    // Its own cache shares: browsing elsewhere never empties them.
-                    ui.indent(("watched_share", i), |ui| {
-                        let used = thumbs.pool_usage(&folder.path);
-                        let all = thumbs.stats();
-                        let room = room_for(
-                            folder.thumbnail_mb,
-                            used,
-                            (all.bytes, all.entries),
-                            TYPICAL_THUMBNAIL,
-                        );
-                        h.number(
-                            ui,
-                            &mut folder.thumbnail_mb,
-                            " MiB",
-                            &format!(
-                                "Thumbnails of this folder (uses {}, {} images{})",
-                                byte_size(used.0),
-                                used.1,
-                                room
-                            ),
-                        );
-                        let used = proxies.pool_usage(&folder.path);
-                        let all = proxies.stats();
-                        let room = room_for(
-                            folder.first_view_mb,
-                            used,
-                            (all.bytes, all.entries),
-                            TYPICAL_FIRST_VIEW,
-                        );
-                        h.number(
-                            ui,
-                            &mut folder.first_view_mb,
-                            " MiB",
-                            &format!(
-                                "First views of this folder (uses {}, {} images{})",
-                                byte_size(used.0),
-                                used.1,
-                                room
-                            ),
-                        );
-                        h.check(
+                if h.section(ui, "Watched folders") {
+                    h.check(
+                        ui,
+                        &mut s.watch_folders,
+                        "Keep thumbnails and keywords of these folders up to date",
+                    );
+                    h.note(ui, "With Settings > Performance > \"Prepare first views for all images in the background\" (Aggressive loading, in every folder or in watched folders) the watcher also prepares first views of the images in these folders, new images included.");
+                    let mut remove = None;
+                    let (thumbs, proxies) = (
+                        self.images.disk_cache.clone(),
+                        self.images.proxy_cache.clone(),
+                    );
+                    for (i, folder) in s.watched_folders.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            h.path_note(ui, "", &folder.path, false, &tail, None, true);
+                            h.check(ui, &mut folder.subfolders, "Subfolders");
+                            if h.button(ui, "Remove", false, true, false) {
+                                remove = Some(i);
+                            }
+                        });
+                        // Its own cache shares: browsing elsewhere never empties them.
+                        ui.indent(("watched_share", i), |ui| {
+                            let used = thumbs.pool_usage(&folder.path);
+                            let all = thumbs.stats();
+                            let room = room_for(
+                                folder.thumbnail_mb,
+                                used,
+                                (all.bytes, all.entries),
+                                TYPICAL_THUMBNAIL,
+                            );
+                            h.number(
+                                ui,
+                                &mut folder.thumbnail_mb,
+                                " MiB",
+                                &format!(
+                                    "Thumbnails of this folder (uses {}, {} images{})",
+                                    byte_size(used.0),
+                                    used.1,
+                                    room
+                                ),
+                            );
+                            let used = proxies.pool_usage(&folder.path);
+                            let all = proxies.stats();
+                            let room = room_for(
+                                folder.first_view_mb,
+                                used,
+                                (all.bytes, all.entries),
+                                TYPICAL_FIRST_VIEW,
+                            );
+                            h.number(
+                                ui,
+                                &mut folder.first_view_mb,
+                                " MiB",
+                                &format!(
+                                    "First views of this folder (uses {}, {} images{})",
+                                    byte_size(used.0),
+                                    used.1,
+                                    room
+                                ),
+                            );
+                            h.check(
                             ui,
                             &mut folder.remove_oldest,
                             "Remove oldest when full (otherwise new ones wait and NoirView asks)",
                         );
-                    });
-                }
-                if let Some(i) = remove {
-                    s.watched_folders.remove(i);
-                }
-                let refused = thumbs.refused() + proxies.refused();
-                if refused > 0 {
-                    h.note(
+                        });
+                    }
+                    if let Some(i) = remove {
+                        s.watched_folders.remove(i);
+                    }
+                    let refused = thumbs.refused() + proxies.refused();
+                    if refused > 0 {
+                        h.note(
                         ui,
                         RichText::new(format!(
                             "{refused} thumbnails or first views were not saved since NoirView started: a watched folder's share was full."
                         ))
                         .color(RED),
                     );
-                }
-                ui.horizontal(|ui| {
-                    if h.button(ui, "Add folder…", false, true, false) {
-                        actions.push("watch");
                     }
-                    if h.button(
-                        ui,
-                        "Check all now",
-                        false,
-                        self.watch.handle.is_some(),
-                        false,
-                    ) {
-                        actions.push("watch_check");
-                    }
-                });
-                let on = s.watch_folders;
-                ui.add_enabled_ui(on, |ui| {
+                    ui.horizontal(|ui| {
+                        if h.button(ui, "Add folder…", false, true, false) {
+                            actions.push("watch");
+                        }
+                        if h.button(
+                            ui,
+                            "Check all now",
+                            false,
+                            self.watch.handle.is_some(),
+                            false,
+                        ) {
+                            actions.push("watch_check");
+                        }
+                    });
+                    let on = s.watch_folders;
+                    ui.add_enabled_ui(on, |ui| {
                 h.check(
                     ui,
                     &mut s.watch_while_active,
@@ -13364,28 +13813,29 @@ impl Viewer {
                 });
                 h.note(ui, "Gentle rests between images (easiest on a hard disk), Balanced rests less, Fast does not rest.");
                 });
-                if let Some(handle) = &self.watch.handle {
-                    let status = handle.status();
-                    h.note(ui, format!("Watcher (in NoirView): {}", status.summary()));
-                    if status.cache_full {
-                        ui.colored_label(
+                    if let Some(handle) = &self.watch.handle {
+                        let status = handle.status();
+                        h.note(ui, format!("Watcher (in NoirView): {}", status.summary()));
+                        if status.cache_full {
+                            ui.colored_label(
                             RED,
                             "The thumbnail cache is full: new thumbnails are not made. Raise the thumbnail cache size.",
                         );
-                    }
-                    for warning in &status.warnings {
-                        ui.colored_label(RED, warning);
-                    }
-                } else if self.watch.refused {
-                    // The background process writes its status while it runs.
-                    let background = crate::watch::control::dir()
-                        .and_then(|d| crate::watch::control::read_status(&d))
-                        .is_some_and(|st| {
-                            st.owner == "background"
-                                && st.state != "stopped"
-                                && crate::watch::source::now_secs().saturating_sub(st.updated) < 60
-                        });
-                    ui.colored_label(
+                        }
+                        for warning in &status.warnings {
+                            ui.colored_label(RED, warning);
+                        }
+                    } else if self.watch.refused {
+                        // The background process writes its status while it runs.
+                        let background = crate::watch::control::dir()
+                            .and_then(|d| crate::watch::control::read_status(&d))
+                            .is_some_and(|st| {
+                                st.owner == "background"
+                                    && st.state != "stopped"
+                                    && crate::watch::source::now_secs().saturating_sub(st.updated)
+                                        < 60
+                            });
+                        ui.colored_label(
                         RED,
                         if background {
                             "The background watcher is still finishing its work; watching moves here as soon as it stops."
@@ -13393,135 +13843,138 @@ impl Viewer {
                             "Another open NoirView window is watching folders; watching moves here when it closes."
                         },
                     );
-                } else if s.watch_folders && !s.watched_folders.is_empty() {
+                    } else if s.watch_folders && !s.watched_folders.is_empty() {
+                        h.note(
+                            ui,
+                            if self.watch.lock.is_none() {
+                                "Watcher: waiting for the background watcher to hand over…"
+                            } else {
+                                "Watcher: starting…"
+                            },
+                        );
+                    }
+                    if let Some(last) = &self.watch.background {
+                        h.note(
+                            ui,
+                            format!(
+                                "Last background run (version {}): {}",
+                                last.version,
+                                last.summary()
+                            ),
+                        );
+                    }
+                    if let Some(error) = &self.watch.error {
+                        ui.colored_label(RED, error);
+                    }
                     h.note(
-                        ui,
-                        if self.watch.lock.is_none() {
-                            "Watcher: waiting for the background watcher to hand over…"
-                        } else {
-                            "Watcher: starting…"
-                        },
-                    );
-                }
-                if let Some(last) = &self.watch.background {
-                    h.note(
-                        ui,
-                        format!(
-                            "Last background run (version {}): {}",
-                            last.version,
-                            last.summary()
-                        ),
-                    );
-                }
-                if let Some(error) = &self.watch.error {
-                    ui.colored_label(RED, error);
-                }
-                h.note(
                     ui,
                     "Keywords are shared with the viewer when you open the same folder with the same subfolder setting; thumbnails are shared always.",
                 );
-                ui.separator();
-                h.note(
-                    ui,
-                    RichText::new("Fast change detection (NTFS change journal)").strong(),
-                );
-                h.note(ui, "An optional Windows service that reads the NTFS change journal for the watcher. It runs as the system account because only administrators may read the journal, opens no images, and answers only you. Installing and removing it each ask for administrator rights once.");
-                h.check(
+                    ui.separator();
+                    h.note(
+                        ui,
+                        RichText::new("Fast change detection (NTFS change journal)").strong(),
+                    );
+                    h.note(ui, "An optional Windows service that reads the NTFS change journal for the watcher. It runs as the system account because only administrators may read the journal, opens no images, and answers only you. Installing and removing it each ask for administrator rights once.");
+                    h.check(
                     ui,
                     &mut s.usn_autostart,
                     "At start: install and start the service if it is not running, and update it if it is of another NoirView version (asks for administrator rights then)",
                 );
-                if self
-                    .usn
-                    .checked
-                    .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
-                {
-                    actions.push("usn_refresh");
-                }
-                let installed = matches!(
-                    self.usn.state,
-                    Some(crate::usn::State::Running) | Some(crate::usn::State::Stopped)
-                );
-                let outdated = self
-                    .usn
-                    .version
-                    .as_deref()
-                    .is_some_and(|v| v != env!("CARGO_PKG_VERSION"));
-                h.note(
-                    ui,
-                    match (&self.usn.state, &self.usn.version) {
-                        (None, _) => "Service: checking…".to_string(),
-                        (Some(crate::usn::State::Unsupported), _) => {
-                            "Service: available on Windows only".to_string()
-                        }
-                        (Some(crate::usn::State::NotInstalled), _) => {
-                            "Service: not installed (the watcher lists folders instead)".to_string()
-                        }
-                        (Some(crate::usn::State::Running), Some(v)) => {
-                            format!("Service: running (version {v})")
-                        }
-                        (Some(crate::usn::State::Running), None) => {
-                            "Service: running but not answering".to_string()
-                        }
-                        (Some(crate::usn::State::Stopped), _) => {
-                            "Service: installed but not running".to_string()
-                        }
-                    },
-                );
-                let idle = !self.usn.busy && self.usn.state != Some(crate::usn::State::Unsupported);
-                ui.horizontal(|ui| {
-                    let label = if outdated {
-                        "Update service…"
-                    } else if installed {
-                        "Reinstall service…"
-                    } else {
-                        "Install service…"
-                    };
-                    if h.button(ui, label, false, idle, false) {
-                        actions.push("usn_install");
+                    if self
+                        .usn
+                        .checked
+                        .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
+                    {
+                        actions.push("usn_refresh");
                     }
-                    if h.button(ui, "Remove service…", false, idle && installed, true) {
-                        actions.push("usn_remove");
-                    }
-                    if h.button(ui, "Test", false, idle && self.usn.version.is_some(), false) {
-                        actions.push("usn_test");
-                    }
-                    if self.usn.busy {
-                        ui.spinner();
-                    }
-                });
-                if outdated {
-                    ui.colored_label(
-                        RED,
-                        "The service is from another NoirView version: update it.",
+                    let installed = matches!(
+                        self.usn.state,
+                        Some(crate::usn::State::Running) | Some(crate::usn::State::Stopped)
                     );
+                    let outdated = self
+                        .usn
+                        .version
+                        .as_deref()
+                        .is_some_and(|v| v != env!("CARGO_PKG_VERSION"));
+                    h.note(
+                        ui,
+                        match (&self.usn.state, &self.usn.version) {
+                            (None, _) => "Service: checking…".to_string(),
+                            (Some(crate::usn::State::Unsupported), _) => {
+                                "Service: available on Windows only".to_string()
+                            }
+                            (Some(crate::usn::State::NotInstalled), _) => {
+                                "Service: not installed (the watcher lists folders instead)"
+                                    .to_string()
+                            }
+                            (Some(crate::usn::State::Running), Some(v)) => {
+                                format!("Service: running (version {v})")
+                            }
+                            (Some(crate::usn::State::Running), None) => {
+                                "Service: running but not answering".to_string()
+                            }
+                            (Some(crate::usn::State::Stopped), _) => {
+                                "Service: installed but not running".to_string()
+                            }
+                        },
+                    );
+                    let idle =
+                        !self.usn.busy && self.usn.state != Some(crate::usn::State::Unsupported);
+                    ui.horizontal(|ui| {
+                        let label = if outdated {
+                            "Update service…"
+                        } else if installed {
+                            "Reinstall service…"
+                        } else {
+                            "Install service…"
+                        };
+                        if h.button(ui, label, false, idle, false) {
+                            actions.push("usn_install");
+                        }
+                        if h.button(ui, "Remove service…", false, idle && installed, true) {
+                            actions.push("usn_remove");
+                        }
+                        if h.button(ui, "Test", false, idle && self.usn.version.is_some(), false) {
+                            actions.push("usn_test");
+                        }
+                        if self.usn.busy {
+                            ui.spinner();
+                        }
+                    });
+                    if outdated {
+                        ui.colored_label(
+                            RED,
+                            "The service is from another NoirView version: update it.",
+                        );
+                    }
+                    if let Some(message) = &self.usn.message {
+                        h.note(ui, message);
+                    }
+                    h.check(
+                        ui,
+                        &mut s.watch_use_journal,
+                        "Use the change journal when the service is installed",
+                    );
+                    h.note(ui, "With the service, the watcher reads what changed since the last check (at start and after large copies) instead of listing folders. Live watching is the same either way.");
                 }
-                if let Some(message) = &self.usn.message {
-                    h.note(ui, message);
-                }
-                h.check(
-                    ui,
-                    &mut s.watch_use_journal,
-                    "Use the change journal when the service is installed",
-                );
-                h.note(ui, "With the service, the watcher reads what changed since the last check (at start and after large copies) instead of listing folders. Live watching is the same either way.");
             }
             6 => {
-                h.section(ui, "Image loading");
-                h.note(ui, "Image loading");
-                ui.horizontal_wrapped(|ui| {
-                    for mode in [
-                        crate::model::LoadingMode::Standard,
-                        crate::model::LoadingMode::Aggressive,
-                    ] {
-                        if h.button(ui, mode.label(), s.loading_mode == mode, true, false) {
-                            s.loading_mode = mode;
+                if h.section(ui, "Image loading") {
+                    h.note(ui, "Image loading");
+                    ui.horizontal_wrapped(|ui| {
+                        for mode in [
+                            crate::model::LoadingMode::Standard,
+                            crate::model::LoadingMode::Aggressive,
+                        ] {
+                            if h.button(ui, mode.label(), s.loading_mode == mode, true, false) {
+                                s.loading_mode = mode;
+                            }
                         }
-                    }
-                });
-                h.note(ui, "Standard loads what is on screen and the neighbouring pages. Aggressive also caches thumbnails for the whole open folder in the background (one low-priority worker) and keeps a screen-sized first view of large images you have opened.");
-                let aggressive = s.loading_mode == crate::model::LoadingMode::Aggressive;
-                ui.add_enabled_ui(aggressive, |ui| {
+                    });
+                    h.note(ui, "Standard loads what is on screen and the neighbouring pages. Aggressive also caches thumbnails for the whole open folder in the background (one low-priority worker) and keeps a screen-sized first view of large images you have opened.");
+                    let aggressive = s.loading_mode == crate::model::LoadingMode::Aggressive;
+                    ui.add_enabled_ui(aggressive, |ui| {
                     h.check(
                         ui,
                         &mut s.cache_while_active,
@@ -13614,37 +14067,37 @@ impl Viewer {
                         });
                     }
                 });
-                h.note(ui, "Prepared first views make fast browsing sharp at once. Each image is read once in the background while the computer is idle; a first view takes about 0.5–1 MiB of the first-view cache (no size limit is set when this is turned on; put the cache on an SSD if you can). Outside the chosen folders, images opened in full still get a first view when they are at least as long as set above. Folders are prepared while they are open; watched folders also while NoirView is closed, when the watcher runs in the background.");
-                h.note(ui, "Without these options the background pass pauses 2 s after any input and while another program is in front. It always pauses during keyword indexing. The first view is a slightly compressed 2560 px copy shown until the exact image is ready; zero disables it. When one was shown, a note at the bottom left of the image reports its timing for a few seconds.");
-                let proxies = self.images.proxy_cache.stats();
-                if aggressive {
-                    let cache = &self.images.proxy_cache;
-                    let limit = if s.proxy_cache_unlimited {
-                        "no limit".to_string()
-                    } else {
-                        format!("limit {} MiB", s.proxy_cache_mb)
-                    };
-                    let free = cache
-                        .free_space()
-                        .map(|b| {
-                            format!(
-                                " · {:.1} GiB free on its disk",
-                                b as f64 / (1u64 << 30) as f64
+                    h.note(ui, "Prepared first views make fast browsing sharp at once. Each image is read once in the background while the computer is idle; a first view takes about 0.5–1 MiB of the first-view cache (no size limit is set when this is turned on; put the cache on an SSD if you can). Outside the chosen folders, images opened in full still get a first view when they are at least as long as set above. Folders are prepared while they are open; watched folders also while NoirView is closed, when the watcher runs in the background.");
+                    h.note(ui, "Without these options the background pass pauses 2 s after any input and while another program is in front. It always pauses during keyword indexing. The first view is a slightly compressed 2560 px copy shown until the exact image is ready; zero disables it. When one was shown, a note at the bottom left of the image reports its timing for a few seconds.");
+                    let proxies = self.images.proxy_cache.stats();
+                    if aggressive {
+                        let cache = &self.images.proxy_cache;
+                        let limit = if s.proxy_cache_unlimited {
+                            "no limit".to_string()
+                        } else {
+                            format!("limit {} MiB", s.proxy_cache_mb)
+                        };
+                        let free = cache
+                            .free_space()
+                            .map(|b| {
+                                format!(
+                                    " · {:.1} GiB free on its disk",
+                                    b as f64 / (1u64 << 30) as f64
+                                )
+                            })
+                            .unwrap_or_default();
+                        let general = cache.general_usage();
+                        let room = if s.proxy_cache_unlimited {
+                            String::new()
+                        } else {
+                            room_for(
+                                s.proxy_cache_mb,
+                                general,
+                                (proxies.bytes, proxies.entries),
+                                TYPICAL_FIRST_VIEW,
                             )
-                        })
-                        .unwrap_or_default();
-                    let general = cache.general_usage();
-                    let room = if s.proxy_cache_unlimited {
-                        String::new()
-                    } else {
-                        room_for(
-                            s.proxy_cache_mb,
-                            general,
-                            (proxies.bytes, proxies.entries),
-                            TYPICAL_FIRST_VIEW,
-                        )
-                    };
-                    h.note(
+                        };
+                        h.note(
                         ui,
                         format!(
                             "First-view cache: {} MiB in {} first views · other than watched folders {} MiB ({limit}{room}) · watched folders {} MiB (their own shares){free}",
@@ -13654,170 +14107,174 @@ impl Viewer {
                             proxies.bytes.saturating_sub(general.0) >> 20,
                         ),
                     );
-                    if let Some(root) = cache.root() {
-                        h.note(ui, format!("Location: {}", root.display()));
-                    }
-                    h.note(
-                        ui,
-                        format!(
+                        if let Some(root) = cache.root() {
+                            h.path_note(ui, "Location: ", root, false, &tail, None, false);
+                        }
+                        h.note(
+                            ui,
+                            format!(
                             "First views since NoirView started: {} shown, {} saved, {} not saved",
                             proxies.hits,
                             proxies.writes,
                             proxies.skipped + proxies.errors,
                         ),
-                    );
-                    if s.proxy_budget_mb() > 0 && !cache.space_ok() {
-                        h.note(ui, RichText::new(format!(
+                        );
+                        if s.proxy_budget_mb() > 0 && !cache.space_ok() {
+                            h.note(ui, RichText::new(format!(
                             "Less than {} GiB is free on the cache's disk: no more first views are saved.",
                             s.proxy_keep_free_gb
                         )).color(RED));
-                    } else if s.first_views_for_all && s.proxy_budget_mb() > 0 && !cache.has_room()
-                    {
-                        h.note(ui, RichText::new("The first-view cache is full (90 % of its limit): the background pass makes no more first views. Raise the limit or choose no size limit.").color(RED));
+                        } else if s.first_views_for_all
+                            && s.proxy_budget_mb() > 0
+                            && !cache.has_room()
+                        {
+                            h.note(ui, RichText::new("The first-view cache is full (90 % of its limit): the background pass makes no more first views. Raise the limit or choose no size limit.").color(RED));
+                        }
+                        if let Some(summary) = self.view_timer.as_ref().and_then(|t| t.summary()) {
+                            h.note(ui, format!("Last opened image: {summary}"));
+                        }
+                        if !s.jpeg_preview {
+                            h.note(ui, RichText::new("First views are not shown: Settings > Display > \"Show a quick preview while the image loads\" is off.").color(RED));
+                        }
                     }
-                    if let Some(summary) = self.view_timer.as_ref().and_then(|t| t.summary()) {
-                        h.note(ui, format!("Last opened image: {summary}"));
-                    }
-                    if !s.jpeg_preview {
-                        h.note(ui, RichText::new("First views are not shown: Settings > Display > \"Show a quick preview while the image loads\" is off.").color(RED));
-                    }
-                }
-                h.slider(ui, &mut s.prefetch_ahead, 0..=32, "Prefetch ahead");
-                h.slider(ui, &mut s.prefetch_behind, 0..=32, "Prefetch behind");
-                h.note(ui, "Maximum images in and against the browsing direction. Memory limits may reduce these counts. Zero disables that side.");
-                h.slider(
-                    ui,
-                    &mut s.cache_alert_percent,
-                    0..=100,
-                    "Ask when a watched folder's cache share is this full (%; 0: never)",
-                );
-                h.section(ui, "Unreadable images");
-                h.check(
-                    ui,
-                    &mut s.notify_read_failures,
-                    "Tell me when thumbnails, first views, keywords or images cannot be read",
-                );
-                let (counts, recent) = crate::failures::snapshot();
-                if counts.iter().sum::<u64>() == 0 {
-                    h.note(ui, "Nothing unreadable since NoirView started.");
-                } else {
-                    let files = crate::failures::by_file(&recent);
-                    h.note(
+                    h.slider(ui, &mut s.prefetch_ahead, 0..=32, "Prefetch ahead");
+                    h.slider(ui, &mut s.prefetch_behind, 0..=32, "Prefetch behind");
+                    h.note(ui, "Maximum images in and against the browsing direction. Memory limits may reduce these counts. Zero disables that side.");
+                    h.slider(
                         ui,
-                        RichText::new(format!(
-                            "{} image(s) could not be read since NoirView started ({})",
-                            files.len(),
-                            crate::failures::describe(counts)
-                        ))
-                        .color(RED),
+                        &mut s.cache_alert_percent,
+                        0..=100,
+                        "Ask when a watched folder's cache share is this full (%; 0: never)",
                     );
-                    // The newest few here; all of them in their own window.
-                    for file in files.iter().take(3) {
+                }
+                if h.section(ui, "Unreadable images") {
+                    h.check(
+                        ui,
+                        &mut s.notify_read_failures,
+                        "Tell me when thumbnails, first views, keywords or images cannot be read",
+                    );
+                    let (counts, recent) = crate::failures::snapshot();
+                    if counts.iter().sum::<u64>() == 0 {
+                        h.note(ui, "Nothing unreadable since NoirView started.");
+                    } else {
+                        let files = crate::failures::by_file(&recent);
                         h.note(
                             ui,
                             RichText::new(format!(
-                                "{} · {}: {}",
-                                file.path.display(),
-                                file.kinds(),
-                                file.reason
+                                "{} image(s) could not be read since NoirView started ({})",
+                                files.len(),
+                                crate::failures::describe(counts)
                             ))
-                            .small()
-                            .color(MUTED),
+                            .color(RED),
                         );
+                        // The newest few here; all of them in their own window.
+                        for file in files.iter().take(3) {
+                            h.note(
+                                ui,
+                                RichText::new(format!(
+                                    "{} · {}: {}",
+                                    file.path.display(),
+                                    file.kinds(),
+                                    file.reason
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            if h.button(
+                                ui,
+                                format!("Show all ({} images)…", files.len()),
+                                false,
+                                true,
+                                false,
+                            ) {
+                                actions.push("show_failures");
+                            }
+                            if h.button(ui, "Clear the list", false, true, false) {
+                                actions.push("clear_failures");
+                            }
+                        });
                     }
-                    ui.horizontal(|ui| {
-                        if h.button(
-                            ui,
-                            format!("Show all ({} images)…", files.len()),
-                            false,
-                            true,
-                            false,
-                        ) {
-                            actions.push("show_failures");
-                        }
-                        if h.button(ui, "Clear the list", false, true, false) {
-                            actions.push("clear_failures");
-                        }
-                    });
                 }
-                h.section(ui, "Thumbnail cache");
-                h.number(
-                    ui,
-                    &mut s.thumbnail_cache_mb,
-                    " MiB",
-                    "Thumbnail disk cache (type any size; 0 turns it off)",
-                );
-                {
-                    let all = self.images.disk_cache.stats();
-                    let general = self.images.disk_cache.general_usage();
-                    let room = room_for(
-                        s.thumbnail_cache_mb,
-                        general,
-                        (all.bytes, all.entries),
-                        TYPICAL_THUMBNAIL,
+                if h.section(ui, "Thumbnail cache") {
+                    h.number(
+                        ui,
+                        &mut s.thumbnail_cache_mb,
+                        " MiB",
+                        "Thumbnail disk cache (type any size; 0 turns it off)",
                     );
-                    if !room.is_empty() {
-                        h.note(
-                            ui,
-                            format!(
+                    {
+                        let all = self.images.disk_cache.stats();
+                        let general = self.images.disk_cache.general_usage();
+                        let room = room_for(
+                            s.thumbnail_cache_mb,
+                            general,
+                            (all.bytes, all.entries),
+                            TYPICAL_THUMBNAIL,
+                        );
+                        if !room.is_empty() {
+                            h.note(
+                                ui,
+                                format!(
                                 "Outside watched folders (their own shares are set there){room}",
                             ),
-                        );
+                            );
+                        }
                     }
-                }
-                h.note(ui, "Speeds up reopening thumbnails. Zero disables disk caching; full image detail is preserved.");
-                if let Some(p) = self.images.pregen_progress() {
-                    h.note(
-                        ui,
-                        if p.full {
-                            format!(
-                                "Pre-generation stopped: cache nearly full ({} / {} images)",
-                                p.done, p.total
-                            )
-                        } else {
-                            let pause = match pregen_pause {
-                                Some(why) if p.done < p.total => format!(" · paused: {why}"),
-                                _ => String::new(),
-                            };
-                            format!(
-                                "Pre-generated: {} / {} images ({} new this pass) in {}{pause}",
-                                p.done,
-                                p.total,
-                                p.generated,
-                                spoken_duration(p.elapsed)
-                            )
-                        },
-                    );
-                    let wanted = p.first_views + p.first_views_missing;
-                    if s.first_views_for_all && !first_views_here && wanted + p.small == 0 {
+                    h.note(ui, "Speeds up reopening thumbnails. Zero disables disk caching; full image detail is preserved.");
+                    if let Some(p) = self.images.pregen_progress() {
                         h.note(
+                            ui,
+                            if p.full {
+                                format!(
+                                    "Pre-generation stopped: cache nearly full ({} / {} images)",
+                                    p.done, p.total
+                                )
+                            } else {
+                                let pause = match pregen_pause {
+                                    Some(why) if p.done < p.total => format!(" · paused: {why}"),
+                                    _ => String::new(),
+                                };
+                                format!(
+                                    "Pre-generated: {} / {} images ({} new this pass) in {}{pause}",
+                                    p.done,
+                                    p.total,
+                                    p.generated,
+                                    spoken_duration(p.elapsed)
+                                )
+                            },
+                        );
+                        let wanted = p.first_views + p.first_views_missing;
+                        if s.first_views_for_all && !first_views_here && wanted + p.small == 0 {
+                            h.note(
                             ui,
                             "This folder: first views are not prepared here (it is not among the folders chosen above)",
                         );
-                    } else if s.first_views_for_all && wanted + p.small > 0 {
-                        let mut parts = vec![format!("{} made now", p.first_views_made)];
-                        if p.small > 0 {
-                            parts.push(format!("{} small enough to need none", p.small));
+                        } else if s.first_views_for_all && wanted + p.small > 0 {
+                            let mut parts = vec![format!("{} made now", p.first_views_made)];
+                            if p.small > 0 {
+                                parts.push(format!("{} small enough to need none", p.small));
+                            }
+                            if p.first_views_missing > 0 {
+                                parts.push(format!("{} not made", p.first_views_missing));
+                            }
+                            if p.failed > 0 {
+                                parts.push(format!("{} unreadable", p.failed));
+                            }
+                            h.note(
+                                ui,
+                                format!(
+                                    "This folder: {} of {} images have a first view ({})",
+                                    p.first_views,
+                                    wanted,
+                                    parts.join(", ")
+                                ),
+                            );
                         }
-                        if p.first_views_missing > 0 {
-                            parts.push(format!("{} not made", p.first_views_missing));
-                        }
-                        if p.failed > 0 {
-                            parts.push(format!("{} unreadable", p.failed));
-                        }
-                        h.note(
-                            ui,
-                            format!(
-                                "This folder: {} of {} images have a first view ({})",
-                                p.first_views,
-                                wanted,
-                                parts.join(", ")
-                            ),
-                        );
                     }
-                }
-                let cache = self.images.disk_cache.stats();
-                h.note(
+                    let cache = self.images.disk_cache.stats();
+                    h.note(
                     ui,
                     format!(
                         "Thumbnail cache: {} hits / {} saved since NoirView started · {} stored ({} MiB)",
@@ -13827,137 +14284,146 @@ impl Viewer {
                         cache.bytes / (1024 * 1024)
                     ),
                 );
-                h.note(
-                    ui,
-                    if cache.pending == 0 {
-                        "Thumbnail cache: ready".to_owned()
-                    } else {
-                        format!("Thumbnail cache: saving {} image(s)…", cache.pending)
-                    },
-                );
-                if cache.skipped > 0 || cache.errors > 0 {
-                    h.note(ui, format!(
+                    h.note(
+                        ui,
+                        if cache.pending == 0 {
+                            "Thumbnail cache: ready".to_owned()
+                        } else {
+                            format!("Thumbnail cache: saving {} image(s)…", cache.pending)
+                        },
+                    );
+                    if cache.skipped > 0 || cache.errors > 0 {
+                        h.note(ui, format!(
                         "Cache: {} older writes skipped under memory pressure / {} write errors this session",
                         cache.skipped, cache.errors
                     ));
-                }
-                if let Some(error) = &cache.last_error {
-                    ui.colored_label(RED, format!("Thumbnail cache, last write error: {error}"));
-                }
-                h.note(
-                    ui,
-                    if s.thumbnail_cache_dir.as_os_str().is_empty() {
-                        "Thumbnail cache folder: default (inside the NoirView data folder)"
-                            .to_owned()
-                    } else {
-                        format!(
-                            "Thumbnail cache folder: {}",
-                            s.thumbnail_cache_dir.join(CACHE_FOLDER).display()
-                        )
-                    },
-                );
-                ui.horizontal(|ui| {
-                    if h.button(ui, "Choose cache folder", false, true, false) {
-                        actions.push("cache_dir");
                     }
-                    if h.button(ui, "Use default folder", false, true, false) {
-                        s.thumbnail_cache_dir = PathBuf::new();
+                    if let Some(error) = &cache.last_error {
+                        ui.colored_label(
+                            RED,
+                            format!("Thumbnail cache, last write error: {error}"),
+                        );
                     }
-                });
-                if s.thumbnail_cache_dir != self.cache_dir_in_use {
                     h.note(
                         ui,
-                        "The new cache folder is used after restarting NoirView.",
+                        if s.thumbnail_cache_dir.as_os_str().is_empty() {
+                            "Thumbnail cache folder: default (inside the NoirView data folder)"
+                                .to_owned()
+                        } else {
+                            format!(
+                                "Thumbnail cache folder: {}",
+                                s.thumbnail_cache_dir.join(CACHE_FOLDER).display()
+                            )
+                        },
                     );
-                }
-                h.note(ui, "A folder outside the program folder keeps thumbnails when NoirView is replaced by a newer version.");
-                if h.button(
-                    ui,
-                    "Clear thumbnail cache (disk and memory)",
-                    false,
-                    true,
-                    false,
-                ) {
-                    actions.push("clear_thumbnails");
-                }
-                h.section(ui, "Memory");
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "Memory use");
-                    for choice in crate::model::MemoryUse::ALL {
-                        if h.button(ui, choice.label(), s.memory_use() == choice, true, false) {
-                            s.memory_use = Some(choice);
-                            s.cache_mb =
-                                crate::memory::image_budget_mb(choice, s.cache_mb, &self.machine);
+                    ui.horizontal(|ui| {
+                        if h.button(ui, "Choose cache folder", false, true, false) {
+                            actions.push("cache_dir");
                         }
+                        if h.button(ui, "Use default folder", false, true, false) {
+                            s.thumbnail_cache_dir = PathBuf::new();
+                        }
+                    });
+                    if s.thumbnail_cache_dir != self.cache_dir_in_use {
+                        h.note(
+                            ui,
+                            "The new cache folder is used after restarting NoirView.",
+                        );
                     }
-                });
-                h.note(
+                    h.note(ui, "A folder outside the program folder keeps thumbnails when NoirView is replaced by a newer version.");
+                    if h.button(
+                        ui,
+                        "Clear thumbnail cache (disk and memory)",
+                        false,
+                        true,
+                        false,
+                    ) {
+                        actions.push("clear_thumbnails");
+                    }
+                }
+                if h.section(ui, "Memory") {
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "Memory use");
+                        for choice in crate::model::MemoryUse::ALL {
+                            if h.button(ui, choice.label(), s.memory_use() == choice, true, false) {
+                                s.memory_use = Some(choice);
+                                s.cache_mb = crate::memory::image_budget_mb(
+                                    choice,
+                                    s.cache_mb,
+                                    &self.machine,
+                                );
+                            }
+                        }
+                    });
+                    h.note(
                     ui,
                     "Low, Balanced and High size the memory for images (full images, first views and thumbnails) from this computer's RAM and graphics card; Custom uses the value set below. When memory runs short, fewer images are kept ready, and at worst only the image on screen.",
                 );
-                if s.memory_use() == crate::model::MemoryUse::Custom {
-                    h.slider(ui, &mut s.cache_mb, 64..=8192, "Image memory budget (MiB)");
-                } else {
-                    h.note(ui, format!("Image memory budget: {} MiB", s.cache_mb));
+                    if s.memory_use() == crate::model::MemoryUse::Custom {
+                        h.slider(ui, &mut s.cache_mb, 64..=8192, "Image memory budget (MiB)");
+                    } else {
+                        h.note(ui, format!("Image memory budget: {} MiB", s.cache_mb));
+                    }
+                    h.note(
+                        ui,
+                        format!(
+                            "Images in memory now: {} MiB · memory now: {}",
+                            self.images.memory_mb(),
+                            self.memory_guard.level.label()
+                        ),
+                    );
+                    let m = &self.machine;
+                    let mut computer = format!(
+                        "This computer: RAM {} ({} free)",
+                        m.ram_total.map_or("unknown".into(), crate::memory::size),
+                        m.ram_available
+                            .map_or("unknown".into(), crate::memory::size)
+                    );
+                    if let Some(gpu) = &m.gpu {
+                        computer.push_str(&format!(
+                            " · {}: {}{}",
+                            gpu.name,
+                            crate::memory::size(gpu.dedicated),
+                            match (gpu.usage, gpu.budget) {
+                                (Some(u), Some(b)) => format!(
+                                    " (NoirView uses {} of the {} it may use)",
+                                    crate::memory::size(u),
+                                    crate::memory::size(b)
+                                ),
+                                _ => String::new(),
+                            }
+                        ));
+                    }
+                    h.note(ui, computer);
                 }
-                h.note(
-                    ui,
-                    format!(
-                        "Images in memory now: {} MiB · memory now: {}",
-                        self.images.memory_mb(),
-                        self.memory_guard.level.label()
-                    ),
-                );
-                let m = &self.machine;
-                let mut computer = format!(
-                    "This computer: RAM {} ({} free)",
-                    m.ram_total.map_or("unknown".into(), crate::memory::size),
-                    m.ram_available
-                        .map_or("unknown".into(), crate::memory::size)
-                );
-                if let Some(gpu) = &m.gpu {
-                    computer.push_str(&format!(
-                        " · {}: {}{}",
-                        gpu.name,
-                        crate::memory::size(gpu.dedicated),
-                        match (gpu.usage, gpu.budget) {
-                            (Some(u), Some(b)) => format!(
-                                " (NoirView uses {} of the {} it may use)",
-                                crate::memory::size(u),
-                                crate::memory::size(b)
-                            ),
-                            _ => String::new(),
-                        }
-                    ));
-                }
-                h.note(ui, computer);
-                h.section(ui, "Display");
-                h.check(
+                if h.section(ui, "Display") {
+                    h.check(
                     ui,
                     &mut s.low_latency_display,
                     "Low-latency display: the graphics driver queues one frame instead of two (after a restart)",
                 );
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "Graphics backend (after a restart)");
-                    for (value, label) in [
-                        ("", "Automatic"),
-                        ("dx12", "DirectX 12"),
-                        ("vulkan", "Vulkan"),
-                        ("opengl", "OpenGL"),
-                    ] {
-                        if h.button(ui, label, s.graphics_backend == value, true, false) {
-                            s.graphics_backend = value.to_owned();
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "Graphics backend (after a restart)");
+                        for (value, label) in [
+                            ("", "Automatic"),
+                            ("dx12", "DirectX 12"),
+                            ("vulkan", "Vulkan"),
+                            ("opengl", "OpenGL"),
+                        ] {
+                            if h.button(ui, label, s.graphics_backend == value, true, false) {
+                                s.graphics_backend = value.to_owned();
+                            }
                         }
-                    }
-                });
-                h.note(ui, RichText::new(format!("In use: {}. Automatic is OpenGL on Windows (Vulkan / DirectX 12 if OpenGL does not start). If a backend does not start, the next start uses the automatic choice.", self.gpu)).color(MUTED));
-                h.note(ui, RichText::new("Vulkan with NVIDIA: if a strip stays at the window's bottom and right after resizing and clicks land above, set NVIDIA Control Panel > Manage 3D settings > Vulkan/OpenGL present method > Prefer native, or use OpenGL.").color(MUTED));
-                h.check(
-                    ui,
-                    &mut s.remember_window,
-                    "Remember the window's size and position (after a restart)",
-                );
-                h.note(ui, RichText::new("Off: NoirView opens at its default size each time. Try this if part of the window stays transparent or clicks land above where you click.").color(MUTED));
+                    });
+                    h.note(ui, RichText::new(format!("In use: {}. Automatic is OpenGL on Windows (Vulkan / DirectX 12 if OpenGL does not start). If a backend does not start, the next start uses the automatic choice.", self.gpu)).color(MUTED));
+                    h.note(ui, RichText::new("Vulkan with NVIDIA: if a strip stays at the window's bottom and right after resizing and clicks land above, set NVIDIA Control Panel > Manage 3D settings > Vulkan/OpenGL present method > Prefer native, or use OpenGL.").color(MUTED));
+                    h.check(
+                        ui,
+                        &mut s.remember_window,
+                        "Remember the window's size and position (after a restart)",
+                    );
+                    h.note(ui, RichText::new("Off: NoirView opens at its default size each time. Try this if part of the window stays transparent or clicks land above where you click.").color(MUTED));
+                }
             }
             7 => {
                 h.note(ui, "MP3 · WAV · FLAC · Ogg Vorbis");
@@ -14021,7 +14487,15 @@ impl Viewer {
                     "Adaptive sharpening strength",
                 );
                 h.note(ui, "ONNX / ESRGAN model");
-                h.note(ui, s.model_path.display().to_string());
+                h.path_note(
+                    ui,
+                    "",
+                    &s.model_path,
+                    true,
+                    &s.path_tail_settings,
+                    None,
+                    false,
+                );
                 if h.button(ui, "Choose ONNX model", false, true, false) {
                     actions.push("model");
                 }
@@ -14029,7 +14503,15 @@ impl Viewer {
                     ui,
                     "ONNX Runtime library (1.22; DirectML package on Windows)",
                 );
-                h.note(ui, s.ort_library.display().to_string());
+                h.path_note(
+                    ui,
+                    "",
+                    &s.ort_library,
+                    true,
+                    &s.path_tail_settings,
+                    None,
+                    false,
+                );
                 if h.button(ui, "Choose runtime library", false, true, false) {
                     actions.push("runtime");
                 }
@@ -14045,177 +14527,191 @@ impl Viewer {
                 }
             }
             9 => {
-                h.section(ui, "Profiles");
-                h.section(ui, "Backups & restore");
-                if let Some(store) = &self.store {
-                    h.note(
-                        ui,
-                        format!("State: {}", crate::state::database_path(store).display()),
-                    );
-                    h.note(
-                        ui,
-                        format!(
-                            "Primary backups: {}",
-                            store.exe_dir.join("backups").display()
-                        ),
-                    );
-                }
-                h.note(ui, "Primary backups are stored beside the executable. That folder must be writable.");
-                ui.horizontal(|ui| {
-                    if h.button(ui, "Back up now", false, !self.backup_busy, false) {
-                        actions.push("backup_now");
+                if h.section(ui, "Backups & restore") {
+                    if let Some(store) = &self.store {
+                        h.note(
+                            ui,
+                            format!("State: {}", crate::state::database_path(store).display()),
+                        );
+                        h.note(
+                            ui,
+                            format!(
+                                "Primary backups: {}",
+                                store.exe_dir.join("backups").display()
+                            ),
+                        );
                     }
-                    if h.button(
-                        ui,
-                        "Restore backup…",
-                        false,
-                        !self.busy && !self.view_pending && !self.backup_busy,
-                        false,
-                    ) {
-                        actions.push("restore");
-                    }
-                });
-                ui.separator();
-                h.note(ui, "Additional backup location");
-                h.note(ui, s.backup_extra.display().to_string());
-                ui.horizontal(|ui| {
-                    if h.button(ui, "Choose backup folder", false, true, false) {
-                        actions.push("backup");
-                    }
-                    if h.button(ui, "Clear extra location", false, true, false) {
-                        s.backup_extra = PathBuf::new();
-                    }
-                });
-                h.check(ui, &mut s.backup_exit, "Back up when closing NoirView");
-                h.check(
-                    ui,
-                    &mut s.backup_schedule,
-                    "Enable scheduled backups (local time)",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (i, day) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-                        .iter()
-                        .enumerate()
-                    {
-                        h.check(ui, &mut s.backup_days[i], day);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    h.note(ui, "Time");
-                    h.watch(
-                        ui.add(egui::DragValue::new(&mut s.backup_hour).range(0..=23)),
-                        false,
-                    );
-                    h.note(ui, ":");
-                    h.watch(
-                        ui.add(egui::DragValue::new(&mut s.backup_minute).range(0..=59)),
-                        false,
-                    );
-                });
-                h.slider(
-                    ui,
-                    &mut s.backup_keep,
-                    1..=100,
-                    "Backups to keep per location",
-                );
-                h.note(ui, "Missed schedules run at the next launch. Restore makes a safety copy of the current state first.");
-                h.note(ui, "Backups contain settings, tags, favorites and view state, not the image or music files.");
-            }
-            10 => {
-                h.section(ui, "Keyboard shortcuts");
-                h.note(ui, "Click a field and type an egui key name, for example ArrowRight, Space, F11, or T.");
-                for (action, key) in &mut s.shortcuts {
+                    h.note(ui, "Primary backups are stored beside the executable. That folder must be writable.");
                     ui.horizontal(|ui| {
-                        ui.set_min_width(280.);
-                        h.note(ui, format!("{action:14}"));
-                        let response = ui.add(egui::TextEdit::singleline(key).desired_width(150.));
-                        h.watch(response, false);
-                        if egui::Key::from_name(key).is_none() {
-                            ui.colored_label(RED, "Unknown key");
+                        if h.button(ui, "Back up now", false, !self.backup_busy, false) {
+                            actions.push("backup_now");
+                        }
+                        if h.button(
+                            ui,
+                            "Restore backup…",
+                            false,
+                            !self.busy && !self.view_pending && !self.backup_busy,
+                            false,
+                        ) {
+                            actions.push("restore");
                         }
                     });
-                }
-                if h.button(ui, "Reset shortcuts", false, true, false) {
-                    s.shortcuts = Settings::default().shortcuts;
-                }
-                ui.separator();
-                h.note(
-                    ui,
-                    "Escape closes the top dialog, settings or panel, then leaves fullscreen.",
-                );
-                h.section(ui, "Mouse gestures");
-                h.check(
-                    ui,
-                    &mut s.gestures,
-                    "Gestures with the right mouse button (drag; a short click opens the menu)",
-                );
-                h.note(
-                    ui,
-                    "The gesture closes the big image and the hover preview.",
-                );
-                h.check(
-                    ui,
-                    &mut s.gesture_opens_tile,
-                    "The same gesture over a grid image opens it big",
-                );
-                h.check(ui, &mut s.gesture_trail, "Show the gesture trail");
-                color_controls(ui, h, &mut s.gesture_trail_color, "Trail color");
-                h.slider(
-                    ui,
-                    &mut s.gesture_trail_width,
-                    1.0..=12.0,
-                    "Trail width (px)",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    h.note(ui, "Gesture");
-                    for g in crate::gesture::Gesture::ALL {
-                        if h.button(ui, g.label(), s.gesture == g, s.gestures, false) {
-                            s.gesture = g;
+                    ui.separator();
+                    h.note(ui, "Additional backup location");
+                    h.path_note(
+                        ui,
+                        "",
+                        &s.backup_extra,
+                        false,
+                        &s.path_tail_settings,
+                        None,
+                        false,
+                    );
+                    ui.horizontal(|ui| {
+                        if h.button(ui, "Choose backup folder", false, true, false) {
+                            actions.push("backup");
                         }
+                        if h.button(ui, "Clear extra location", false, true, false) {
+                            s.backup_extra = PathBuf::new();
+                        }
+                    });
+                    h.check(ui, &mut s.backup_exit, "Back up when closing NoirView");
+                    h.check(
+                        ui,
+                        &mut s.backup_schedule,
+                        "Enable scheduled backups (local time)",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, day) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                            .iter()
+                            .enumerate()
+                        {
+                            h.check(ui, &mut s.backup_days[i], day);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        h.note(ui, "Time");
+                        h.watch(
+                            ui.add(egui::DragValue::new(&mut s.backup_hour).range(0..=23)),
+                            false,
+                        );
+                        h.note(ui, ":");
+                        h.watch(
+                            ui.add(egui::DragValue::new(&mut s.backup_minute).range(0..=59)),
+                            false,
+                        );
+                    });
+                    h.slider(
+                        ui,
+                        &mut s.backup_keep,
+                        1..=100,
+                        "Backups to keep per location",
+                    );
+                    h.note(ui, "Missed schedules run at the next launch. Restore makes a safety copy of the current state first.");
+                    h.note(ui, "Backups contain settings, tags, favorites and view state, not the image or music files.");
+                }
+            }
+            10 => {
+                if h.section(ui, "Keyboard shortcuts") {
+                    h.note(ui, "Click a field and type an egui key name, for example ArrowRight, Space, F11, or T.");
+                    for (action, key) in &mut s.shortcuts {
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(280.);
+                            h.note(ui, format!("{action:14}"));
+                            let response =
+                                ui.add(egui::TextEdit::singleline(key).desired_width(150.));
+                            h.watch(response, false);
+                            if egui::Key::from_name(key).is_none() {
+                                ui.colored_label(RED, "Unknown key");
+                            }
+                        });
                     }
-                });
-                h.slider(
-                    ui,
-                    &mut s.gesture_min_px,
-                    40.0..=600.0,
-                    "Gesture minimum distance (px)",
-                );
-                h.slider(
-                    ui,
-                    &mut s.gesture_max_ms,
-                    200..=3000,
-                    "Gesture maximum duration (ms)",
-                );
+                    if h.button(ui, "Reset shortcuts", false, true, false) {
+                        s.shortcuts = Settings::default().shortcuts;
+                    }
+                    ui.separator();
+                    h.note(
+                        ui,
+                        "Escape closes the top dialog, settings or panel, then leaves fullscreen.",
+                    );
+                }
+                if h.section(ui, "Mouse gestures") {
+                    h.check(
+                        ui,
+                        &mut s.gestures,
+                        "Gestures with the right mouse button (drag; a short click opens the menu)",
+                    );
+                    h.note(
+                        ui,
+                        "The gesture closes the big image and the hover preview.",
+                    );
+                    h.check(
+                        ui,
+                        &mut s.gesture_opens_tile,
+                        "The same gesture over a grid image opens it big",
+                    );
+                    h.check(ui, &mut s.gesture_trail, "Show the gesture trail");
+                    color_controls(ui, h, &mut s.gesture_trail_color, "Trail color");
+                    h.slider(
+                        ui,
+                        &mut s.gesture_trail_width,
+                        1.0..=12.0,
+                        "Trail width (px)",
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "Gesture");
+                        for g in crate::gesture::Gesture::ALL {
+                            if h.button(ui, g.label(), s.gesture == g, s.gestures, false) {
+                                s.gesture = g;
+                            }
+                        }
+                    });
+                    h.slider(
+                        ui,
+                        &mut s.gesture_min_px,
+                        40.0..=600.0,
+                        "Gesture minimum distance (px)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.gesture_max_ms,
+                        200..=3000,
+                        "Gesture maximum duration (ms)",
+                    );
+                }
             }
             _ => {
-                h.section(ui, "Settings window");
-                h.slider(
-                    ui,
-                    &mut s.settings_search_opacity,
-                    0.1..=1.0,
-                    "Search outline opacity",
-                );
-                h.note(
-                    ui,
-                    "The outline round settings that match the search in the page column.",
-                );
-                h.section(ui, "Diagnostics");
-                h.check(
-                    ui,
-                    &mut s.diagnostic_log,
-                    "Write a diagnostic log (data/noirview.log)",
-                );
-                h.check(
+                if h.section(ui, "Settings window") {
+                    h.slider(
+                        ui,
+                        &mut s.settings_search_opacity,
+                        0.1..=1.0,
+                        "Search outline opacity",
+                    );
+                    h.note(
+                        ui,
+                        "The outline round settings that match the search in the page column.",
+                    );
+                }
+                if h.section(ui, "Diagnostics") {
+                    h.check(
+                        ui,
+                        &mut s.diagnostic_log,
+                        "Write a diagnostic log (data/noirview.log)",
+                    );
+                    h.check(
                     ui,
                     &mut s.window_diagnostics,
                     "Window size diagnostics: draw the window's edges and the pointer as NoirView sees them",
                 );
-                h.note(
+                    h.note(
                     ui,
                     "Also writes window and surface sizes to data/noirview-window.log while on.",
                 );
+                }
             }
         }
+        self.lib.settings.settings_folded = std::mem::take(&mut self.hover.folded);
     }
     /// The profile choices as shown: None, Default, then the saved ones.
     fn profile_names(&self) -> Vec<String> {
@@ -14540,14 +15036,12 @@ if self.hover.button(ui,"OK",false,true,false){close=true;}},
                 });
                 ui.horizontal(|ui| {
                     let dest = self.lib.settings.destination.clone();
-                    let text = format!(
-                        "Destination: {}",
-                        if dest.as_os_str().is_empty() {
-                            "(none)".to_owned()
-                        } else {
-                            dest.display().to_string()
-                        }
-                    );
+                    let tail = self.lib.settings.path_tail_other;
+                    let text = if dest.as_os_str().is_empty() {
+                        egui::WidgetText::from("Destination: (none)")
+                    } else {
+                        path_label(ui, "Destination: ", &dest, false, &tail, None).into()
+                    };
                     // Long paths end in "…" instead of widening the dialog.
                     let width = (ui.available_width() - 190.).max(120.);
                     ui.allocate_ui(Vec2::new(width, 20.), |ui| {
@@ -14648,13 +15142,13 @@ ui.horizontal(|ui|{if self.hover.button(ui,"Skip",false,!self.busy && !self.view
 if self.hover.button(ui,"Rename",false,!self.busy && !self.view_pending,false){self.start_move(items,Conflict::Rename);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Restore(path)=>{ui.heading("Restore this backup?");
-ui.label(path.display().to_string());
+ui.label(path_label(ui,"",&path,true,&self.lib.settings.path_tail_other,None));
 ui.label("Current settings and library will be replaced after a safety copy is saved. Image files are unchanged.");
 ui.horizontal(|ui|{if self.hover.button(ui,"Restore",false,!self.busy && !self.backup_busy,true){self.restore_backup(path);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Recover(folder)=>{ui.heading("Recover interrupted moves?");
 ui.label("Recovery verifies copied files before removing any remaining source copies. The destination folder is locked for the duration of recovery.");
-ui.label(folder.display().to_string());
+ui.label(path_label(ui,"",&folder,false,&self.lib.settings.path_tail_other,None));
 ui.horizontal(|ui|{if self.hover.button(ui,"Recover moves",false,!self.busy && !self.view_pending,true){self.busy=true;
 let tx=self.tx.clone();std::thread::spawn(move||{let r=operations::recover(&folder).map_err(|e|format!("{e:#}"));
 let _=tx.send(Event::Recovered(r));});close=true;}
@@ -14685,7 +15179,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 match &folder {
                     Some(folder) => {
                         ui.heading(format!("A watched folder's {cache} cache is {percent} % full"));
-                        ui.label(folder.display().to_string());
+                        let tail = self.lib.settings.path_tail_other;
+                        ui.label(path_label(ui, "", folder, false, &tail, None));
                         ui.label(format!(
                             "Its share is {} MiB. Nothing is removed from it, so new {} of this folder are not saved once it is full. Raise its share, or turn on \"Remove oldest when full\" for the folder (Settings > Folders & tags > Watched folders).",
                             budget >> 20,
@@ -15009,6 +15504,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         let mut clear = false;
         let mut undo: Option<(i64, Vec<(PathBuf, PathBuf)>)> = None;
         let idle = !self.busy && !self.view_pending;
+        let tail = self.lib.settings.path_tail_other;
         egui::Window::new("Move history")
             .open(&mut open)
             .collapsible(false)
@@ -15110,7 +15606,14 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                 for (label, folders) in [("From", &from), ("To", &to)] {
                                     for folder in folders {
                                         ui.horizontal(|ui| {
-                                            ui.label(format!("{label}: {}", shown_path(folder)));
+                                            ui.label(path_label(
+                                                ui,
+                                                &format!("{label}: "),
+                                                folder,
+                                                false,
+                                                &tail,
+                                                None,
+                                            ));
                                             let first = r
                                                 .items
                                                 .iter()
@@ -15227,7 +15730,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     }
                 });
                 if let Some(p) = self.current.clone() {
-                    ui.label(p.display().to_string());
+                    let tail = self.lib.settings.path_tail_other;
+                    ui.label(path_label(ui, "", &p, true, &tail, None));
                     if let Ok(m) = std::fs::metadata(&p) {
                         ui.label(format!("Size: {:.2} MiB", m.len() as f64 / 1048576.));
                         if let Ok(modified) = m.modified() {
@@ -18093,6 +18597,21 @@ mod tests {
         // A window opening lets go.
         let r = lock.step(0, zone, Some(Pos2::new(100., 100.)), none, false);
         assert_eq!(r.0, LockStep::Released);
+        // Both buttons shown: a right press on one lets go for good, though
+        // the other's zone (the pointer not in it) is stepped after it.
+        let mut lock = FloatLock::default();
+        let other = (Pos2::new(300., 100.), 10.);
+        let at = Some(Pos2::new(100., 100.));
+        lock.step(0, zone, at, none, true);
+        lock.step(1, other, at, none, true);
+        assert!(lock.holds(0));
+        lock.step(0, zone, at, (false, true), true);
+        lock.step(1, other, at, none, true);
+        for _ in 0..3 {
+            lock.step(0, zone, at, none, true);
+            lock.step(1, other, at, none, true);
+        }
+        assert!(!lock.holds(0) && !lock.holds(1));
         // The button hidden (its zone not drawn): let go after the frame.
         let mut lock = FloatLock::default();
         lock.step(1, zone, Some(Pos2::new(100., 100.)), none, true);
@@ -18941,7 +19460,15 @@ mod tests {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     rect = ui
-                        .horizontal(|ui| title_line(ui, Some("a title.jpg".into()), 600., raise))
+                        .horizontal(|ui| {
+                            title_line(
+                                ui,
+                                Some(("a title.jpg".into(), 0)),
+                                &PathTail::default(),
+                                600.,
+                                raise,
+                            )
+                        })
                         .response
                         .rect;
                 });
@@ -19452,6 +19979,61 @@ mod tests {
         assert_eq!(v.lib.settings.hover_preview_ms, 1200);
         v.exit_move_grid();
         assert_eq!(v.lib.settings.hover_preview_ms, 400);
+    }
+    #[test]
+    fn settings_sections_fold_and_stay_folded() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 3);
+        // The page's height with its sections as they are.
+        let height = |v: &mut Viewer| {
+            let mut h = 0.;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    h = ui
+                        .vertical(|ui| v.settings_controls(ui, 3, &mut false, &mut vec![]))
+                        .response
+                        .rect
+                        .height();
+                });
+            });
+            v.settings_sections = std::mem::take(&mut v.hover.fold_seen);
+            h
+        };
+        let open = height(&mut v);
+        let keys: Vec<String> = v.settings_sections.iter().map(|(k, _)| k.clone()).collect();
+        assert!(
+            keys.contains(&"3/Floating trash button".to_owned()),
+            "{keys:?}"
+        );
+        assert!(v.settings_sections.iter().all(|(_, o)| *o));
+        v.lib
+            .settings
+            .settings_folded
+            .insert("3/Floating trash button".into());
+        let one = height(&mut v);
+        assert!(one < open - 100., "{one} {open}");
+        // Kept in the settings after the page is drawn.
+        assert!(v
+            .lib
+            .settings
+            .settings_folded
+            .contains("3/Floating trash button"));
+        // All folded: only the titles.
+        v.lib.settings.settings_folded.extend(keys.iter().cloned());
+        let all = height(&mut v);
+        assert!(all < one, "{all} {one}");
+        assert!(v.settings_sections.iter().all(|(_, o)| !*o));
+        // Searching shows every section.
+        v.hover.search = "trash".into();
+        let searched = height(&mut v);
+        assert!(searched > all + 100., "{searched} {all}");
+        v.hover.search.clear();
+        // Not a profile's setting.
+        assert!(!v
+            .lib
+            .settings
+            .profile_values()
+            .contains_key("settings_folded"));
     }
     #[test]
     fn settings_pages_draw_search_and_reset() {
