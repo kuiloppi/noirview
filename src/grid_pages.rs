@@ -18,6 +18,8 @@ pub struct Pages {
     /// Pages dropped from the start of the history: the page number keeps
     /// counting after the history is full.
     dropped: usize,
+    /// Moved on from the first page (since the last start over).
+    stepped: bool,
 }
 
 impl Pages {
@@ -97,27 +99,75 @@ impl Pages {
             return;
         };
         self.ensure(visible, count, order);
-        if self
-            .pages
-            .get(self.cursor)
-            .is_some_and(|p| p.contains(&path))
-        {
+        if self.shows(&path) {
             return;
         }
         let count = count.max(1);
         let start = position / count * count;
-        let places: Vec<usize> = (start..(start + count).min(visible.len())).collect();
-        if order == Order::Shuffle {
-            self.left.retain(|p| !places.contains(&(*p as usize)));
-        }
-        let page = places
-            .into_iter()
+        let page = (start..(start + count).min(visible.len()))
             .filter_map(|p| visible.path_at(p))
             .collect();
-        let at = (self.cursor + 1).min(self.pages.len());
-        self.pages.insert(at, page);
-        self.cursor = at;
+        self.put(visible, count, order, page);
+    }
+    /// Shows these images as a page again (the Back button), those still in
+    /// the list.
+    pub fn show_page(
+        &mut self,
+        visible: &VisibleFiles,
+        count: usize,
+        order: Order,
+        page: &[PathBuf],
+    ) {
+        let page: Vec<PathBuf> = page
+            .iter()
+            .filter(|p| visible.position_of_path(p).is_some())
+            .cloned()
+            .collect();
+        if page.is_empty() {
+            return;
+        }
         self.ensure(visible, count, order);
+        if self.pages.get(self.cursor) == Some(&page) {
+            return;
+        }
+        self.put(visible, count, order, page);
+    }
+    /// A chosen page on screen: next after the page shown, or in place of
+    /// the first page when the pages have just started over (it was not
+    /// looked at, so Previous does not show it).
+    fn put(&mut self, visible: &VisibleFiles, count: usize, order: Order, page: Vec<PathBuf>) {
+        let places = |pages: &[PathBuf]| -> Vec<u32> {
+            pages
+                .iter()
+                .filter_map(|p| visible.position_of_path(p))
+                .map(|p| p as u32)
+                .collect()
+        };
+        let new = places(&page);
+        if order == Order::Shuffle {
+            self.left.retain(|p| !new.contains(p));
+        }
+        if !self.stepped && self.cursor == 0 && !self.pages.is_empty() {
+            let old = std::mem::replace(&mut self.pages[0], page);
+            if order == Order::Shuffle {
+                // Not looked at: its images come later in the round.
+                for p in places(&old) {
+                    if !new.contains(&p) && !self.left.contains(&p) {
+                        self.left.insert(0, p);
+                    }
+                }
+            }
+        } else {
+            let at = (self.cursor + 1).min(self.pages.len());
+            self.pages.insert(at, page);
+            self.cursor = at;
+            self.stepped = true;
+        }
+        self.ensure(visible, count, order);
+    }
+    /// The page on screen.
+    pub fn page(&self) -> Vec<PathBuf> {
+        self.pages.get(self.cursor).cloned().unwrap_or_default()
     }
     /// Whether the page on screen has `path`.
     pub fn shows(&self, path: &std::path::Path) -> bool {
@@ -126,6 +176,7 @@ impl Pages {
             .is_some_and(|p| p.iter().any(|q| q == path))
     }
     pub fn step(&mut self, next: bool) {
+        self.stepped = true;
         if next {
             self.cursor += 1;
         } else {
@@ -149,6 +200,30 @@ mod tests {
         for order in [Order::Random, Order::Shuffle] {
             let mut p = Pages::default();
             p.sync(&v, 10, order);
+            let _ = p.current(&v, 10, order);
+            // Pages just started over: the page with the image is the first
+            // (nothing before it to go back to).
+            let wanted = 55;
+            p.show_with(&v, 10, order, wanted);
+            assert!(p.shows(Path::new("55")));
+            p.step(false);
+            assert!(p.shows(Path::new("55")), "{order:?}");
+            assert_eq!(p.number(), 1);
+            if order == Order::Shuffle {
+                // The first page drawn was not looked at: all others still
+                // come in this round.
+                let mut later = HashSet::new();
+                for _ in 0..9 {
+                    p.step(true);
+                    later.extend(p.current(&v, 10, order).0);
+                }
+                assert_eq!(later.len(), 90);
+                assert!(!later.contains(Path::new("55")));
+            }
+            let mut p = Pages::default();
+            p.sync(&v, 10, order);
+            let _ = p.current(&v, 10, order);
+            p.step(true);
             let (first, _) = p.current(&v, 10, order);
             let wanted = (0..100)
                 .find(|i| !first.contains(&PathBuf::from(format!("{i}"))))
@@ -185,6 +260,23 @@ mod tests {
         assert_eq!((p.number() - 1) % 67 + 1, 6);
     }
     use std::collections::HashSet;
+    use std::path::Path;
+
+    #[test]
+    fn a_page_shown_again_returns_with_the_images_still_there() {
+        let v = files(100);
+        for order in [Order::Random, Order::Shuffle] {
+            let mut p = Pages::default();
+            p.sync(&v, 10, order);
+            let _ = p.current(&v, 10, order);
+            let page: Vec<PathBuf> = ["7", "gone", "42", "3"].iter().map(PathBuf::from).collect();
+            p.show_page(&v, 10, order, &page);
+            let (now, next) = p.current(&v, 10, order);
+            assert_eq!(now, ["7", "42", "3"].map(PathBuf::from).to_vec());
+            assert!(!next.is_empty());
+            assert_eq!(p.number(), 1, "{order:?}");
+        }
+    }
 
     fn files(n: usize) -> VisibleFiles {
         (0..n)

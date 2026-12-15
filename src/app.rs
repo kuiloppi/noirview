@@ -244,6 +244,15 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "move_counter_gap",
         "move_counter_opacity",
         "move_marked_grey",
+        "back_button",
+        "back_seconds",
+        "back_size",
+        "back_color",
+        "back_ring_color",
+        "back_ring_width",
+        "back_opacity",
+        "back_text_size",
+        "back_pos_locked",
         "float_lock",
         "float_lock_size",
         "float_lock_at",
@@ -2606,6 +2615,50 @@ fn tag_picker_ui(
     actions
 }
 
+/// Where the move history's Show or Open left from: the floating Back
+/// button opens it again (the folder or watched folders, the image, the
+/// view and its grid page, the Shuffle round and the filters).
+#[derive(Clone)]
+struct BackPoint {
+    folder: Option<PathBuf>,
+    library: Option<Vec<(PathBuf, bool)>>,
+    image: Option<PathBuf>,
+    grid: bool,
+    /// The grid page on screen (its images).
+    page: Vec<PathBuf>,
+    seen: Vec<PathBuf>,
+    order: crate::model::Order,
+    filter: Filter,
+    other_filter: Filter,
+    /// Countdown: seconds left when it last started or paused.
+    left: f32,
+    since: Option<Instant>,
+    paused: bool,
+}
+impl BackPoint {
+    fn remaining(&self) -> f32 {
+        self.left - self.since.map_or(0., |t| t.elapsed().as_secs_f32())
+    }
+    /// The folder's name (or the watched folders') for the hover text.
+    fn label(&self) -> String {
+        match (&self.library, &self.folder) {
+            (Some(roots), _) => format!("the watched folders ({})", roots.len()),
+            (None, Some(f)) => shown_path(f),
+            _ => String::new(),
+        }
+    }
+}
+/// The filter's choice of keywords and marks (not the per-folder
+/// selections, which start over in another folder).
+fn kept_filter(f: &Filter) -> Filter {
+    Filter {
+        tags: f.tags.clone(),
+        mode: f.mode,
+        favorite: f.favorite,
+        elite: f.elite,
+        ..Filter::default()
+    }
+}
 pub struct Viewer {
     lib: Library,
     startup: Option<Startup>,
@@ -2862,6 +2915,12 @@ pub struct Viewer {
     /// in-order page with it is put next in their history).
     grid_jump_any: bool,
     grid_jump_frames: u8,
+    /// The grid page to show again (Back): `grid_jump_to` is its first image.
+    grid_jump_page: Option<Vec<PathBuf>>,
+    /// The floating Back button's return point, and the one being opened.
+    back: Option<BackPoint>,
+    back_restore: Option<BackPoint>,
+    back_area_revision: u64,
     grid: bool,
     tag_mode: bool,
     delete_selection: crate::model::Selection,
@@ -3191,6 +3250,10 @@ impl Viewer {
             grid_jump_to: None,
             grid_jump_any: false,
             grid_jump_frames: 0,
+            grid_jump_page: None,
+            back: None,
+            back_restore: None,
+            back_area_revision: 0,
             grid: false,
             tag_mode: false,
             delete_selection: Default::default(),
@@ -3503,6 +3566,7 @@ impl Viewer {
         }
         self.folders.cancel();
         self.pending_library = None;
+        self.back_restore = None;
         self.pending_open = Some((path, force, image));
         self.view_pending = true;
         self.wheel.reset();
@@ -3588,6 +3652,7 @@ impl Viewer {
         }
         let (path, force, image) = self.pending_open.take().unwrap();
         let library = self.pending_library.take();
+        let back = self.back_restore.take();
         self.retire.retire((
             std::mem::take(&mut self.files),
             std::mem::take(&mut self.visible),
@@ -3626,6 +3691,9 @@ impl Viewer {
             self.lib.last_library = roots.iter().map(|(p, _)| p.clone()).collect();
             self.library = Some(roots.clone());
             self.reset_for_open();
+            if let Some(point) = back {
+                self.apply_back(point);
+            }
             let database = self
                 .store
                 .as_ref()
@@ -3677,6 +3745,9 @@ impl Viewer {
         self.lib.last_folder = Some(folder.clone());
         self.lib.last_library.clear();
         self.reset_for_open();
+        if let Some(point) = back {
+            self.apply_back(point);
+        }
         let database = self
             .store
             .as_ref()
@@ -3713,6 +3784,285 @@ impl Viewer {
         self.keyword_editor = None;
         self.images.invalidate();
         self.changed();
+    }
+    /// Where the view is now, for the Back button (none: nothing open).
+    fn back_point(&self) -> Option<BackPoint> {
+        if self.folder.is_none() && self.library.is_none() {
+            return None;
+        }
+        let order = self.lib.settings.order;
+        let page = if !self.grid || self.move_grid.is_some() {
+            vec![]
+        } else if self.sequential_pages() {
+            let count = self.grid_count();
+            (self.grid_start..self.grid_start + count)
+                .filter_map(|i| self.visible.path_at(i))
+                .collect()
+        } else {
+            self.grid_pages.page()
+        };
+        Some(BackPoint {
+            folder: self.folder.clone(),
+            library: self.library.clone(),
+            image: self.current.clone(),
+            grid: self.grid && self.move_grid.is_none(),
+            page,
+            seen: if order == crate::model::Order::Shuffle {
+                self.nav.round_seen()
+            } else {
+                vec![]
+            },
+            order,
+            filter: kept_filter(&self.filter),
+            other_filter: kept_filter(&self.other_filter),
+            left: self.lib.settings.back_seconds.max(1.),
+            since: None,
+            paused: false,
+        })
+    }
+    /// The Back button: the folder (or watched folders) left by Show or
+    /// Open opens again where it was.
+    fn go_back(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(point) = self.back.take() else {
+            return;
+        };
+        let image = point.image.clone();
+        match (point.library.clone(), point.folder.clone()) {
+            (Some(roots), _) => self.open_library(roots, image, false),
+            (None, Some(folder)) => self.open_request(folder, false, image),
+            _ => return,
+        }
+        if self.pending_open.is_some() {
+            self.back_restore = Some(point);
+        }
+    }
+    /// The Back point's view on the folder just opened: the view, filters,
+    /// the Shuffle round and the grid page.
+    fn apply_back(&mut self, point: BackPoint) {
+        if point.grid != self.grid && self.move_grid.is_none() {
+            self.toggle_grid();
+        }
+        self.filter = point.filter;
+        self.other_filter = point.other_filter;
+        if let Some(current) = self.current.clone() {
+            let place = FolderPlace {
+                image: current,
+                index: 0,
+                order: point.order,
+                seen: point.seen,
+            };
+            self.restore_place = Some((place, true));
+        }
+        self.grid_jump_page = None;
+        if point.grid && !point.page.is_empty() {
+            self.grid_jump_to = point.page.first().cloned();
+            self.grid_jump_any = true;
+            self.grid_jump_frames = 0;
+            self.grid_jump_page = Some(point.page);
+        }
+    }
+    /// The move history's Show (an image) or Open (a folder): in the open
+    /// list when the image is there, otherwise its folder (or the open
+    /// watched folders that have it) opens, with the Back button.
+    fn history_go(&mut self, folder: PathBuf, image: Option<PathBuf>, show: bool) {
+        if self.busy {
+            return;
+        }
+        self.grid_jump_page = None;
+        self.grid_jump_frames = 0;
+        if let Some(path) = image
+            .clone()
+            .filter(|p| show && self.visible.position_of_path(p).is_some())
+        {
+            // Already in the list: the page or the image, no opening.
+            self.current = Some(path.clone());
+            self.lib.last_image = Some(path.clone());
+            if self.grid {
+                self.grid_viewer = None;
+                self.grid_jump_to = Some(path);
+                self.grid_jump_any = true;
+            }
+            self.changed();
+            return;
+        }
+        let back = self.back_point();
+        // In the grid, the page with the image.
+        self.grid_jump_to = image.clone();
+        self.grid_jump_any = true;
+        match self.library.clone() {
+            Some(roots)
+                if show
+                    && image
+                        .as_ref()
+                        .is_some_and(|p| crate::folder::in_roots(&roots, p)) =>
+            {
+                self.open_library(roots, image, false)
+            }
+            _ => self.open_request(folder, false, image),
+        }
+        if self.lib.settings.back_button && self.pending_open.is_some() {
+            if let Some(point) = back {
+                self.back = Some(point);
+            }
+        }
+    }
+    /// The floating Back button: its ring counts the seconds down (right
+    /// click pauses); it goes when they run out or it is used.
+    fn floating_back(&mut self, ctx: &egui::Context) {
+        let s = self.lib.settings.clone();
+        if !s.back_button {
+            self.back = None;
+            return;
+        }
+        let ready = !self.loading && !self.view_pending && self.pending_open.is_none();
+        let Some(point) = self.back.as_mut() else {
+            return;
+        };
+        // Counted from when the folder is on screen.
+        if ready && !point.paused && point.since.is_none() {
+            point.since = Some(Instant::now());
+        }
+        let remaining = point.remaining();
+        if remaining <= 0. {
+            self.back = None;
+            return;
+        }
+        let total = s.back_seconds.max(1.);
+        let fraction = (remaining / total).clamp(0., 1.);
+        let paused = point.paused;
+        let label = point.label();
+        let size = s.back_size;
+        let start = s
+            .back_pos
+            .map(|v| Pos2::new(v[0], v[1]))
+            .unwrap_or_else(|| {
+                Pos2::new(
+                    ctx.screen_rect().left() + 40.,
+                    ctx.screen_rect().top() + 110.,
+                )
+            });
+        let usable = !self.busy && ready;
+        let mut go = false;
+        let mut pause = false;
+        let area = egui::Area::new(Id::new(("floating_back", self.back_area_revision)))
+            .default_pos(start)
+            .movable(!s.back_pos_locked)
+            .constrain(true)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let ring = s.back_ring_width.max(1.);
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(size + ring * 2. + 4.), Sense::hover());
+                let center = rect.center();
+                let radius = size / 2.;
+                let opacity = s.back_opacity * if usable { 1. } else { 0.4 };
+                let color = |c: [u8; 4], a: f32| {
+                    Color32::from_rgba_unmultiplied(
+                        c[0],
+                        c[1],
+                        c[2],
+                        (c[3] as f32 * opacity * a) as u8,
+                    )
+                };
+                let painter = ui.painter();
+                painter.circle_filled(center, radius, color(s.back_color, 1.));
+                // The ring: faint all round, full for the time left (from the
+                // top, clockwise).
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(ring, color(s.back_ring_color, 0.25)),
+                );
+                let steps = ((96. * fraction).ceil() as usize).max(2);
+                let points: Vec<Pos2> = (0..=steps)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_2
+                            + std::f32::consts::TAU * fraction * i as f32 / steps as f32;
+                        center + Vec2::new(a.cos(), a.sin()) * radius
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(
+                    points,
+                    Stroke::new(ring, color(s.back_ring_color, 1.)),
+                ));
+                let font = s.back_text_size.clamp(8., 48.);
+                let white = Color32::from_white_alpha((255. * opacity) as u8);
+                // A left-pointing triangle over the word.
+                let h = font * 0.55;
+                let tip = center + Vec2::new(-h * 0.6, -font * 0.75);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        tip,
+                        tip + Vec2::new(h * 1.2, -h * 0.6),
+                        tip + Vec2::new(h * 1.2, h * 0.6),
+                    ],
+                    white,
+                    Stroke::NONE,
+                ));
+                painter.text(
+                    center + Vec2::new(0., font * 0.25),
+                    egui::Align2::CENTER_CENTER,
+                    "BACK",
+                    egui::FontId::proportional(font),
+                    white,
+                );
+                if paused {
+                    painter.text(
+                        center + Vec2::new(0., font * 1.2),
+                        egui::Align2::CENTER_CENTER,
+                        "paused",
+                        egui::FontId::proportional((font * 0.6).max(8.)),
+                        white,
+                    );
+                }
+                let response = ui
+                    .interact(
+                        Rect::from_center_size(center, Vec2::splat(size * 0.7)),
+                        Id::new("back_circle_button"),
+                        Sense::click(),
+                    )
+                    .on_hover_text(format!(
+                        "Back to {label}\nRight click: {} the countdown",
+                        if paused { "go on with" } else { "pause" }
+                    ));
+                let response = if usable {
+                    self.hover.watch_in(HoverArea::General, response, false)
+                } else {
+                    response
+                };
+                if usable && response.clicked() {
+                    go = true;
+                }
+                if response.secondary_clicked() {
+                    pause = true;
+                }
+            });
+        if pause {
+            if let Some(point) = self.back.as_mut() {
+                if point.paused {
+                    point.paused = false;
+                    point.since = Some(Instant::now());
+                } else {
+                    point.left = point.remaining();
+                    point.since = None;
+                    point.paused = true;
+                }
+            }
+        }
+        if go {
+            self.go_back();
+        }
+        let p = area.response.rect.min;
+        if self.lib.settings.back_pos != Some([p.x, p.y]) {
+            self.lib.settings.back_pos = Some([p.x, p.y]);
+            self.changed();
+        }
+        if !paused {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
     }
     fn poll_folder(&mut self, ctx: &egui::Context) {
         let deadline = Instant::now() + Duration::from_millis(4);
@@ -5551,7 +5901,8 @@ impl Viewer {
             self.round_last = Some(target.clone());
         }
         self.lib.last_image = Some(target.clone());
-        if self.grid {
+        // A grid page to show again (Back) stays the page.
+        if self.grid && self.grid_jump_page.is_none() {
             self.grid_jump_to = Some(target.clone());
         }
         self.current = Some(target);
@@ -6816,27 +7167,53 @@ impl Viewer {
         if !self.view_pending {
             if let Some(path) = self.grid_jump_to.clone() {
                 let ordered = self.sequential_pages();
+                // A page shown again (Back): from its first image still in
+                // the list.
+                let path = self
+                    .grid_jump_page
+                    .as_ref()
+                    .and_then(|page| {
+                        page.iter()
+                            .find(|p| self.visible.position_of_path(p).is_some())
+                            .cloned()
+                    })
+                    .unwrap_or(path);
                 match self.visible.position_of_path(&path) {
                     Some(i) => {
                         let mut done = true;
                         if ordered {
-                            self.grid_start = i / count * count;
+                            self.grid_start = if self.grid_jump_page.is_some() {
+                                i
+                            } else {
+                                i / count * count
+                            };
                         } else if self.grid_jump_any {
                             let order = self.lib.settings.grid_page_order;
                             self.grid_pages.sync(&self.visible, count, order);
                             if !self.grid_pages.shows(&path) {
-                                self.grid_pages.show_with(&self.visible, count, order, i);
+                                match &self.grid_jump_page {
+                                    Some(page) => {
+                                        self.grid_pages.show_page(&self.visible, count, order, page)
+                                    }
+                                    None => {
+                                        self.grid_pages.show_with(&self.visible, count, order, i)
+                                    }
+                                }
                                 // Kept until a page on screen has it: the page
                                 // size settling in the first frames starts the
                                 // pages over.
                                 self.grid_jump_frames += 1;
                                 done = self.grid_jump_frames > 8;
+                            } else if self.loading {
+                                // The list read on may start the pages over.
+                                done = false;
                             }
                         }
                         if done {
                             self.grid_jump_to = None;
                             self.grid_jump_any = false;
                             self.grid_jump_frames = 0;
+                            self.grid_jump_page = None;
                         }
                     }
                     // A folder still being read: the image may come later.
@@ -6845,6 +7222,7 @@ impl Viewer {
                         self.grid_jump_to = None;
                         self.grid_jump_any = false;
                         self.grid_jump_frames = 0;
+                        self.grid_jump_page = None;
                     }
                 }
             }
@@ -13459,6 +13837,47 @@ impl Viewer {
                         self.delete_area_revision += 1;
                     }
                 }
+                if h.section(ui, "Back button") {
+                    h.note(ui, "After the move history's Show or Open opens another folder, a floating Back button returns to the folder (or watched folders) you were in: the same image, view, grid page, filters and Shuffle round. Its ring counts down the seconds; when they run out the button goes. Right click pauses the countdown (and goes on with it).");
+                    h.check(ui, &mut s.back_button, "Show the Back button");
+                    h.slider(
+                        ui,
+                        &mut s.back_seconds,
+                        2.0..=120.0,
+                        "Back button countdown (seconds)",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.back_size,
+                        40.0..=200.0,
+                        "Back button diameter (px)",
+                    );
+                    color_controls(ui, h, &mut s.back_color, "Back button color");
+                    color_controls(
+                        ui,
+                        h,
+                        &mut s.back_ring_color,
+                        "Back button countdown ring color",
+                    );
+                    h.slider(
+                        ui,
+                        &mut s.back_ring_width,
+                        1.0..=16.0,
+                        "Back button countdown ring width (px)",
+                    );
+                    h.slider(ui, &mut s.back_opacity, 0.05..=1.0, "Back button opacity");
+                    h.slider(
+                        ui,
+                        &mut s.back_text_size,
+                        8.0..=40.0,
+                        "Back button text size (px)",
+                    );
+                    h.check(ui, &mut s.back_pos_locked, "Back button locked in place");
+                    if h.button(ui, "Reset Back button position", false, true, false) {
+                        s.back_pos = None;
+                        self.back_area_revision += 1;
+                    }
+                }
                 if h.section(ui, "Floating Move button") {
                     h.slider(
                         ui,
@@ -15919,7 +16338,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                                 .on_hover_text("Open this folder in NoirView")
                                                 .clicked()
                                             {
-                                                go = Some((folder.clone(), first));
+                                                go = Some((folder.clone(), first, false));
                                             }
                                             if ui.small_button("Copy path").clicked() {
                                                 ui.ctx().copy_text(shown_path(folder));
@@ -15966,6 +16385,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                                     go = Some((
                                                         folder.to_path_buf(),
                                                         Some(b.clone()),
+                                                        true,
                                                     ));
                                                 }
                                             }
@@ -16000,11 +16420,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             self.history_clear_ask = false;
             self.history_picks.clear();
         }
-        if let Some((folder, image)) = go {
-            // In the grid, the page with the image.
-            self.grid_jump_to = image.clone();
-            self.grid_jump_any = true;
-            self.open_request(folder, false, image);
+        if let Some((folder, image, show)) = go {
+            self.history_go(folder, image, show);
         }
     }
     fn info_window(&mut self, ctx: &egui::Context) {
@@ -17309,6 +17726,7 @@ impl eframe::App for Viewer {
         self.tag_favorite_chooser(ctx);
         self.floating_delete(ctx);
         self.floating_move(ctx);
+        self.floating_back(ctx);
         self.float_lock.end_frame();
         self.move_grid_frame(ctx);
         self.record_place();
@@ -19791,6 +20209,16 @@ mod tests {
         let mut found = v.visible.as_slice().to_vec();
         found.sort();
         assert_eq!(found, vec![a.join("same.jpg"), b.join("same.jpg")]);
+        // The move history's Show of an image the filter hides: the watched
+        // folders open again (not its folder alone), with the Back button.
+        v.history_go(b.clone(), Some(b.join("other.jpg")), true);
+        assert!(v.back.is_some());
+        pump(&mut v, &|v| {
+            v.pending_open.is_none() && v.last_index.is_some() && !v.view_pending
+        });
+        assert_eq!(v.library.as_ref().map(Vec::len), Some(2));
+        assert_eq!(v.current, Some(b.join("other.jpg")));
+        v.back = None;
         v.filter = Filter::default();
         v.rebuild();
         pump(&mut v, &|v| !v.view_pending);
@@ -19834,6 +20262,134 @@ mod tests {
         assert_eq!(v.folder, Some(a.clone()));
         assert!(v.lib.last_library.is_empty());
         v.folders.cancel();
+    }
+    #[test]
+    fn back_returns_to_the_folder_page_filter_and_round_left_by_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        for i in 0..40 {
+            std::fs::write(one.join(format!("{i:03}.jpg")), b"x").unwrap();
+        }
+        for i in 0..5 {
+            std::fs::write(two.join(format!("{i:03}.jpg")), b"x").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.lib.settings.grid_page_order = crate::model::Order::Random;
+        v.lib.settings.thumbnail_count = 10;
+        v.lib.settings.order = crate::model::Order::Shuffle;
+        let pump = |v: &mut Viewer| {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                v.retire.pump();
+                v.begin_open();
+                v.poll_folder(&ctx);
+                v.poll_view(&ctx);
+                if v.grid {
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| v.draw_grid(ui));
+                    });
+                }
+                if v.pending_open.is_none()
+                    && v.last_index.is_some()
+                    && !v.view_pending
+                    && v.restore_place.is_none()
+                    && v.grid_jump_to.is_none()
+                {
+                    break;
+                }
+                assert!(Instant::now() < end, "the folder did not open");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        v.open(one.clone());
+        pump(&mut v);
+        // Browsing the first folder: favorites in both views, a Shuffle round
+        // in the image view, then the grid with a page further on.
+        for i in 0..20 {
+            v.lib
+                .photos
+                .entry(one.join(format!("{i:03}.jpg")))
+                .or_default()
+                .favorite = true;
+        }
+        v.filter.favorite = true;
+        v.other_filter.favorite = true;
+        v.rebuild();
+        pump(&mut v);
+        for _ in 0..3 {
+            v.navigate(true);
+        }
+        let image = v.current.clone().unwrap();
+        v.toggle_grid();
+        pump(&mut v);
+        let seen = v.nav.round_seen();
+        assert!(seen.len() >= 3, "{seen:?}");
+        v.grid_pages.step(true);
+        let (page, _) = v.page_paths();
+        assert!(page.len() >= 10 && page.len() < 20, "{}", page.len());
+        // Show opens the other folder at the image, with the Back button.
+        let shown = two.join("003.jpg");
+        v.history_go(two.clone(), Some(shown.clone()), true);
+        assert!(v.back.is_some());
+        pump(&mut v);
+        assert_eq!(v.folder, Some(two.clone()));
+        assert!(v.page_paths().0.contains(&shown));
+        assert!(!v.filter.favorite);
+        // Back: the folder, the filter, the page and the round as they were.
+        v.go_back();
+        assert!(v.back.is_none());
+        pump(&mut v);
+        assert_eq!(v.folder, Some(one.clone()));
+        assert!(v.grid && v.filter.favorite);
+        assert_eq!(v.page_paths().0, page);
+        assert_eq!(v.current, Some(image));
+        for p in &seen {
+            assert!(v.nav.round_seen().contains(p), "{p:?}");
+        }
+        // Show of an image already in the list: no opening, no Back.
+        let here = one.join("005.jpg");
+        v.history_go(one.clone(), Some(here.clone()), true);
+        assert!(v.pending_open.is_none() && v.back.is_none());
+        pump(&mut v);
+        assert!(v.page_paths().0.contains(&here));
+    }
+    #[test]
+    fn the_back_button_counts_down_and_pauses() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 3);
+        v.folder = Some(PathBuf::from("/p"));
+        let frame = |v: &mut Viewer| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| v.floating_back(ctx));
+        };
+        let point = v.back_point().unwrap();
+        // Running out: gone.
+        v.back = Some(BackPoint {
+            left: 1.,
+            since: Instant::now().checked_sub(Duration::from_secs(2)),
+            ..point.clone()
+        });
+        frame(&mut v);
+        assert!(v.back.is_none());
+        // Paused: stays, however long.
+        v.back = Some(BackPoint {
+            left: 1.,
+            since: None,
+            paused: true,
+            ..point.clone()
+        });
+        frame(&mut v);
+        assert!(v.back.as_ref().is_some_and(|b| b.since.is_none()));
+        // Running: counted from when it is first drawn.
+        v.back = Some(point.clone());
+        frame(&mut v);
+        assert!(v.back.as_ref().is_some_and(|b| b.since.is_some()));
+        // Turned off in Settings: gone.
+        v.lib.settings.back_button = false;
+        frame(&mut v);
+        assert!(v.back.is_none());
     }
     #[test]
     fn images_chosen_for_moving_are_dropped_when_another_folder_opens() {

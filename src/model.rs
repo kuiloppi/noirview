@@ -842,6 +842,19 @@ pub struct Settings {
     /// The trash grid's tiles show the "✖ TRASH" mark.
     pub trash_grid_marks: bool,
     pub move_pos_locked: bool,
+    /// The floating Back button, after the move history's Show or Open
+    /// opens another folder: on, seconds before it goes (its ring counts
+    /// them down; right click pauses), its look and place.
+    pub back_button: bool,
+    pub back_seconds: f32,
+    pub back_size: f32,
+    pub back_color: [u8; 4],
+    pub back_ring_color: [u8; 4],
+    pub back_ring_width: f32,
+    pub back_opacity: f32,
+    pub back_text_size: f32,
+    pub back_pos: Option<[f32; 2]>,
+    pub back_pos_locked: bool,
     /// The keyword-saving note and the closing notice: text size, opacity
     /// and where each was moved (None: the default place).
     pub save_note_size: f32,
@@ -1145,6 +1158,16 @@ impl Default for Settings {
             move_marked_color: [96, 98, 104, 255],
             trash_grid_marks: true,
             move_pos_locked: false,
+            back_button: true,
+            back_seconds: 12.,
+            back_size: 76.,
+            back_color: [38, 38, 44, 235],
+            back_ring_color: [236, 202, 72, 255],
+            back_ring_width: 4.,
+            back_opacity: 0.92,
+            back_text_size: 15.,
+            back_pos: None,
+            back_pos_locked: false,
             save_note_size: 14.,
             save_note_opacity: 0.95,
             save_note_pos: None,
@@ -1598,6 +1621,7 @@ pub const PROFILE_EXCLUDED: &[&str] = &[
     "grid_own_saved",
     "delete_pos",
     "move_pos",
+    "back_pos",
     "favorite_places",
     "favorite_folders",
     "recursive",
