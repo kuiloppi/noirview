@@ -103,7 +103,18 @@ pub fn load(store: &Store) -> Result<Library> {
     ensure!(v == 1, "Unsupported user database version");
     read_library(&connection)
 }
+/// The library as NoirView uses it: the header, the rows that are favorite,
+/// Elite or carry an identity, and the tracked marks. Keywords live in the
+/// images and the keyword index, not here.
 fn read_library(connection: &Connection) -> Result<Library> {
+    read_rows(connection, false)
+}
+/// Every row with its keyword copies (stored before 0.1.152): what the backup
+/// taken before the cleanup keeps.
+fn read_whole_library(connection: &Connection) -> Result<Library> {
+    read_rows(connection, true)
+}
+fn read_rows(connection: &Connection, whole: bool) -> Result<Library> {
     // Header and rows are one read snapshot, even if another instance saves.
     let tx = connection.unchecked_transaction()?;
     let header: String =
@@ -112,15 +123,27 @@ fn read_library(connection: &Connection) -> Result<Library> {
     ensure!(library.schema <= 1, "Unsupported library version");
     {
         let identities: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='image_identity' AND type='table')",[],|r|r.get(0))?;
-        let sql = if identities {
-            "SELECT i.path,i.favorite,i.elite,k.keyword,fi.identity FROM images i
+        let sql = match (whole, identities) {
+            (true, true) => {
+                "SELECT i.path,i.favorite,i.elite,k.keyword,fi.identity FROM images i
             LEFT JOIN image_identity fi ON fi.image_id=i.id
             LEFT JOIN image_keywords ik ON ik.image_id=i.id
             LEFT JOIN keywords k ON k.id=ik.keyword_id ORDER BY i.id"
-        } else {
-            "SELECT i.path,i.favorite,i.elite,k.keyword,NULL FROM images i
+            }
+            (true, false) => {
+                "SELECT i.path,i.favorite,i.elite,k.keyword,NULL FROM images i
             LEFT JOIN image_keywords ik ON ik.image_id=i.id
             LEFT JOIN keywords k ON k.id=ik.keyword_id ORDER BY i.id"
+            }
+            (false, true) => {
+                "SELECT i.path,i.favorite,i.elite,NULL,fi.identity FROM images i
+            LEFT JOIN image_identity fi ON fi.image_id=i.id
+            WHERE i.favorite=1 OR i.elite=1 OR fi.identity IS NOT NULL ORDER BY i.id"
+            }
+            (false, false) => {
+                "SELECT i.path,i.favorite,i.elite,NULL,NULL FROM images i
+            WHERE i.favorite=1 OR i.elite=1 ORDER BY i.id"
+            }
         };
         let mut query = tx.prepare(sql)?;
         let mut rows = query.query([])?;
@@ -192,14 +215,10 @@ fn read_identity_library(
     }
     let identities = exists("image_identity")?;
     let select = if identities {
-        "SELECT i.path,i.favorite,i.elite,k.keyword,fi.identity FROM images i
-        LEFT JOIN image_identity fi ON fi.image_id=i.id
-        LEFT JOIN image_keywords ik ON ik.image_id=i.id
-        LEFT JOIN keywords k ON k.id=ik.keyword_id"
+        "SELECT i.path,i.favorite,i.elite,fi.identity FROM images i
+        LEFT JOIN image_identity fi ON fi.image_id=i.id"
     } else {
-        "SELECT i.path,i.favorite,i.elite,k.keyword,NULL FROM images i
-        LEFT JOIN image_keywords ik ON ik.image_id=i.id
-        LEFT JOIN keywords k ON k.id=ik.keyword_id"
+        "SELECT i.path,i.favorite,i.elite,NULL FROM images i"
     };
     fn add(library: &mut Library, rows: &mut rusqlite::Rows) -> Result<()> {
         while let Some(row) = rows.next()? {
@@ -208,10 +227,7 @@ fn read_identity_library(
             let meta = library.photos.entry(path).or_default();
             meta.favorite = row.get(1)?;
             meta.elite = row.get(2)?;
-            meta.identity = row.get(4)?;
-            if let Some(keyword) = row.get::<_, Option<String>>(3)? {
-                meta.tags.insert(keyword);
-            }
+            meta.identity = row.get(3)?;
         }
         Ok(())
     }
@@ -227,7 +243,7 @@ fn read_identity_library(
         add(&mut library, &mut query.query([])?)?;
     }
     // The tracked records' paths and the paths where their identities are
-    // found now (move sources and targets), complete with keywords.
+    // found now (move sources and targets).
     let mut paths: std::collections::BTreeSet<PathBuf> = Default::default();
     for (id, record) in library.tracked_marks.iter() {
         paths.insert(record.path.clone());
@@ -268,7 +284,9 @@ fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -
     // JSON path encoding retains the existing backup format's platform behavior.
     let path = serde_json::to_string(path)?;
     let previous=connection.query_row("SELECT fi.identity,i.favorite,i.elite FROM images i JOIN image_identity fi ON fi.image_id=i.id WHERE i.path=?1",[&path],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))).optional()?;
-    let Some(meta) = meta else {
+    // The library keeps marks and identities only: a record with neither
+    // (keywords alone) has no row.
+    let Some(meta) = meta.filter(|m| PhotoMeta::is_durable(m)) else {
         if let Some((id, _, _)) = &previous {
             remove_owned_mark(connection, id, real_path)?;
         }
@@ -344,23 +362,66 @@ fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -
             }
         }
     }
-    connection
-        .prepare_cached("DELETE FROM image_keywords WHERE image_id=?1")?
-        .execute([id])?;
-    for tag in &meta.tags {
-        connection
-            .prepare_cached(
-                "INSERT INTO keywords(keyword) VALUES(?1) ON CONFLICT(keyword) DO NOTHING",
-            )?
-            .execute([tag])?;
-        connection
-            .prepare_cached(
-                "INSERT INTO image_keywords(image_id,keyword_id)
-            SELECT ?1,id FROM keywords WHERE keyword=?2",
-            )?
-            .execute(params![id, tag])?;
-    }
     Ok(())
+}
+/// Keyword copies or rows with neither marks nor an identity (stored before
+/// 0.1.152, or again by an older NoirView).
+fn needs_cleanup(connection: &Connection) -> Result<bool> {
+    let identities: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='image_identity' AND type='table')",
+        [],
+        |r| r.get(0),
+    )?;
+    let sql = if identities {
+        "SELECT EXISTS(SELECT 1 FROM image_keywords) OR EXISTS(SELECT 1 FROM keywords)
+        OR EXISTS(SELECT 1 FROM images i WHERE i.favorite=0 AND i.elite=0
+            AND NOT EXISTS(SELECT 1 FROM image_identity fi WHERE fi.image_id=i.id))"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM image_keywords) OR EXISTS(SELECT 1 FROM keywords)
+        OR EXISTS(SELECT 1 FROM images WHERE favorite=0 AND elite=0)"
+    };
+    Ok(connection.query_row(sql, [], |r| r.get(0))?)
+}
+/// What the cleanup removed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Cleanup {
+    /// The backup written just before.
+    pub backup: PathBuf,
+    /// Rows without marks or an identity.
+    pub rows: usize,
+    /// Keyword copies (image–keyword pairs).
+    pub keywords: usize,
+}
+/// The library keeps marks and identities only: a backup of everything first
+/// (with the keyword copies), then the keyword copies and the rows with
+/// neither go. Nothing happens unless the backup was written.
+fn clean_up(store: &Store, connection: &mut Connection) -> Result<Option<Cleanup>> {
+    if !needs_cleanup(connection)? {
+        return Ok(None);
+    }
+    let whole = read_whole_library(connection)?;
+    let backup = store
+        .backup_before(&whole, "before-keyword-cleanup")
+        .context("The backup before removing the library's keyword copies could not be written; nothing was removed")?;
+    drop(whole);
+    let tx = connection.transaction()?;
+    let keywords: usize = tx.query_row("SELECT count(*) FROM image_keywords", [], |r| {
+        r.get::<_, i64>(0)
+    })? as usize;
+    tx.execute_batch("DELETE FROM image_keywords; DELETE FROM keywords;")?;
+    let rows = tx.execute(
+        "DELETE FROM images WHERE favorite=0 AND elite=0
+        AND NOT EXISTS(SELECT 1 FROM image_identity fi WHERE fi.image_id=images.id)",
+        [],
+    )?;
+    tx.commit()?;
+    // The space back on disk; the rows are gone either way.
+    let _ = connection.execute_batch("VACUUM;");
+    Ok(Some(Cleanup {
+        backup,
+        rows,
+        keywords,
+    }))
 }
 fn write_mark(connection: &Connection, id: &str, record: Option<&MarkRecord>) -> Result<()> {
     if let Some(record) = record {
@@ -508,6 +569,8 @@ pub enum Notice {
     Saved(Result<(), String>, bool),
     BackedUp(Result<PathBuf, String>, Option<String>),
     Restored(Result<Box<Library>, String>),
+    /// The library's keyword copies removed (once, after a backup), or why not.
+    Cleaned(Result<Cleanup, String>),
 }
 /// The writer still has two requests to finish (a slow disk); the changes
 /// stay queued and go with the next request.
@@ -576,7 +639,15 @@ impl StateWriter {
                 }
                 let result = (|| -> Result<()> {
                     if connection.is_none() {
-                        connection = Some(open(&store)?);
+                        let mut opened = open(&store)?;
+                        // Before any change is written: the backup then has
+                        // the library as it was.
+                        match clean_up(&store, &mut opened) {
+                            Ok(Some(done)) => notify(Notice::Cleaned(Ok(done))),
+                            Ok(None) => {}
+                            Err(e) => notify(Notice::Cleaned(Err(format!("{e:#}")))),
+                        }
+                        connection = Some(opened);
                     }
                     pending.apply(connection.as_mut().unwrap())?;
                     pending = Patch::default();
@@ -805,19 +876,22 @@ mod tests {
         let original = serde_json::to_vec_pretty(&lib).unwrap();
         std::fs::write(&store.path, &original).unwrap();
         let connection = open(&store).unwrap();
+        // The marks come in; the keyword copies do not (the library keeps
+        // marks only; the original file keeps them).
         assert_eq!(
             connection
                 .query_row("SELECT count(*) FROM keywords", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            2
+            0
         );
+        let mut expected = Library {
+            manual_tags: Some(Default::default()),
+            ..lib.clone()
+        };
+        expected.photos.forget_keywords();
         assert_eq!(
             serde_json::to_value(store.load().unwrap()).unwrap(),
-            serde_json::to_value(Library {
-                manual_tags: Some(Default::default()),
-                ..lib.clone()
-            })
-            .unwrap()
+            serde_json::to_value(expected).unwrap()
         );
         assert_eq!(std::fs::read(&store.path).unwrap(), original);
         assert!(store.load().unwrap().photos.take_changes().is_empty());
@@ -828,8 +902,13 @@ mod tests {
         let store = store(dir.path());
         let mut lib = fixture();
         for i in 0..5000 {
-            lib.photos
-                .insert(format!("{i}.jpg").into(), PhotoMeta::default());
+            lib.photos.insert(
+                format!("{i}.jpg").into(),
+                PhotoMeta {
+                    elite: true,
+                    ..Default::default()
+                },
+            );
         }
         store.save(&lib).unwrap();
         lib.photos.clear_changes();
@@ -947,8 +1026,170 @@ mod tests {
         fs2::FileExt::unlock(&lock).unwrap();
         writer.flush(&mut lib).unwrap();
         saved(&rx, true).unwrap();
+        lib.photos.forget_keywords();
         assert_eq!(*store.load().unwrap().photos, *lib.photos);
         writer.shutdown();
+    }
+    #[test]
+    fn keyword_copies_go_after_a_backup_and_the_marks_stay_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        // A library as 0.1.151 stored it: marks, an identity with its tracked
+        // record, keyword copies and rows with keywords only (or nothing).
+        let mut lib = fixture();
+        lib.photos.insert(
+            "tracked.jpg".into(),
+            PhotoMeta {
+                favorite: true,
+                identity: Some("id-1".into()),
+                ..Default::default()
+            },
+        );
+        lib.sync_marks(None);
+        store.save(&lib).unwrap();
+        let connection = open(&store).unwrap();
+        let image = |path: &str| serde_json::to_string(Path::new(path)).unwrap();
+        for (path, keywords) in [
+            ("日本語 & night.png", &["night", "日本語"][..]),
+            ("plain.jpg", &["sea"]),
+            ("bare.jpg", &[]),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO images(path,favorite,elite) VALUES(?1,0,0) ON CONFLICT(path) DO NOTHING",
+                    [image(path)],
+                )
+                .unwrap();
+            for keyword in keywords {
+                connection
+                    .execute(
+                        "INSERT INTO keywords(keyword) VALUES(?1) ON CONFLICT DO NOTHING",
+                        [keyword],
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO image_keywords(image_id,keyword_id) SELECT i.id,k.id
+                        FROM images i, keywords k WHERE i.path=?1 AND k.keyword=?2",
+                        params![image(path), keyword],
+                    )
+                    .unwrap();
+            }
+        }
+        type Kept = (
+            Vec<(String, bool, bool, Option<String>)>,
+            Vec<(String, String)>,
+        );
+        let kept = |c: &Connection| -> Kept {
+            let mut q = c
+                .prepare(
+                    "SELECT i.path,i.favorite,i.elite,fi.identity FROM images i
+                    LEFT JOIN image_identity fi ON fi.image_id=i.id
+                    WHERE i.favorite=1 OR i.elite=1 OR fi.identity IS NOT NULL ORDER BY i.path",
+                )
+                .unwrap();
+            let rows = q
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let mut q = c
+                .prepare("SELECT identity,record FROM file_marks ORDER BY identity")
+                .unwrap();
+            let marks = q
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            (rows, marks)
+        };
+        let count = |c: &Connection, table: &str| -> i64 {
+            c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = kept(&connection);
+        assert_eq!(before.0.len(), 2);
+        assert_eq!(before.1.len(), 1);
+        assert!(needs_cleanup(&connection).unwrap());
+        drop(connection);
+        // Startup reads the marked rows only, without keywords.
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.photos.len(), 2);
+        assert!(loaded.photos.values().all(|m| m.tags.is_empty()));
+        // The first write cleans up, after the backup.
+        let (mut first, rx) = writer(&store);
+        first.save(&mut loaded).unwrap();
+        let done = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Notice::Cleaned(Ok(done)) => done,
+            _ => panic!("Expected the cleanup"),
+        };
+        saved(&rx, false).unwrap();
+        assert_eq!((done.rows, done.keywords), (2, 3));
+        let connection = open(&store).unwrap();
+        assert_eq!(kept(&connection), before);
+        assert!(!needs_cleanup(&connection).unwrap());
+        assert_eq!(
+            (
+                count(&connection, "images"),
+                count(&connection, "keywords"),
+                count(&connection, "image_keywords")
+            ),
+            (2, 0, 0)
+        );
+        // The backup holds the library as it was, keyword copies included,
+        // under a name the pruning leaves alone.
+        assert_eq!(
+            done.backup.parent(),
+            Some(dir.path().join("backups").as_path())
+        );
+        assert!(done
+            .backup
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("before-keyword-cleanup-"));
+        let backup: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&done.backup).unwrap()).unwrap();
+        let whole: Library = serde_json::from_value(backup["library"].clone()).unwrap();
+        assert_eq!(whole.photos.len(), 4);
+        assert!(whole.photos[Path::new("plain.jpg")].tags.contains("sea"));
+        assert!(whole.photos[Path::new("日本語 & night.png")]
+            .tags
+            .contains("night"));
+        first.shutdown();
+        // A later start has nothing to clean.
+        let (mut later, rx) = writer(&store);
+        later.save(&mut loaded).unwrap();
+        saved(&rx, false).unwrap();
+        // The backup from before restores: the marks as they were, the
+        // keyword copies left out.
+        later
+            .restore(&mut loaded, done.backup.clone(), false)
+            .unwrap();
+        let restored = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Notice::Restored(Ok(lib)) => lib,
+            _ => panic!("Restore failed"),
+        };
+        assert_eq!(restored.photos.len(), 2);
+        assert!(restored.photos.values().all(|m| m.tags.is_empty()));
+        assert_eq!(kept(&connection), before);
+        assert_eq!(count(&connection, "image_keywords"), 0);
+        later.shutdown();
+    }
+    #[test]
+    fn the_backup_before_the_cleanup_goes_beside_the_library_when_the_backup_folder_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("not-a-folder");
+        std::fs::write(&blocked, b"a file").unwrap();
+        let store = Store {
+            path: dir.path().join("data/library.json"),
+            exe_dir: blocked,
+        };
+        let path = store
+            .backup_before(&fixture(), "before-keyword-cleanup")
+            .unwrap();
+        assert_eq!(path.parent(), Some(dir.path().join("data").as_path()));
+        assert!(path.exists());
     }
     #[test]
     fn backup_and_restore_are_ordered_with_saves_and_preserve_safety_copy() {

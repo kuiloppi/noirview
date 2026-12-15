@@ -380,14 +380,18 @@ impl Plan {
             let actual = lib.photos.get(path);
             let matches = match (actual, expected.as_ref()) {
                 (None, None) => true,
+                // Keywords read for the open list (or an unmarked row left
+                // by an earlier version), no marks: as if absent.
+                (Some(a), None) => !a.is_durable(),
+                (None, Some(e)) => !e.is_durable(),
+                // Keywords are not in the library (the plan is made from
+                // it): only the marks and the identity are compared.
                 (Some(a), Some(e)) => {
                     a.rebound_from.is_none()
-                        && a.tags == e.tags
                         && a.favorite == e.favorite
                         && a.elite == e.elite
                         && (a.identity.is_none() || a.identity == e.identity)
                 }
-                _ => false,
             };
             if !matches {
                 return Err(());
@@ -400,9 +404,16 @@ impl Plan {
             }
         }
         for (path, (_, value)) in self.photos {
-            if let Some(meta) = value {
+            if let Some(mut meta) = value {
+                // The keywords read for the open list stay with the path.
+                meta.tags = lib
+                    .photos
+                    .get(&path)
+                    .map(|m| m.tags.clone())
+                    .unwrap_or_default();
                 lib.photos.insert(path, meta);
             } else {
+                // The file has gone from the path (its keywords with it).
                 lib.photos.remove(&path);
             }
         }
@@ -565,7 +576,7 @@ mod tests {
         assert_eq!(plan(&lib, duplicate).relocated, 0);
     }
     #[test]
-    fn stale_plan_does_not_overwrite_new_mark_or_tag_edits() {
+    fn stale_plan_does_not_overwrite_new_mark_edits_but_keywords_do_not_stop_it() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.jpg");
         let b = dir.path().join("b.jpg");
@@ -576,13 +587,15 @@ mod tests {
         lib.photos.entry(a.clone()).or_default().favorite = false;
         assert!(p.apply(&mut lib).is_err());
         assert!(!lib.photos.contains_key(&b));
+        // Keywords are not in the library: read since the plan, they do not
+        // stop it, and the marks move to the renamed file.
+        lib.photos.entry(a.clone()).or_default().favorite = true;
         let p = plan(&lib, snapshot(&[&b]));
         lib.photos
-            .entry(a.clone())
-            .or_default()
-            .tags
-            .insert("new edit");
-        assert!(p.apply(&mut lib).is_err());
+            .set_keywords(a.clone(), ["new edit".to_string()].into_iter().collect());
+        assert!(p.apply(&mut lib).is_ok());
+        assert!(lib.photos[&b].favorite && lib.photos[&b].elite);
+        assert!(!lib.photos.contains_key(&a));
     }
     #[test]
     fn archives_survive_json_backup_and_small_header_excludes_identity_catalog() {

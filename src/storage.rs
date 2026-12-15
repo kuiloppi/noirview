@@ -124,6 +124,32 @@ impl Store {
         }
         Ok(path)
     }
+    /// A backup that the usual pruning leaves alone (`<prefix>-<time>.json`),
+    /// in the primary backup folder or, when that cannot be written, beside
+    /// the library. *Restore backup…* reads it like any other.
+    pub fn backup_before(&self, library: &Library, prefix: &str) -> Result<PathBuf> {
+        let bytes = serde_json::to_vec_pretty(&Backup {
+            format: "noirview-backup".into(),
+            version: 1,
+            created: Local::now().to_rfc3339(),
+            library: library.clone(),
+        })?;
+        let name = format!("{prefix}-{}.json", Local::now().format("%Y%m%d-%H%M%S-%3f"));
+        let primary = self.exe_dir.join("backups").join(&name);
+        match atomic_write(&primary, &bytes) {
+            Ok(()) => Ok(primary),
+            Err(first) => {
+                let beside = self
+                    .path
+                    .parent()
+                    .context("Missing state directory")?
+                    .join(&name);
+                atomic_write(&beside, &bytes)
+                    .with_context(|| format!("{first:#}"))
+                    .map(|()| beside)
+            }
+        }
+    }
     pub fn restore(&self, path: &Path, current: &Library) -> Result<Library> {
         let backup: Backup =
             serde_json::from_slice(&fs::read(path)?).context("Invalid NoirView backup")?;
@@ -137,7 +163,10 @@ impl Store {
         ));
         atomic_write(&safety, &serde_json::to_vec_pretty(current)?)?;
         self.save(&backup.library)?;
-        Ok(backup.library)
+        // As saved: an older backup's keyword copies are not kept.
+        let mut library = backup.library;
+        library.photos.forget_keywords();
+        Ok(library)
     }
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

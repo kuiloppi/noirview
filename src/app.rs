@@ -3346,6 +3346,9 @@ impl Viewer {
                 self.tag_picker = crate::tags::TagPicker::default();
                 self.filter_picker = crate::tags::TagPicker::all();
                 self.persist_allowed = true;
+                // The first save opens the library for writing (and cleans
+                // up keyword copies an earlier version stored, after a backup).
+                self.dirty = true;
                 // Keyword saves left unwritten last time go on.
                 self.tag_queue_dir = self
                     .store
@@ -3783,6 +3786,9 @@ impl Viewer {
         self.last_index = None;
         self.keyword_loading = None;
         self.keyword_editor = None;
+        // The keywords read for the previous list go; the new list's come
+        // from the keyword index (the library keeps marks only).
+        self.lib.photos.forget_keywords();
         self.images.invalidate();
         self.changed();
     }
@@ -4823,7 +4829,7 @@ impl Viewer {
                             Ok(tags) => {
                                 self.lib.learn_tags(&tags);
                                 self.lib.rebind_file(&p);
-                                self.lib.photos.entry(p).or_default().tags = tags.into();
+                                self.lib.photos.set_keywords(p, tags.into());
                                 count += 1;
                             }
                             Err(e) => errors.push(e),
@@ -5011,6 +5017,26 @@ impl Viewer {
                             self.dialog = Some(Dialog::Error(e));
                         }
                     }
+                }
+                Event::State(Notice::Cleaned(result)) => {
+                    self.dialog = Some(match result {
+                        Ok(done) => Dialog::Report(
+                            "Library cleaned up",
+                            format!(
+                                "The library now keeps marks (Favorite, Elite) and file identities only. \
+                                 Keywords stay in the images and the keyword index, so filters and keyword \
+                                 lists work as before.\n\nRemoved: {} keyword copies and {} records of \
+                                 images without marks.\n\nA backup from just before (with the keyword \
+                                 copies) was written first:\n{}",
+                                done.keywords,
+                                done.rows,
+                                crate::model::shown_path(&done.backup)
+                            ),
+                        ),
+                        Err(e) => Dialog::Error(format!(
+                            "The library's keyword copies were not removed: {e}"
+                        )),
+                    });
                 }
                 Event::IndexChecked(result) => {
                     self.dialog = Some(match result {
@@ -15266,6 +15292,7 @@ impl Viewer {
                         );
                     }
                     h.note(ui, "Primary backups are stored beside the executable. That folder must be writable.");
+                    h.note(ui, "The library and its backups keep the settings, the keyword palette, Favorite / Elite marks and file identities. Keywords are in the images: NoirView reads them for the open folder (through the keyword index).");
                     ui.horizontal(|ui| {
                         if h.button(ui, "Back up now", false, !self.backup_busy, false) {
                             actions.push("backup_now");
@@ -20379,6 +20406,74 @@ mod tests {
         assert!(v.pending_open.is_none() && v.back.is_none());
         pump(&mut v);
         assert!(v.page_paths().0.contains(&here));
+    }
+    #[test]
+    fn keywords_are_kept_for_the_open_folder_only_and_come_back_when_it_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::model::plain_path(&dir.path().canonicalize().unwrap());
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let keyworded = include_bytes!("../tests/fixtures/iptc-keywords.jpg");
+        let (tagged, marked) = (a.join("tagged.jpg"), a.join("marked.jpg"));
+        std::fs::write(&tagged, keyworded).unwrap();
+        std::fs::write(&marked, keyworded).unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+            .save(b.join("other.jpg"))
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.lib.photos.entry(marked.clone()).or_default().favorite = true;
+        v.lib.photos.clear_changes();
+        let pump = |v: &mut Viewer, check: &dyn Fn(&Viewer) -> bool| {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                v.retire.pump();
+                v.begin_open();
+                v.poll_folder(&ctx);
+                v.poll_view(&ctx);
+                if check(v) {
+                    break;
+                }
+                assert!(Instant::now() < end, "the folder did not open");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let opened = |folder: &PathBuf| {
+            let folder = folder.clone();
+            move |v: &Viewer| {
+                v.folder.as_ref() == Some(&folder)
+                    && v.pending_open.is_none()
+                    && v.last_index.is_some()
+                    && !v.view_pending
+            }
+        };
+        v.open(a.clone());
+        pump(&mut v, &opened(&a));
+        assert!(v.lib.photos[&tagged].tags.contains("järvi"));
+        assert!(v.lib.photos[&marked].tags.contains("järvi"));
+        // Keywords are not a change to save.
+        let changes = v.lib.photos.take_changes();
+        assert!(!changes.contains_key(&tagged), "{changes:?}");
+        v.filter.tags.insert("järvi".into());
+        v.rebuild();
+        pump(&mut v, &|v| !v.view_pending);
+        assert_eq!(v.visible.len(), 2);
+        // Another folder: the first one's keywords go, its marks stay.
+        v.open(b.clone());
+        pump(&mut v, &opened(&b));
+        assert!(!v.lib.photos.contains_key(&tagged));
+        assert!(v.lib.photos[&marked].favorite);
+        assert!(v.lib.photos[&marked].tags.is_empty());
+        // Opened again: the keywords are back and the filter finds them.
+        v.open(a.clone());
+        pump(&mut v, &opened(&a));
+        assert!(v.lib.photos[&tagged].tags.contains("järvi"));
+        assert!(v.lib.photos[&marked].tags.contains("järvi"));
+        v.filter.tags.insert("järvi".into());
+        v.rebuild();
+        pump(&mut v, &|v| !v.view_pending);
+        assert_eq!(v.visible.len(), 2);
     }
     #[test]
     fn marks_follow_a_move_to_the_path_the_folder_lists() {

@@ -96,6 +96,14 @@ pub struct PhotoMeta {
     #[serde(skip)]
     pub rebound_from: Option<String>,
 }
+impl PhotoMeta {
+    /// What the durable library keeps: marks, an identity or a pending
+    /// rebinding. Keywords alone are not kept (they are in the image and the
+    /// keyword index).
+    pub fn is_durable(&self) -> bool {
+        self.favorite || self.elite || self.identity.is_some() || self.rebound_from.is_some()
+    }
+}
 /// An image's keywords: sorted, each once, the words shared between images
 /// (a million tagged images hold a few pointers each, not a tree of strings).
 /// Saved and loaded as a list of words, like the set it replaces.
@@ -276,6 +284,39 @@ impl Photos {
             }
         }
         movable.len()
+    }
+    /// An image's keywords as read for the open list. Not a change to save:
+    /// the library keeps marks only. Returns whether they differ.
+    pub fn set_keywords(&mut self, path: PathBuf, tags: Tags) -> bool {
+        match self.records.get_mut(&path) {
+            Some(meta) if meta.tags == tags => false,
+            Some(meta) => {
+                meta.tags = tags;
+                true
+            }
+            None if tags.is_empty() => false,
+            None => {
+                self.records.insert(
+                    path,
+                    PhotoMeta {
+                        tags,
+                        ..Default::default()
+                    },
+                );
+                true
+            }
+        }
+    }
+    /// Another list opens: the keywords read for the previous one go, and
+    /// the records that held nothing else. Nothing to save (none of it is in
+    /// the library). Returns how many records went.
+    pub fn forget_keywords(&mut self) -> usize {
+        let before = self.records.len();
+        self.records.retain(|_, meta| {
+            meta.tags = Tags::default();
+            meta.is_durable()
+        });
+        before - self.records.len()
     }
     pub fn clear_changes(&mut self) {
         self.changed.clear();

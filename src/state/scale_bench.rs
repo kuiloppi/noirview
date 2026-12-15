@@ -36,6 +36,9 @@ fn scale_bench_user_state() {
         lib.photos.clear_changes();
         let records = lib.photos.len();
         report(NAME, count, "image_records", records as f64, "rows");
+        // The library keeps the marked images only (0.1.152).
+        let marked = lib.photos.values().filter(|m| m.is_durable()).count();
+        report(NAME, count, "stored_rows", marked as f64, "rows");
 
         // Create the schema first so the timed write is one pass, as in a restore.
         store.save(&Library::default()).unwrap();
@@ -67,8 +70,7 @@ fn scale_bench_user_state() {
             mib(bench::live() - before),
             "MiB",
         );
-        assert_eq!(loaded.photos.len(), records);
-        drop(loaded);
+        assert_eq!(loaded.photos.len(), marked);
 
         // The Identify path on the state writer: a snapshot of every path
         // (no identities on these virtual files), the library read and the plan.
@@ -122,7 +124,8 @@ fn scale_bench_user_state() {
         // `startup_load`) and then serializes it, so add both for a real backup.
         let base = bench::reset_peak();
         let started = Instant::now();
-        let backup = store.backup(&lib).unwrap();
+        let backup = store.backup(&loaded).unwrap();
+        drop(loaded);
         report(
             NAME,
             count,

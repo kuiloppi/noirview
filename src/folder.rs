@@ -1097,15 +1097,8 @@ pub fn apply_keywords(
             continue;
         }
         changed |= lib.learn_words(&item.tags);
-        let differs = lib
-            .photos
-            .get(&item.path)
-            .map(|m| m.tags != item.tags)
-            .unwrap_or(!item.tags.is_empty());
-        if differs {
-            lib.photos.entry(item.path).or_default().tags = item.tags;
-            changed = true;
-        }
+        // For the open list only: not saved with the library.
+        changed |= lib.photos.set_keywords(item.path, item.tags);
     }
     changed
 }
