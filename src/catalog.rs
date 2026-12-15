@@ -866,6 +866,17 @@ impl Check {
         check.extra.sort();
         check
     }
+    /// Another folder's check added (the watched folders checked one by
+    /// one).
+    pub fn merge(&mut self, other: Self) {
+        self.images += other.images;
+        self.shown_differs.extend(other.shown_differs);
+        self.relation_differs.extend(other.relation_differs);
+        self.missing.extend(other.missing);
+        self.extra.extend(other.extra);
+        self.extra.sort();
+        self.extra.dedup();
+    }
     pub fn is_clean(&self) -> bool {
         self.shown_differs.is_empty()
             && self.relation_differs.is_empty()

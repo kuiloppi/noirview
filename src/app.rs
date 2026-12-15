@@ -2613,6 +2613,11 @@ pub struct Viewer {
     /// Folder or image to open, a full rebuild, and an image to show in a
     /// folder (it may be in a subfolder).
     pending_open: Option<(PathBuf, bool, Option<PathBuf>)>,
+    /// The open request is the watched folders as one list (these roots,
+    /// each with its subfolders or not).
+    pending_library: Option<Vec<(PathBuf, bool)>>,
+    /// The watched folders open as one list (none: a folder).
+    library: Option<Vec<(PathBuf, bool)>>,
     view_build: Option<ViewBuild>,
     view_dirty: bool,
     view_reset: bool,
@@ -3043,6 +3048,8 @@ impl Viewer {
             startup: Some(startup),
             retire,
             pending_open: None,
+            pending_library: None,
+            library: None,
             view_build: None,
             view_dirty: false,
             view_reset: false,
@@ -3334,8 +3341,11 @@ impl Viewer {
         // Keyword saves left unwritten last time go on (with the thumbnail
         // caches now open, so their entries stay current).
         self.resume_tag_queue();
+        let library = self.library_to_reopen();
         if let Some(path) = self.initial_cli.take() {
             self.open(path);
+        } else if !library.is_empty() {
+            self.open_library(library, self.lib.last_image.clone(), false);
         } else if let Some((folder, image)) = last {
             self.open_in(folder, image);
         } else if let Some(path) = self
@@ -3492,16 +3502,92 @@ impl Viewer {
             return;
         }
         self.folders.cancel();
+        self.pending_library = None;
         self.pending_open = Some((path, force, image));
         self.view_pending = true;
         self.wheel.reset();
         self.tx.ctx.request_repaint();
+    }
+    /// The watched folders (all of them, or the one at `only`), each with
+    /// its subfolders setting.
+    fn watched_roots(&self, only: Option<&Path>) -> Vec<(PathBuf, bool)> {
+        self.lib
+            .settings
+            .watched_folders
+            .iter()
+            .filter(|w| only.is_none_or(|o| w.path == o))
+            .map(|w| (w.path.clone(), w.subfolders))
+            .collect()
+    }
+    /// The watched folders open at the last close, as they are watched now
+    /// (none: a folder was open).
+    fn library_to_reopen(&self) -> Vec<(PathBuf, bool)> {
+        self.watched_roots(None)
+            .into_iter()
+            .filter(|(p, _)| self.lib.last_library.contains(p))
+            .collect()
+    }
+    /// Opens `roots` as one list: filters, sorting, the grid and browsing
+    /// work on it as on a folder; files are moved and deleted where they are.
+    fn open_library(&mut self, roots: Vec<(PathBuf, bool)>, image: Option<PathBuf>, force: bool) {
+        if roots.is_empty() || self.busy {
+            return;
+        }
+        self.open_request(PathBuf::new(), force, image);
+        self.pending_library = Some(roots);
+    }
+    /// The watched folders changed (one removed, or its subfolders setting):
+    /// the open list follows them. None left: the shown image's folder opens.
+    fn follow_watched_folders(&mut self) {
+        let Some(roots) = self.library.clone() else {
+            return;
+        };
+        let left: Vec<_> = self
+            .watched_roots(None)
+            .into_iter()
+            .filter(|(p, _)| roots.iter().any(|(r, _)| r == p))
+            .collect();
+        if left.is_empty() {
+            if let Some(path) = self.current.clone() {
+                self.open(path);
+            }
+        } else if left != roots {
+            self.open_library(left, self.current.clone(), false);
+        }
+    }
+    /// Whether `path` belongs to the open folder (or the open watched
+    /// folders).
+    fn in_open_list(&self, path: &Path) -> bool {
+        match (&self.library, &self.folder) {
+            (Some(roots), _) => crate::folder::in_roots(roots, path),
+            (None, Some(folder)) => path.starts_with(folder),
+            _ => false,
+        }
+    }
+    /// The open watched folders for the title: their names (three, then
+    /// how many more).
+    fn library_label(&self) -> Option<String> {
+        let roots = self.library.as_ref()?;
+        let mut names: Vec<String> = roots
+            .iter()
+            .take(3)
+            .map(|(p, _)| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| shown_path(p))
+            })
+            .collect();
+        if roots.len() > 3 {
+            names.push(format!("+{}", roots.len() - 3));
+        }
+        Some(format!("Watched: {}", names.join(", ")))
     }
     fn begin_open(&mut self) {
         if self.pending_open.is_none() || !self.retire.available() {
             return;
         }
         let (path, force, image) = self.pending_open.take().unwrap();
+        let library = self.pending_library.take();
         self.retire.retire((
             std::mem::take(&mut self.files),
             std::mem::take(&mut self.visible),
@@ -3511,6 +3597,43 @@ impl Viewer {
         self.view_dirty = false;
         self.view_reset = false;
         self.view_fallback = None;
+        if let Some(roots) = library {
+            let preferred = image.filter(|i| crate::folder::in_roots(&roots, i) && i.is_file());
+            self.loading = true;
+            // The Shuffle round of these watched folders goes on (once): it
+            // is kept with no folder of its own.
+            let same = self.lib.last_library.len() == roots.len()
+                && roots.iter().all(|(p, _)| self.lib.last_library.contains(p));
+            self.restore_place = self
+                .lib
+                .last_round
+                .take()
+                .filter(|r| {
+                    same && r.folder.as_os_str().is_empty()
+                        && self.lib.settings.order == crate::model::Order::Shuffle
+                })
+                .map(|r| {
+                    let place = FolderPlace {
+                        image: preferred.clone().unwrap_or_default(),
+                        index: 0,
+                        order: crate::model::Order::Shuffle,
+                        seen: r.seen,
+                    };
+                    (place, preferred.is_some())
+                });
+            self.current = preferred;
+            self.folder = None;
+            self.lib.last_library = roots.iter().map(|(p, _)| p.clone()).collect();
+            self.library = Some(roots.clone());
+            self.reset_for_open();
+            let database = self
+                .store
+                .as_ref()
+                .and_then(|s| s.path.parent())
+                .map(|p| p.join("keyword-index.sqlite3"));
+            self.folders.start_library(roots, database, force);
+            return;
+        }
         let path = if path.is_relative() {
             std::env::current_dir()
                 .map(|root| root.join(&path))
@@ -3548,14 +3671,28 @@ impl Viewer {
             .cloned()
             .or(last_round)
             .map(|place| (place, preferred.is_some()));
+        self.current = preferred;
+        self.folder = Some(folder.clone());
+        self.library = None;
+        self.lib.last_folder = Some(folder.clone());
+        self.lib.last_library.clear();
+        self.reset_for_open();
+        let database = self
+            .store
+            .as_ref()
+            .and_then(|s| s.path.parent())
+            .map(|p| p.join("keyword-index.sqlite3"));
+        self.folders
+            .start(folder, self.lib.settings.recursive, database, force);
+    }
+    /// What any opening sets anew: filters, selections, marking, the Move
+    /// grid, the keyword index state.
+    fn reset_for_open(&mut self) {
         self.place_recorded = None;
         self.identity_token = self.identity_token.wrapping_add(1);
         self.identity_snapshot = None;
         self.identity_pending = false;
         self.wheel.reset();
-        self.current = preferred;
-        self.folder = Some(folder.clone());
-        self.lib.last_folder = Some(folder.clone());
         self.lib.last_image = self.current.clone();
         self.filter = Filter::default();
         self.other_filter = Filter::default();
@@ -3576,13 +3713,6 @@ impl Viewer {
         self.keyword_editor = None;
         self.images.invalidate();
         self.changed();
-        let database = self
-            .store
-            .as_ref()
-            .and_then(|s| s.path.parent())
-            .map(|p| p.join("keyword-index.sqlite3"));
-        self.folders
-            .start(folder, self.lib.settings.recursive, database, force);
     }
     fn poll_folder(&mut self, ctx: &egui::Context) {
         let deadline = Instant::now() + Duration::from_millis(4);
@@ -4488,7 +4618,10 @@ impl Viewer {
                             self.selected_tags.clear();
                             self.persist_allowed = true;
                             self.images.invalidate();
-                            if let Some(folder) = self.lib.last_folder.clone() {
+                            let library = self.library_to_reopen();
+                            if !library.is_empty() {
+                                self.open_library(library, self.lib.last_image.clone(), false);
+                            } else if let Some(folder) = self.lib.last_folder.clone() {
                                 self.open(folder);
                             }
                             self.notify("Backup restored");
@@ -4496,12 +4629,14 @@ impl Viewer {
                         }
                         Err(e) => {
                             self.dirty = self.persist_allowed;
-                            if let Some(folder) = self.folder.clone() {
-                                let database = self
-                                    .store
-                                    .as_ref()
-                                    .and_then(|s| s.path.parent())
-                                    .map(|p| p.join("keyword-index.sqlite3"));
+                            let database = self
+                                .store
+                                .as_ref()
+                                .and_then(|s| s.path.parent())
+                                .map(|p| p.join("keyword-index.sqlite3"));
+                            if let Some(roots) = self.library.clone() {
+                                self.folders.start_library(roots, database, false);
+                            } else if let Some(folder) = self.folder.clone() {
                                 self.folders.start(
                                     folder,
                                     self.lib.settings.recursive,
@@ -5189,10 +5324,9 @@ impl Viewer {
                 self.lib.last_deletion = None;
             }
         }
-        let folder = self.folder.clone();
         let mut added = false;
         for p in &done {
-            let inside = folder.as_ref().is_some_and(|f| p.starts_with(f));
+            let inside = self.in_open_list(p);
             if inside && !self.files.contains(p) {
                 self.files.push(p.clone());
                 added = true;
@@ -5686,6 +5820,45 @@ impl Viewer {
                         done = true;
                     }
                 }
+                // The watched folders as one list (all of them, or one).
+                let watched = self.watched_roots(None);
+                if !watched.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("Watched folders as one list").strong());
+                    let all = self.library.as_ref() == Some(&watched);
+                    let label = format!("All watched folders ({})", watched.len());
+                    let r = ui
+                        .add_enabled(!self.busy, egui::Button::new(label).selected(all))
+                        .on_hover_text(
+                            watched
+                                .iter()
+                                .map(|(p, _)| shown_path(p))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                    if self.hover.watch(r, false).clicked() {
+                        self.open_library(watched.clone(), None, false);
+                        done = true;
+                    }
+                    if watched.len() > 1 {
+                        for root in &watched {
+                            let one = vec![root.clone()];
+                            let here = self.library.as_ref() == Some(&one);
+                            let name = root
+                                .0
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| shown_path(&root.0));
+                            let r = ui
+                                .add_enabled(!self.busy, egui::Button::new(name).selected(here))
+                                .on_hover_text(shown_path(&root.0));
+                            if self.hover.watch(r, false).clicked() {
+                                self.open_library(one, None, false);
+                                done = true;
+                            }
+                        }
+                    }
+                }
                 ui.separator();
                 if self
                     .hover
@@ -5863,9 +6036,12 @@ impl Viewer {
     /// The Shuffle round goes on after a restart: the images already shown
     /// in the open folder are saved when NoirView closes.
     fn keep_round(&mut self) {
+        // The watched folders as one list: kept with no folder (they are in
+        // `last_library`).
         self.lib.last_round = self
             .folder
             .clone()
+            .or_else(|| self.library.as_ref().map(|_| PathBuf::new()))
             .filter(|_| {
                 self.lib.settings.order == crate::model::Order::Shuffle
                     && !self.loading
@@ -6160,6 +6336,19 @@ impl Viewer {
     }
     /// The top title and where its folder part ends (0: none).
     fn top_title_parts(&mut self, grid_tiles: bool) -> Option<(String, usize)> {
+        let (title, end) = self.top_title_of_list(grid_tiles)?;
+        Some(match self.library_label() {
+            Some(label) => {
+                let head = format!("{label} · ");
+                (
+                    head.clone() + &title,
+                    if end > 0 { head.len() + end } else { 0 },
+                )
+            }
+            None => (title, end),
+        })
+    }
+    fn top_title_of_list(&mut self, grid_tiles: bool) -> Option<(String, usize)> {
         let name = |p: &Path| {
             p.file_name()
                 .unwrap_or_default()
@@ -7840,8 +8029,11 @@ impl Viewer {
     /// Compare the open folder's images and shown keywords with the keyword
     /// index on a worker; the report arrives as `Event::IndexChecked`.
     fn check_index(&mut self) {
-        let Some(folder) = self.folder.clone() else {
-            return;
+        // The open folder, or each open watched folder with its own images.
+        let roots = match (&self.library, &self.folder) {
+            (Some(roots), _) => roots.clone(),
+            (None, Some(folder)) => vec![(folder.clone(), self.lib.settings.recursive)],
+            _ => return,
         };
         let Some(database) = self
             .store
@@ -7867,10 +8059,21 @@ impl Viewer {
                 (p.clone(), tags)
             })
             .collect();
-        let (recursive, tx) = (self.lib.settings.recursive, self.tx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = crate::keyword_index::KeywordIndex::open(&database)
-                .and_then(|index| index.check(&folder, recursive, &files))
+                .and_then(|index| {
+                    let mut all = crate::catalog::Check::default();
+                    for root in &roots {
+                        let own: Vec<_> = files
+                            .iter()
+                            .filter(|(p, _)| crate::folder::in_roots(std::slice::from_ref(root), p))
+                            .cloned()
+                            .collect();
+                        all.merge(index.check(&root.0, root.1, &own)?);
+                    }
+                    Ok(all)
+                })
                 .map(|check| check.report())
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::IndexChecked(result));
@@ -8239,8 +8442,11 @@ impl Viewer {
         if self.visible.position_of_path(&path).is_none() {
             // Another folder, or hidden by the filter: open it there (in the
             // open folder when it is below it).
-            match self.folder.clone() {
-                Some(folder) if crate::model::path_under(&path, &folder) => {
+            match (self.library.clone(), self.folder.clone()) {
+                (Some(roots), _) if crate::folder::in_roots(&roots, &path) => {
+                    self.open_library(roots, Some(path), false)
+                }
+                (None, Some(folder)) if crate::model::path_under(&path, &folder) => {
                     self.open_in(folder, path)
                 }
                 _ => self.open(path),
@@ -11915,6 +12121,7 @@ impl Viewer {
                 "rescan" => self.dialog = Some(Dialog::Rescan),
                 "reindex" => self.dialog = Some(Dialog::Reindex),
                 "check_index" => self.check_index(),
+                "library_refresh" => self.follow_watched_folders(),
                 "move_history" => self.show_move_history(),
                 "note_places" => {
                     self.lib.settings.save_note_pos = None;
@@ -13710,7 +13917,7 @@ impl Viewer {
                         ui,
                         "Check keyword index",
                         false,
-                        self.folder.is_some(),
+                        self.folder.is_some() || self.library.is_some(),
                         false,
                     ) {
                         actions.push("check_index");
@@ -13771,7 +13978,11 @@ impl Viewer {
                     for (i, folder) in s.watched_folders.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             h.path_note(ui, "", &folder.path, false, &tail, None, true);
+                            let subfolders = folder.subfolders;
                             h.check(ui, &mut folder.subfolders, "Subfolders");
+                            if subfolders != folder.subfolders {
+                                actions.push("library_refresh");
+                            }
                             if h.button(ui, "Remove", false, true, false) {
                                 remove = Some(i);
                             }
@@ -13825,6 +14036,7 @@ impl Viewer {
                     }
                     if let Some(i) = remove {
                         s.watched_folders.remove(i);
+                        actions.push("library_refresh");
                     }
                     let refused = thumbs.refused() + proxies.refused();
                     if refused > 0 {
@@ -15238,11 +15450,11 @@ ui.horizontal(|ui|{if self.hover.button(ui,"Clear thumbnail cache",false,true,tr
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Rescan=>{ui.heading("Rescan the current folder?");
 ui.label("The folder is listed again and changed images are read again. The view returns to the folder's start.");
-ui.horizontal(|ui|{if self.hover.button(ui,"Rescan",false,!self.busy,false){if let Some(p)=self.folder.clone(){self.open(p);}close=true;}
+ui.horizontal(|ui|{if self.hover.button(ui,"Rescan",false,!self.busy,false){if let Some(roots)=self.library.clone(){self.open_library(roots,self.current.clone(),false);}else if let Some(p)=self.folder.clone(){self.open(p);}close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Reindex=>{ui.heading("Rebuild the keyword index?");
 ui.label("Keywords of every image in the open folder are read again from the files. This can take a while for a large folder.");
-ui.horizontal(|ui|{if self.hover.button(ui,"Rebuild",false,!self.busy,true){if let Some(path)=self.current.clone().or_else(||self.folder.clone()){self.open_indexed(path,true);}close=true;}
+ui.horizontal(|ui|{if self.hover.button(ui,"Rebuild",false,!self.busy,true){if let Some(roots)=self.library.clone(){self.open_library(roots,self.current.clone(),true);}else if let Some(path)=self.current.clone().or_else(||self.folder.clone()){self.open_indexed(path,true);}close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Report(title, text) => {
                 ui.heading(title.to_string());
@@ -19515,6 +19727,112 @@ mod tests {
         }
         assert_eq!(v.folder, Some(root));
         assert_eq!(v.current, None);
+        v.folders.cancel();
+    }
+    #[test]
+    fn watched_folders_open_as_one_list_that_filters_and_follows_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        // The same name in both folders, with keywords; one more without.
+        let keyworded = include_bytes!("../tests/fixtures/iptc-keywords.jpg");
+        std::fs::write(a.join("same.jpg"), keyworded).unwrap();
+        std::fs::write(b.join("same.jpg"), keyworded).unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+            .save(b.join("other.jpg"))
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        for path in [&a, &b] {
+            v.lib
+                .settings
+                .watched_folders
+                .push(crate::model::WatchedFolder {
+                    path: path.clone(),
+                    subfolders: false,
+                    ..Default::default()
+                });
+        }
+        let pump = |v: &mut Viewer, check: &dyn Fn(&Viewer) -> bool| {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                v.retire.pump();
+                v.begin_open();
+                v.poll_folder(&ctx);
+                v.poll_view(&ctx);
+                if check(v) {
+                    break;
+                }
+                assert!(Instant::now() < end, "the watched folders did not open");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        v.open_library(v.watched_roots(None), None, false);
+        pump(&mut v, &|v| {
+            v.pending_open.is_none() && v.last_index.is_some() && !v.view_pending
+        });
+        assert_eq!(v.folder, None);
+        assert_eq!(v.lib.last_library, vec![a.clone(), b.clone()]);
+        let mut listed = v.files.to_vec();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![a.join("same.jpg"), b.join("other.jpg"), b.join("same.jpg")]
+        );
+        let (title, _) = v.top_title_parts(false).unwrap();
+        assert!(title.starts_with("Watched: a, b · "), "{title}");
+        assert!(v.in_open_list(&a.join("new.jpg")));
+        assert!(!v.in_open_list(&dir.path().join("c/x.jpg")));
+        // A keyword finds its images in both folders.
+        v.filter.tags.insert("järvi".into());
+        v.rebuild();
+        pump(&mut v, &|v| !v.view_pending);
+        let mut found = v.visible.as_slice().to_vec();
+        found.sort();
+        assert_eq!(found, vec![a.join("same.jpg"), b.join("same.jpg")]);
+        v.filter = Filter::default();
+        v.rebuild();
+        pump(&mut v, &|v| !v.view_pending);
+        // The Shuffle round goes on when the list opens again.
+        v.lib.settings.order = crate::model::Order::Shuffle;
+        v.rebuild();
+        pump(&mut v, &|v| !v.view_pending);
+        v.navigate(true);
+        v.keep_round();
+        let round = v.lib.last_round.clone().unwrap();
+        assert!(round.folder.as_os_str().is_empty() && !round.seen.is_empty());
+        v.open_library(v.watched_roots(None), v.current.clone(), false);
+        pump(&mut v, &|v| {
+            v.pending_open.is_none()
+                && v.restore_place.is_none()
+                && v.last_index.is_some()
+                && !v.view_pending
+        });
+        assert!(v.lib.last_round.is_none(), "used once");
+        for seen in &round.seen {
+            assert!(v.nav.round_seen().contains(seen), "{seen:?}");
+        }
+        v.lib.settings.order = crate::model::Order::Sequential;
+        v.rebuild();
+        pump(&mut v, &|v| !v.view_pending);
+        // A watched folder removed: its images leave the list.
+        v.lib.settings.watched_folders.remove(1);
+        v.follow_watched_folders();
+        pump(&mut v, &|v| {
+            v.pending_open.is_none() && !v.view_pending && v.files.len() == 1
+        });
+        assert_eq!(v.files.to_vec(), vec![a.join("same.jpg")]);
+        assert_eq!(v.library, Some(vec![(a.clone(), false)]));
+        // Started again: the list opens as it was.
+        assert_eq!(v.library_to_reopen(), vec![(a.clone(), false)]);
+        // None left: the shown image's folder opens.
+        v.lib.settings.watched_folders.clear();
+        v.follow_watched_folders();
+        pump(&mut v, &|v| v.pending_open.is_none());
+        assert_eq!(v.library, None);
+        assert_eq!(v.folder, Some(a.clone()));
+        assert!(v.lib.last_library.is_empty());
         v.folders.cancel();
     }
     #[test]

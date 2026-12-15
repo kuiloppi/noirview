@@ -144,12 +144,33 @@ impl FolderLoader {
         database: Option<PathBuf>,
         force: bool,
     ) {
-        self.start_reader(folder, recursive, database, force, metadata::read);
+        self.start_roots(vec![(folder, recursive)], database, force, metadata::read);
     }
+    /// Several folders (each with or without its subfolders) as one list:
+    /// the watched folders opened as a library. A folder that cannot be
+    /// read is left out with a note.
+    pub fn start_library(
+        &mut self,
+        roots: Vec<(PathBuf, bool)>,
+        database: Option<PathBuf>,
+        force: bool,
+    ) {
+        self.start_roots(roots, database, force, metadata::read);
+    }
+    #[cfg(test)]
     fn start_reader(
         &mut self,
         folder: PathBuf,
         recursive: bool,
+        database: Option<PathBuf>,
+        force: bool,
+        read: impl FnMut(&Path) -> Result<BTreeSet<String>> + Send + 'static,
+    ) {
+        self.start_roots(vec![(folder, recursive)], database, force, read);
+    }
+    fn start_roots(
+        &mut self,
+        roots: Vec<(PathBuf, bool)>,
         database: Option<PathBuf>,
         force: bool,
         read: impl FnMut(&Path) -> Result<BTreeSet<String>> + Send + 'static,
@@ -175,8 +196,8 @@ impl FolderLoader {
                 ok
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(
-                    folder, recursive, database, force, &send, &current, &revisions, changes, read,
+                run_roots(
+                    roots, database, force, &send, &current, &revisions, changes, read,
                 )
             }));
             if outcome.is_err() {
@@ -356,6 +377,7 @@ fn own_file(path: &Path) -> bool {
         .iter()
         .any(|end| name.ends_with(end))
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run(
     folder: PathBuf,
@@ -366,27 +388,105 @@ fn run(
     current: &impl Fn() -> bool,
     revisions: &Revisions,
     changes: Arc<ChangeInbox>,
+    read: impl FnMut(&Path) -> Result<BTreeSet<String>>,
+) {
+    run_roots(
+        vec![(folder, recursive)],
+        database,
+        force,
+        send,
+        current,
+        revisions,
+        changes,
+        read,
+    )
+}
+/// The images of several folders as one list (`scan` of each, in turn;
+/// a path met twice once). One folder: its error as is. Several: a
+/// folder that cannot be read is left out, with a note.
+fn scan_roots(roots: &[(PathBuf, bool)]) -> Result<(model::Scanned, Vec<String>)> {
+    if let [(folder, recursive)] = roots {
+        return Ok((model::scan(folder, *recursive)?, vec![]));
+    }
+    let mut all = model::Scanned::default();
+    let mut notes = vec![];
+    let mut seen = HashSet::new();
+    for (folder, recursive) in roots {
+        match model::scan(folder, *recursive) {
+            Ok(scanned) => {
+                all.paths
+                    .extend(scanned.paths.into_iter().filter(|p| seen.insert(p.clone())));
+                all.listed.extend(scanned.listed);
+                all.created.extend(scanned.created);
+                all.skipped += scanned.skipped;
+                if all.first_skipped.is_none() {
+                    all.first_skipped = scanned.first_skipped;
+                }
+            }
+            Err(e) => notes.push(format!(
+                "Watched folder left out (not available): {} ({e:#})",
+                model::shown_path(folder)
+            )),
+        }
+    }
+    Ok((all, notes))
+}
+/// The images of `files` in `folder` (its subfolders too where chosen):
+/// each watched folder's catalog rows are kept with its own images only.
+fn in_root(files: &[PathBuf], folder: &Path, recursive: bool) -> Vec<PathBuf> {
+    files
+        .iter()
+        .filter(|p| p.starts_with(folder) && (recursive || p.parent() == Some(folder)))
+        .cloned()
+        .collect()
+}
+/// Whether `path` belongs to one of `roots` (its subfolders too where
+/// chosen).
+pub fn in_roots(roots: &[(PathBuf, bool)], path: &Path) -> bool {
+    roots.iter().any(|(folder, recursive)| {
+        path.starts_with(folder) && (*recursive || path.parent() == Some(folder.as_path()))
+    })
+}
+#[allow(clippy::too_many_arguments)]
+fn run_roots(
+    roots: Vec<(PathBuf, bool)>,
+    database: Option<PathBuf>,
+    force: bool,
+    send: &impl Fn(Update) -> bool,
+    current: &impl Fn() -> bool,
+    revisions: &Revisions,
+    changes: Arc<ChangeInbox>,
     mut read: impl FnMut(&Path) -> Result<BTreeSet<String>>,
 ) {
+    let Some((folder, recursive)) = roots.first().cloned() else {
+        return;
+    };
+    let library = roots.len() > 1;
     let notifications = changes.clone();
     let watcher = notify::recommended_watcher(move |event| notifications.record(event));
     let _watcher = match watcher {
-        Ok(mut w) => match w.watch(
-            &folder,
-            if recursive {
-                RecursiveMode::Recursive
-            } else {
-                RecursiveMode::NonRecursive
-            },
-        ) {
-            Ok(()) => Some(w),
-            Err(e) => {
+        Ok(mut w) => {
+            let mut failed = None;
+            for (folder, recursive) in &roots {
+                if !folder.is_dir() {
+                    continue;
+                }
+                let mode = if *recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                if let Err(e) = w.watch(folder, mode) {
+                    failed.get_or_insert(e);
+                }
+            }
+            if let Some(e) = failed {
                 send(Update::Warning(format!(
                     "Live keyword updates unavailable: {e}"
                 )));
-                None
             }
-        },
+            Some(w)
+        }
         Err(e) => {
             send(Update::Warning(format!(
                 "Live keyword updates unavailable: {e}"
@@ -407,8 +507,24 @@ fn run(
     let mut shown = None;
     // A folder removed while NoirView was closed shows nothing of the
     // catalog's: the listing reports it.
-    if let Some(db) = index.as_ref().filter(|_| !force && folder.is_dir()) {
-        if let Ok(known) = db.known_paths(&folder, recursive) {
+    if let Some(db) = index
+        .as_ref()
+        .filter(|_| !force && roots.iter().any(|(f, _)| f.is_dir()))
+    {
+        let mut seen = HashSet::new();
+        let known = roots
+            .iter()
+            .filter(|(f, _)| f.is_dir())
+            .map(|(f, r)| db.known_paths(f, *r))
+            .collect::<Result<Vec<_>>>()
+            .map(|lists| {
+                lists
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| seen.insert(p.clone()))
+                    .collect::<Vec<_>>()
+            });
+        if let Ok(known) = known {
             if !known.is_empty() {
                 let known: model::Files = known.into();
                 if !current() || !send(Update::Files(FileSnapshot::new(&known))) {
@@ -421,8 +537,11 @@ fn run(
     let mut skipped = 0;
     // Fingerprints from the first listing: the initial pass checks the cache
     // against them without asking the file system for each file again.
-    let (files, mut listed, created, skip_note) = match model::scan(&folder, recursive) {
-        Ok(scanned) => {
+    let (files, mut listed, created, skip_note) = match scan_roots(&roots) {
+        Ok((scanned, notes)) => {
+            for note in notes {
+                send(Update::Warning(note));
+            }
             let note = skip_change(&mut skipped, &scanned);
             (scanned.paths, scanned.listed, scanned.created, note)
         }
@@ -451,13 +570,26 @@ fn run(
     let mut cached = HashMap::new();
     if let Some(db) = &mut index {
         let result = (|| -> Result<_> {
-            if force {
-                db.clear(&folder, recursive)?;
+            let mut rows = HashMap::new();
+            for (folder, recursive) in &roots {
+                if !folder.is_dir() {
+                    continue;
+                }
+                if force {
+                    db.clear(folder, *recursive)?;
+                }
+                // Every listed image gets its catalog row now; rows of files
+                // that are gone are dropped.
+                db.reconcile(
+                    folder,
+                    *recursive,
+                    &in_root(&files, folder, *recursive),
+                    &listed,
+                    &created,
+                )?;
+                rows.extend(db.load_any(folder, *recursive)?);
             }
-            // Every listed image gets its catalog row now; rows of files
-            // that are gone are dropped.
-            db.reconcile(&folder, recursive, &files, &listed, &created)?;
-            db.load_any(&folder, recursive)
+            Ok(rows)
         })();
         match result {
             Ok(rows) => cached = rows,
@@ -495,8 +627,16 @@ fn run(
     let mut observed = index
         .as_ref()
         .and_then(|db| {
-            db.remembered_identities(&folder, recursive, &listed, &created)
-                .ok()
+            let mut all = HashMap::new();
+            for (folder, recursive) in &roots {
+                if folder.is_dir() {
+                    all.extend(
+                        db.remembered_identities(folder, *recursive, &listed, &created)
+                            .ok()?,
+                    );
+                }
+            }
+            Some(all)
         })
         .unwrap_or_default();
     let mut captured = Vec::new();
@@ -581,8 +721,7 @@ fn run(
                 let mut removed = HashSet::new();
                 let mut new = Vec::new();
                 for path in &incoming.members {
-                    let in_scope = path.starts_with(&folder)
-                        && (recursive || path.parent() == Some(folder.as_path()));
+                    let in_scope = in_roots(&roots, path);
                     let present = in_scope
                         && model::supported(path)
                         && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
@@ -616,8 +755,8 @@ fn run(
                         .entry(folder.clone())
                         .or_default() += 1;
                 }
-                match model::scan(&folder, recursive) {
-                    Ok(scanned) => {
+                match scan_roots(&roots) {
+                    Ok((scanned, _)) => {
                         if let Some(note) = skip_change(&mut skipped, &scanned) {
                             send(Update::Warning(note));
                         }
@@ -636,19 +775,24 @@ fn run(
                                 return;
                             }
                             if let Some(db) = &mut index {
-                                if let Err(e) = db.reconcile(
-                                    &folder,
-                                    recursive,
-                                    &files,
-                                    &scanned.listed,
-                                    &scanned.created,
-                                ) {
-                                    send(Update::Warning(format!("Keyword index cleanup: {e:#}")));
+                                for (folder, recursive) in roots.iter().filter(|(f, _)| f.is_dir())
+                                {
+                                    if let Err(e) = db.reconcile(
+                                        folder,
+                                        *recursive,
+                                        &in_root(&files, folder, *recursive),
+                                        &scanned.listed,
+                                        &scanned.created,
+                                    ) {
+                                        send(Update::Warning(format!(
+                                            "Keyword index cleanup: {e:#}"
+                                        )));
+                                    }
                                 }
                             }
                         }
                     }
-                    Err(_) if !folder.exists() => {
+                    Err(_) if !library && !folder.exists() => {
                         send(Update::FolderGone(folder.clone()));
                         return;
                     }
@@ -753,7 +897,7 @@ fn run(
         match changes.signal.recv_timeout(wait) {
             Ok(_) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                if !folder.exists() {
+                if !library && !folder.exists() {
                     send(Update::FolderGone(folder.clone()));
                     return;
                 }
@@ -1010,6 +1154,179 @@ mod tests {
         fs,
         sync::atomic::{AtomicBool, AtomicUsize},
     };
+    #[test]
+    fn watched_folders_open_as_one_list_and_a_missing_one_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(a.join("sub")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        // The same name in both, and one in a subfolder of a.
+        for p in [
+            a.join("same.jpg"),
+            b.join("same.jpg"),
+            a.join("sub/deep.jpg"),
+        ] {
+            image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+                .save(&p)
+                .unwrap();
+        }
+        let gone = dir.path().join("gone");
+        let mut loader = FolderLoader::new(|| {});
+        loader.start_roots(
+            vec![(a.clone(), true), (b.clone(), false), (gone.clone(), true)],
+            None,
+            false,
+            |path: &Path| {
+                Ok(BTreeSet::from([path
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()]))
+            },
+        );
+        let mut files = None;
+        let mut notes = vec![];
+        let mut tags = HashMap::new();
+        loop {
+            match next_update(&loader, Duration::from_secs(8)) {
+                Update::Files(f) => files = Some(f.files),
+                Update::Warning(w) => notes.push(w),
+                Update::Keywords(rows) => {
+                    for row in rows {
+                        tags.insert(row.path.clone(), row.tags.clone());
+                    }
+                }
+                Update::Complete(_) => break,
+                Update::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        let files = files.unwrap();
+        let mut listed: Vec<_> = files.iter().cloned().collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                a.join("same.jpg"),
+                a.join("sub/deep.jpg"),
+                b.join("same.jpg")
+            ]
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("left out") && n.contains("gone")),
+            "{notes:?}"
+        );
+        // Every image's keywords come from its own folder.
+        assert_eq!(tags.len(), 3);
+        assert!(tags[&b.join("same.jpg")].contains("b"));
+        // A new image in the second folder joins the list.
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+            .save(b.join("new.jpg"))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(Instant::now() < deadline, "the new image did not come");
+            if let Ok(Update::Files(f)) = loader.try_recv() {
+                if f.files.contains(&b.join("new.jpg")) {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        loader.cancel();
+    }
+    #[test]
+    fn watched_folders_keep_their_own_catalog_rows_between_openings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        for p in [a.join("same.jpg"), b.join("same.jpg"), b.join("other.jpg")] {
+            image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+                .save(&p)
+                .unwrap();
+        }
+        let database = dir.path().join("index.sqlite3");
+        let roots = vec![(a.clone(), false), (b.clone(), false)];
+        let open = |reads: &AtomicUsize| {
+            let active = AtomicBool::new(true);
+            let updates = Mutex::new(vec![]);
+            let revisions = Revisions::default();
+            let changes = Arc::new(ChangeInbox::new(revisions.clone(), Arc::new(|| {})));
+            run_roots(
+                roots.clone(),
+                Some(database.clone()),
+                false,
+                &|u| {
+                    let done = matches!(u, Update::Complete(_) | Update::Error(_));
+                    updates.lock().unwrap().push(u);
+                    if done {
+                        active.store(false, Ordering::Relaxed);
+                    }
+                    true
+                },
+                &|| active.load(Ordering::Relaxed),
+                &revisions,
+                changes,
+                |path: &Path| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    Ok(BTreeSet::from([path
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()]))
+                },
+            );
+            updates.into_inner().unwrap()
+        };
+        let warnings = |updates: &[Update]| {
+            updates
+                .iter()
+                .filter_map(|u| match u {
+                    Update::Warning(w) => Some(w.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let reads = AtomicUsize::new(0);
+        let first = open(&reads);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        assert!(warnings(&first).is_empty(), "{:?}", warnings(&first));
+        // Opened again: every row is found, nothing is read again and the
+        // catalog is not refused.
+        let second = open(&reads);
+        assert!(warnings(&second).is_empty(), "{:?}", warnings(&second));
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        let cached: HashMap<PathBuf, _> = second
+            .iter()
+            .filter_map(|u| match u {
+                Update::Keywords(rows) => Some(rows.clone()),
+                _ => None,
+            })
+            .flatten()
+            .map(|k| (k.path, k.tags))
+            .collect();
+        assert_eq!(cached.len(), 3);
+        assert!(cached[&a.join("same.jpg")].contains("a"));
+        assert!(cached[&b.join("same.jpg")].contains("b"));
+        // An image removed while closed: its row goes, the other folder's
+        // rows stay.
+        fs::remove_file(b.join("other.jpg")).unwrap();
+        let third = open(&reads);
+        assert!(warnings(&third).is_empty(), "{:?}", warnings(&third));
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        let index = KeywordIndex::open(&database).unwrap();
+        let mut known = index.known_paths(&a, false).unwrap();
+        known.extend(index.known_paths(&b, false).unwrap());
+        known.sort();
+        assert_eq!(known, vec![a.join("same.jpg"), b.join("same.jpg")]);
+    }
     fn next_update(loader: &FolderLoader, timeout: Duration) -> Update {
         let deadline = Instant::now() + timeout;
         loop {

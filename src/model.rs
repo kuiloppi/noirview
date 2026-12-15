@@ -1556,6 +1556,9 @@ pub struct Library {
     pub photos: Photos,
     pub tracked_marks: crate::identity::TrackedMarks,
     pub last_folder: Option<PathBuf>,
+    /// The watched folders open as one list at the last close (their
+    /// paths); empty: a folder was open.
+    pub last_library: Vec<PathBuf>,
     pub last_image: Option<PathBuf>,
     pub last_grid: bool,
     pub last_backup_slot: Option<String>,
@@ -1771,6 +1774,7 @@ impl Library {
             photos: Photos::default(),
             tracked_marks: crate::identity::TrackedMarks::default(),
             last_folder: self.last_folder.clone(),
+            last_library: self.last_library.clone(),
             last_image: self.last_image.clone(),
             last_grid: self.last_grid,
             last_backup_slot: self.last_backup_slot.clone(),
