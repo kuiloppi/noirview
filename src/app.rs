@@ -3340,6 +3340,7 @@ impl Viewer {
             Ok(lib) => {
                 self.lib = lib;
                 self.lib.settings.initialize_after_load();
+                self.lib.photos.plain_keys();
                 // Closed with the Move grid open: the grid's settings back.
                 self.lib.settings.leave_move_grid_settings();
                 self.tag_picker = crate::tags::TagPicker::default();
@@ -3624,7 +3625,7 @@ impl Viewer {
     fn in_open_list(&self, path: &Path) -> bool {
         match (&self.library, &self.folder) {
             (Some(roots), _) => crate::folder::in_roots(roots, path),
-            (None, Some(folder)) => path.starts_with(folder),
+            (None, Some(folder)) => crate::model::path_under(path, folder),
             _ => false,
         }
     }
@@ -3871,6 +3872,10 @@ impl Viewer {
         if self.busy {
             return;
         }
+        // The move recorded the destination made canonical (`\\?\` on
+        // Windows): the listing has the path without it.
+        let folder = crate::model::plain_path(&folder);
+        let image = image.map(|p| crate::model::plain_path(&p));
         self.grid_jump_page = None;
         self.grid_jump_frames = 0;
         if let Some(path) = image
@@ -4875,13 +4880,21 @@ impl Viewer {
                 Event::Moved(report) => {
                     self.busy = false;
                     self.move_control = None;
-                    for (a, b) in &report.moved {
+                    // The move's paths without Windows' `\\?\` (the destination
+                    // made canonical): the marks stay with the paths the
+                    // folders' listings have.
+                    let moved: Vec<(PathBuf, PathBuf)> = report
+                        .moved
+                        .iter()
+                        .map(|(a, b)| (crate::model::plain_path(a), crate::model::plain_path(b)))
+                        .collect();
+                    for (a, b) in &moved {
                         if let Some(mut meta) = self.lib.photos.remove(a) {
                             meta.identity = None;
                             self.lib.photos.insert(b.clone(), meta);
                         }
                     }
-                    let paths: Vec<_> = report.moved.iter().map(|i| i.0.clone()).collect();
+                    let paths: Vec<_> = moved.iter().map(|i| i.0.clone()).collect();
                     self.remove_from_view(&paths);
                     // Moved images leave the page at once (no "deleted" tiles: the
                     // folder watcher may already have dropped some of them).
@@ -4963,6 +4976,7 @@ impl Viewer {
                             self.identity_pending = false;
                             self.lib = *lib;
                             self.lib.settings.initialize_after_load();
+                            self.lib.photos.plain_keys();
                             self.tag_picker = crate::tags::TagPicker::default();
                             self.filter_picker = crate::tags::TagPicker::all();
                             self.selected_tags.clear();
@@ -20150,7 +20164,9 @@ mod tests {
     #[test]
     fn watched_folders_open_as_one_list_that_filters_and_follows_the_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        // As a folder chooser gives it (long names, no `\\?\`).
+        let base = crate::model::plain_path(&dir.path().canonicalize().unwrap());
+        let (a, b) = (base.join("a"), base.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
         // The same name in both folders, with keywords; one more without.
@@ -20201,7 +20217,8 @@ mod tests {
         let (title, _) = v.top_title_parts(false).unwrap();
         assert!(title.starts_with("Watched: a, b · "), "{title}");
         assert!(v.in_open_list(&a.join("new.jpg")));
-        assert!(!v.in_open_list(&dir.path().join("c/x.jpg")));
+        assert!(!v.in_open_list(&base.join("c/x.jpg")));
+        assert!(v.in_open_list(&a.canonicalize().unwrap().join("new.jpg")));
         // A keyword finds its images in both folders.
         v.filter.tags.insert("järvi".into());
         v.rebuild();
@@ -20211,7 +20228,10 @@ mod tests {
         assert_eq!(found, vec![a.join("same.jpg"), b.join("same.jpg")]);
         // The move history's Show of an image the filter hides: the watched
         // folders open again (not its folder alone), with the Back button.
-        v.history_go(b.clone(), Some(b.join("other.jpg")), true);
+        // The history has the path as the move made it (canonical: `\\?\`
+        // on Windows).
+        let moved = b.canonicalize().unwrap();
+        v.history_go(moved.clone(), Some(moved.join("other.jpg")), true);
         assert!(v.back.is_some());
         pump(&mut v, &|v| {
             v.pending_open.is_none() && v.last_index.is_some() && !v.view_pending
@@ -20222,6 +20242,10 @@ mod tests {
         v.filter = Filter::default();
         v.rebuild();
         pump(&mut v, &|v| !v.view_pending);
+        // Shown in the list as it is: no opening.
+        v.history_go(moved.clone(), Some(moved.join("same.jpg")), true);
+        assert!(v.pending_open.is_none() && v.back.is_none());
+        assert_eq!(v.current, Some(b.join("same.jpg")));
         // The Shuffle round goes on when the list opens again.
         v.lib.settings.order = crate::model::Order::Shuffle;
         v.rebuild();
@@ -20355,6 +20379,33 @@ mod tests {
         assert!(v.pending_open.is_none() && v.back.is_none());
         pump(&mut v);
         assert!(v.page_paths().0.contains(&here));
+    }
+    #[test]
+    fn marks_follow_a_move_to_the_path_the_folder_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::model::plain_path(&dir.path().canonicalize().unwrap());
+        let (one, two) = (base.join("one"), base.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let source = one.join("a.jpg");
+        v.lib.photos.entry(source.clone()).or_default().favorite = true;
+        // The move's target as the plan makes it (canonical: `\\?\` on
+        // Windows).
+        let target = two.canonicalize().unwrap().join("001.jpg");
+        v.tx.send(Event::Moved(crate::operations::MoveReport {
+            moved: vec![(source.clone(), target)],
+            ..Default::default()
+        }))
+        .unwrap();
+        v.poll(&ctx);
+        assert!(v
+            .lib
+            .photos
+            .get(&two.join("001.jpg"))
+            .is_some_and(|m| m.favorite));
+        assert!(v.lib.photos.get(&source).is_none());
     }
     #[test]
     fn the_back_button_counts_down_and_pauses() {

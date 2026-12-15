@@ -255,6 +255,28 @@ impl Photos {
         }
         self.records.remove(path)
     }
+    /// Records kept under Windows' `\\?\` form of a path (a move before
+    /// 0.1.151 gave the moved image's marks that form, which no listing has)
+    /// go to the plain path when it has no record yet. One there already is
+    /// what has been shown and changed since (marks may have followed the
+    /// file's identity), so both stay as they are. Returns how many moved.
+    pub fn plain_keys(&mut self) -> usize {
+        let movable: Vec<(PathBuf, PathBuf)> = self
+            .records
+            .keys()
+            .filter(|p| p.to_str().is_some_and(|s| s.starts_with(r"\\?\")))
+            .map(|p| (p.clone(), plain_path(p)))
+            .filter(|(_, plain)| !self.records.contains_key(plain))
+            .collect();
+        for (path, plain) in &movable {
+            // `remove` also lets go of the mark kept by identity for the old
+            // form, so the plain path's record takes it over.
+            if let Some(meta) = self.remove(path) {
+                self.insert(plain.clone(), meta);
+            }
+        }
+        movable.len()
+    }
     pub fn clear_changes(&mut self) {
         self.changed.clear();
         self.marks_dirty.clear();
@@ -1293,6 +1315,15 @@ pub fn shown_path(path: &Path) -> String {
         rest.to_string()
     } else {
         s
+    }
+}
+/// `path` without Windows' `\\?\` prefix (`\\?\UNC\` → `\\`): a moved
+/// image's path as the move recorded it (the destination made canonical)
+/// is then the one the folder's listing has.
+pub fn plain_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(s) if s.starts_with(r"\\?\") => PathBuf::from(shown_path(path)),
+        _ => path.to_path_buf(),
     }
 }
 /// Whether `path` is `root` or inside it (on Windows case-insensitive,
@@ -2992,7 +3023,55 @@ mod tests {
         assert_eq!(parts(p, end, off), vec![(p.to_owned(), false)]);
     }
     #[test]
+    fn marks_kept_under_the_verbatim_form_go_to_a_free_plain_path() {
+        let mut photos = Photos::default();
+        let fav = PhotoMeta {
+            favorite: true,
+            ..Default::default()
+        };
+        let elite = PhotoMeta {
+            elite: true,
+            ..Default::default()
+        };
+        let tracked = PhotoMeta {
+            identity: Some("id1".into()),
+            ..fav.clone()
+        };
+        photos.insert(PathBuf::from(r"\\?\D:\b\001.jpg"), tracked);
+        photos.insert(PathBuf::from(r"\\?\D:\b\002.jpg"), elite);
+        photos.insert(PathBuf::from(r"D:\b\002.jpg"), fav);
+        photos.clear_changes();
+        assert_eq!(photos.plain_keys(), 1);
+        assert!(photos[Path::new(r"D:\b\001.jpg")].favorite);
+        // The mark kept by identity lets go of the old form and is written
+        // for the plain path.
+        assert_eq!(
+            photos.removed_marks,
+            vec![(PathBuf::from(r"\\?\D:\b\001.jpg"), "id1".to_string())]
+        );
+        assert!(photos.marks_dirty.contains(Path::new(r"D:\b\001.jpg")));
+        // A record at the plain path already: both stay as they are.
+        let kept = &photos[Path::new(r"D:\b\002.jpg")];
+        assert!(kept.favorite && !kept.elite);
+        assert!(photos.contains_key(Path::new(r"\\?\D:\b\002.jpg")));
+        assert_eq!(photos.len(), 3);
+        // Saved: the verbatim rows go, the plain ones are written.
+        let changes = photos.take_changes();
+        assert!(changes[Path::new(r"\\?\D:\b\001.jpg")].is_none());
+        assert!(changes[Path::new(r"D:\b\001.jpg")].is_some());
+        assert_eq!(photos.plain_keys(), 0);
+    }
+    #[test]
     fn shown_paths_have_no_windows_verbatim_prefix() {
+        assert_eq!(
+            plain_path(Path::new(r"\\?\C:\Pics\kept\a.jpg")),
+            PathBuf::from(r"C:\Pics\kept\a.jpg")
+        );
+        assert_eq!(
+            plain_path(Path::new(r"\\?\UNC\nas\pics")),
+            PathBuf::from(r"\\nas\pics")
+        );
+        assert_eq!(plain_path(Path::new("/p/a.jpg")), PathBuf::from("/p/a.jpg"));
         assert_eq!(shown_path(Path::new(r"\\?\C:\Pics\kept")), r"C:\Pics\kept");
         assert_eq!(shown_path(Path::new(r"\\?\UNC\nas\pics")), r"\\nas\pics");
         assert_eq!(shown_path(Path::new("/home/a/kept")), "/home/a/kept");

@@ -442,9 +442,16 @@ fn in_root(files: &[PathBuf], folder: &Path, recursive: bool) -> Vec<PathBuf> {
 }
 /// Whether `path` belongs to one of `roots` (its subfolders too where
 /// chosen).
+/// Compared as Windows does (case-insensitive, without `\\?\`): a path
+/// from the move history has the prefix.
 pub fn in_roots(roots: &[(PathBuf, bool)], path: &Path) -> bool {
+    use crate::model::path_under;
     roots.iter().any(|(folder, recursive)| {
-        path.starts_with(folder) && (*recursive || path.parent() == Some(folder.as_path()))
+        path_under(path, folder)
+            && (*recursive
+                || path
+                    .parent()
+                    .is_some_and(|p| path_under(p, folder) && path_under(folder, p)))
     })
 }
 #[allow(clippy::too_many_arguments)]
