@@ -2853,6 +2853,10 @@ pub struct Viewer {
     draft_filter: Filter,
     /// Entering the grid: open the page of this image once the view is ready.
     grid_jump_to: Option<PathBuf>,
+    /// The jump shows the image also with Random / Shuffle pages (the
+    /// in-order page with it is put next in their history).
+    grid_jump_any: bool,
+    grid_jump_frames: u8,
     grid: bool,
     tag_mode: bool,
     delete_selection: crate::model::Selection,
@@ -3178,6 +3182,8 @@ impl Viewer {
             other_filter: Filter::default(),
             draft_filter: Filter::default(),
             grid_jump_to: None,
+            grid_jump_any: false,
+            grid_jump_frames: 0,
             grid: false,
             tag_mode: false,
             delete_selection: Default::default(),
@@ -5198,6 +5204,7 @@ impl Viewer {
             if self.grid {
                 self.grid_viewer = None;
                 self.grid_jump_to = Some(first.clone());
+                self.grid_jump_any = true;
             }
         }
         if added {
@@ -6622,14 +6629,34 @@ impl Viewer {
                 let ordered = self.sequential_pages();
                 match self.visible.position_of_path(&path) {
                     Some(i) => {
+                        let mut done = true;
                         if ordered {
                             self.grid_start = i / count * count;
+                        } else if self.grid_jump_any {
+                            let order = self.lib.settings.grid_page_order;
+                            self.grid_pages.sync(&self.visible, count, order);
+                            if !self.grid_pages.shows(&path) {
+                                self.grid_pages.show_with(&self.visible, count, order, i);
+                                // Kept until a page on screen has it: the page
+                                // size settling in the first frames starts the
+                                // pages over.
+                                self.grid_jump_frames += 1;
+                                done = self.grid_jump_frames > 8;
+                            }
                         }
-                        self.grid_jump_to = None;
+                        if done {
+                            self.grid_jump_to = None;
+                            self.grid_jump_any = false;
+                            self.grid_jump_frames = 0;
+                        }
                     }
                     // A folder still being read: the image may come later.
                     None if self.loading || self.pending_open.is_some() => {}
-                    None => self.grid_jump_to = None,
+                    None => {
+                        self.grid_jump_to = None;
+                        self.grid_jump_any = false;
+                        self.grid_jump_frames = 0;
+                    }
                 }
             }
         }
@@ -15764,6 +15791,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         if let Some((folder, image)) = go {
             // In the grid, the page with the image.
             self.grid_jump_to = image.clone();
+            self.grid_jump_any = true;
             self.open_request(folder, false, image);
         }
     }
@@ -19005,6 +19033,27 @@ mod tests {
         );
         v.navigate(false);
         assert_eq!(v.current.as_deref(), Some(Path::new("/p/04.jpg")));
+    }
+    #[test]
+    fn show_from_the_move_history_finds_the_image_with_random_pages() {
+        let ctx = egui::Context::default();
+        for order in [crate::model::Order::Random, crate::model::Order::Shuffle] {
+            let mut v = browsing_viewer(&ctx, 200);
+            v.grid = true;
+            v.lib.settings.grid_page_order = order;
+            v.lib.settings.thumbnail_count = 10;
+            let wanted = PathBuf::from("/p/137.jpg");
+            v.grid_jump_to = Some(wanted.clone());
+            v.grid_jump_any = true;
+            for _ in 0..3 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| v.draw_grid(ui));
+                });
+            }
+            let (page, _) = v.page_paths();
+            assert!(page.contains(&wanted), "{order:?}: {page:?}");
+            assert!(v.grid_jump_to.is_none());
+        }
     }
     #[test]
     fn images_copied_into_an_emptied_folder_show_the_first_of_the_list() {

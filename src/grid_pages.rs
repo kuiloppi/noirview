@@ -83,6 +83,48 @@ impl Pages {
             self.pages.get(self.cursor + 1).cloned().unwrap_or_default(),
         )
     }
+    /// Shows the in-order page with the image at `position` next (unless
+    /// the page on screen has it): Show in the move history, an image
+    /// brought back. Shuffle does not draw its images again this round.
+    pub fn show_with(
+        &mut self,
+        visible: &VisibleFiles,
+        count: usize,
+        order: Order,
+        position: usize,
+    ) {
+        let Some(path) = visible.path_at(position) else {
+            return;
+        };
+        self.ensure(visible, count, order);
+        if self
+            .pages
+            .get(self.cursor)
+            .is_some_and(|p| p.contains(&path))
+        {
+            return;
+        }
+        let count = count.max(1);
+        let start = position / count * count;
+        let places: Vec<usize> = (start..(start + count).min(visible.len())).collect();
+        if order == Order::Shuffle {
+            self.left.retain(|p| !places.contains(&(*p as usize)));
+        }
+        let page = places
+            .into_iter()
+            .filter_map(|p| visible.path_at(p))
+            .collect();
+        let at = (self.cursor + 1).min(self.pages.len());
+        self.pages.insert(at, page);
+        self.cursor = at;
+        self.ensure(visible, count, order);
+    }
+    /// Whether the page on screen has `path`.
+    pub fn shows(&self, path: &std::path::Path) -> bool {
+        self.pages
+            .get(self.cursor)
+            .is_some_and(|p| p.iter().any(|q| q == path))
+    }
     pub fn step(&mut self, next: bool) {
         if next {
             self.cursor += 1;
@@ -101,6 +143,33 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_page_with_a_chosen_image_is_shown_in_random_orders() {
+        let v = files(100);
+        for order in [Order::Random, Order::Shuffle] {
+            let mut p = Pages::default();
+            p.sync(&v, 10, order);
+            let (first, _) = p.current(&v, 10, order);
+            let wanted = (0..100)
+                .find(|i| !first.contains(&PathBuf::from(format!("{i}"))))
+                .unwrap();
+            p.show_with(&v, 10, order, wanted);
+            let (page, next) = p.current(&v, 10, order);
+            assert!(
+                page.contains(&PathBuf::from(format!("{wanted}"))),
+                "{order:?}"
+            );
+            assert_eq!(page.len(), 10);
+            assert!(!next.is_empty());
+            // Previous goes back to the page shown before.
+            p.step(false);
+            assert_eq!(p.current(&v, 10, order).0, first);
+            // Already on screen: nothing changes.
+            let shown = first[0].to_string_lossy().parse::<usize>().unwrap();
+            p.show_with(&v, 10, order, shown);
+            assert_eq!(p.current(&v, 10, order).0, first);
+        }
+    }
     #[test]
     fn the_page_number_keeps_counting_past_the_history() {
         let v = files(670);
