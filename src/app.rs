@@ -2634,6 +2634,9 @@ struct BackPoint {
     left: f32,
     since: Option<Instant>,
     paused: bool,
+    /// The image the Show went to: a Show from there (nothing browsed in
+    /// between) keeps this point, so Back leads to where the Shows began.
+    landed: Option<PathBuf>,
 }
 impl BackPoint {
     fn remaining(&self) -> f32 {
@@ -2975,8 +2978,8 @@ pub struct Viewer {
     memory_probe: crate::memory::Probe,
     pub machine: crate::memory::Machine,
     memory_checked: Option<Instant>,
-    /// Animated GIF frames for the big image.
-    gif_player: crate::animation::Player,
+    /// Animation frames (GIF, APNG, WebP) for the big image.
+    animation_player: crate::animation::Player,
     health_checked: Instant,
     health_logged: Instant,
     /// (page contents, started, finished: shown after / prepared in) of the
@@ -3288,7 +3291,7 @@ impl Viewer {
             memory_probe: crate::memory::Probe::new(),
             machine: Default::default(),
             memory_checked: None,
-            gif_player: crate::animation::Player::default(),
+            animation_player: crate::animation::Player::default(),
             health_checked: Instant::now(),
             health_logged: Instant::now(),
             grid_timer: None,
@@ -3825,7 +3828,39 @@ impl Viewer {
             left: self.lib.settings.back_seconds.max(1.),
             since: None,
             paused: false,
+            landed: None,
         })
+    }
+    /// Still where the last Show went, nothing browsed since: the image on
+    /// screen (in the grid, on the page on screen or on its way there).
+    fn at_show_landing(&self) -> bool {
+        let Some(image) = self.back.as_ref().and_then(|b| b.landed.as_ref()) else {
+            return false;
+        };
+        if self.current.as_ref() != Some(image) {
+            return false;
+        }
+        if !self.grid || self.move_grid.is_some() || self.grid_jump_to.is_some() {
+            return true;
+        }
+        if self.sequential_pages() {
+            let start = self.grid_start;
+            self.visible
+                .position_of_path(image)
+                .is_some_and(|i| (start..start + self.grid_count()).contains(&i))
+        } else {
+            self.grid_pages.shows(image)
+        }
+    }
+    /// A Show keeps the Back point: its countdown starts again, and it
+    /// remembers where this Show goes.
+    fn keep_back_for_show(&mut self, image: Option<PathBuf>) {
+        let seconds = self.lib.settings.back_seconds.max(1.);
+        if let Some(point) = self.back.as_mut() {
+            point.left = seconds;
+            point.since = None;
+            point.landed = image;
+        }
     }
     /// The Back button: the folder (or watched folders) left by Show or
     /// Open opens again where it was.
@@ -3921,11 +3956,15 @@ impl Viewer {
         {
             // Already in the list: the page or the image, no opening. Back
             // returns to the page (or image) left, unless it already leads
-            // to another list (that way back stays).
-            if self.lib.settings.back_button
-                && !self.back.as_ref().is_some_and(|b| !self.in_this_list(b))
-            {
-                self.back = self.back_point();
+            // to another list or the last Show went here (nothing browsed
+            // since): then Back stays as it is.
+            if self.lib.settings.back_button {
+                if !self.at_show_landing()
+                    && !self.back.as_ref().is_some_and(|b| !self.in_this_list(b))
+                {
+                    self.back = self.back_point();
+                }
+                self.keep_back_for_show(Some(path.clone()));
             }
             self.current = Some(path.clone());
             self.lib.last_image = Some(path.clone());
@@ -3937,7 +3976,14 @@ impl Viewer {
             self.changed();
             return;
         }
-        let back = self.back_point();
+        // From where the last Show went (nothing browsed since): Back still
+        // leads to where the Shows began.
+        let back = if self.at_show_landing() {
+            self.back.clone()
+        } else {
+            self.back_point()
+        };
+        let landed = image.clone().filter(|_| show);
         // In the grid, the page with the image.
         self.grid_jump_to = image.clone();
         self.grid_jump_any = true;
@@ -3955,6 +4001,7 @@ impl Viewer {
         if self.lib.settings.back_button && self.pending_open.is_some() {
             if let Some(point) = back {
                 self.back = Some(point);
+                self.keep_back_for_show(landed);
             }
         }
     }
@@ -6888,7 +6935,8 @@ impl Viewer {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 self.log_line(&format!("view {name}: {summary}"));
             }
-            // An animated GIF plays over the first frame once its frames exist.
+            // An animation (GIF, APNG, WebP) plays over the first frame once
+            // its frames exist.
             // Not during the memory emergency brake.
             let frame = if self.lib.settings.animate_gif && !self.memory_critical() {
                 let filter = if self.lib.settings.upscale == Upscale::Nearest {
@@ -6896,7 +6944,7 @@ impl Viewer {
                 } else {
                     egui::TextureOptions::LINEAR
                 };
-                let (frame, note) = self.gif_player.frame(
+                let (frame, note) = self.animation_player.frame(
                     ctx,
                     &path,
                     self.lib.settings.animation_mb,
@@ -12952,17 +13000,17 @@ impl Viewer {
                     h.check(
                         ui,
                         &mut s.animate_gif,
-                        "Play animated GIFs (single image view and the big image from the grid)",
+                        "Play animations: GIF, animated PNG and WebP (single image view and the big image from the grid)",
                     );
                     ui.add_enabled_ui(s.animate_gif, |ui| {
                         h.slider(
                             ui,
                             &mut s.animation_mb,
                             64..=8192,
-                            "Animated GIF memory limit (MB)",
+                            "Animation memory limit (MB)",
                         );
                     });
-                    h.note(ui, RichText::new("Frames are kept decoded in video memory while the GIF is shown. A larger animation shows its first frame; grid thumbnails always show the first frame.").color(MUTED));
+                    h.note(ui, RichText::new("Frames are kept decoded in video memory while the animation is shown. A larger animation shows its first frame; grid thumbnails always show the first frame. An animation that should play a set number of times stops on its last frame.").color(MUTED));
                 }
                 if h.section(ui, "Magnifier") {
                     h.check(
@@ -17804,7 +17852,7 @@ impl eframe::App for Viewer {
             self.notify(w);
         }
         self.central(ctx);
-        self.gif_player.end_frame();
+        self.animation_player.end_frame();
         self.gesture_frame(ctx);
         self.toolbar(ctx);
         self.order_chooser(ctx);
@@ -20471,12 +20519,40 @@ mod tests {
         pump(&mut v);
         assert!(v.page_paths().0.contains(&here));
         assert_ne!(v.page_paths().0, page);
+        // Another Show right after (nothing browsed): Back still leads to
+        // where the Shows began.
+        let there = one
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| v.lib.photos.get(p).is_some_and(|m| m.favorite))
+            .find(|p| !page.contains(p) && *p != here)
+            .unwrap();
+        v.history_go(one.clone(), Some(there.clone()), true);
+        assert_eq!(v.back.as_ref().unwrap().page, page);
+        assert_eq!(v.back.as_ref().unwrap().image, Some(image.clone()));
+        pump(&mut v);
+        assert!(v.page_paths().0.contains(&there));
         v.go_back();
         assert!(v.back.is_none() && v.pending_open.is_none());
         pump(&mut v);
         assert_eq!(v.folder, Some(one.clone()));
         assert_eq!(v.page_paths().0, page);
-        assert_eq!(v.current, Some(image));
+        assert_eq!(v.current, Some(image.clone()));
+        // In the image view the same; browsing between the Shows: Back leads
+        // to the image browsed to.
+        v.toggle_grid();
+        pump(&mut v);
+        v.history_go(one.clone(), Some(here.clone()), true);
+        v.history_go(one.clone(), Some(there.clone()), true);
+        assert_eq!(v.current, Some(there.clone()));
+        assert_eq!(v.back.as_ref().unwrap().image, Some(image.clone()));
+        v.navigate(true);
+        let browsed = v.current.clone().unwrap();
+        assert_ne!(browsed, there);
+        v.history_go(one.clone(), Some(here.clone()), true);
+        assert_eq!(v.back.as_ref().unwrap().image, Some(browsed));
+        assert_eq!(v.current, Some(here.clone()));
     }
     #[test]
     fn keywords_are_kept_for_the_open_folder_only_and_come_back_when_it_opens_again() {

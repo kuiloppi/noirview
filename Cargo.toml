@@ -1,6 +1,6 @@
 [package]
 name = "noirview"
-version = "0.1.153"
+version = "0.1.154"
 edition = "2021"
 rust-version = "1.89"
 description = "A quiet, GPU-rendered image viewer for Windows"
@@ -64,6 +64,7 @@ strip = true
 
 [dev-dependencies]
 jpeg-encoder = "0.7.1"
+png = "0.18"
 
 # eframe with one patch (vendor/eframe/NOIRVIEW_PATCH.md): the window's
 # surface follows the window's size before every frame (Windows).

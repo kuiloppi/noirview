@@ -449,7 +449,7 @@ pub struct Settings {
     pub hover_move: Option<bool>,
     pub hover_ms: u64,
     pub destructive_ms: u64,
-    /// Play animated GIFs in the single image view and the big image from
+    /// Play animations (GIF, APNG, WebP) in the single image view and the big image from
     /// the grid (grid thumbnails show the first frame).
     pub animate_gif: bool,
     /// Under grid images: only ♥ / ★ instead of "♥ Favorite" / "★ Elite".

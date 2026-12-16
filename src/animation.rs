@@ -1,8 +1,9 @@
-//! Animated GIF playback for the big image (the single image view and the
-//! image opened from the grid). The normal image pipeline still shows the
-//! first frame at once; a background thread decodes the frames, uploads them
-//! as textures and the player switches to them once a second frame exists.
-//! Grid thumbnails keep the first frame.
+//! Animations in the big image (the single image view and the image opened
+//! from the grid): GIF, animated PNG (APNG) and animated WebP. The normal
+//! image pipeline still shows the first frame (the still image) at once; a
+//! background thread decodes the frames, uploads them as textures and the
+//! player switches to them once a second frame exists. Grid thumbnails keep
+//! the first frame.
 use eframe::egui;
 use image::AnimationDecoder;
 use std::path::{Path, PathBuf};
@@ -21,30 +22,110 @@ pub fn frame_delay(numer: u32, denom: u32) -> Duration {
     }
 }
 
-pub fn is_gif(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+/// The formats that may hold an animation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Gif,
+    Png,
+    WebP,
 }
 
-/// Decodes the composited frames of a GIF in order, giving each with its
-/// delay to `frame` (which returns false to stop). Stops with an error before
-/// the frames would need more than `budget` bytes of RGBA.
+/// The animation format by the file's extension (`None`: no animation).
+pub fn kind(path: &Path) -> Option<Kind> {
+    let ext = path.extension()?.to_str()?;
+    [("gif", Kind::Gif), ("png", Kind::Png), ("webp", Kind::WebP)]
+        .into_iter()
+        .find(|(name, _)| ext.eq_ignore_ascii_case(name))
+        .map(|(_, kind)| kind)
+}
+
+/// What decoding the frames found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Decoded {
+    pub frames: usize,
+    /// How many times the animation plays (`None`: without end).
+    pub plays: Option<u32>,
+}
+
+/// How many times an animation plays. A GIF's loop count counts the
+/// repetitions after the first play (as browsers read it); APNG and WebP
+/// count every play.
+fn plays(count: image::metadata::LoopCount, kind: Kind) -> Option<u32> {
+    match count {
+        image::metadata::LoopCount::Infinite => None,
+        image::metadata::LoopCount::Finite(n) if kind == Kind::Gif => {
+            Some(n.get().saturating_add(1))
+        }
+        image::metadata::LoopCount::Finite(n) => Some(n.get()),
+    }
+}
+
+/// Decodes the composited frames of an animation in order, giving each with
+/// its delay to `frame` (which returns false to stop). Stops with an error
+/// before the frames would need more than `budget` bytes of RGBA. A still
+/// PNG or WebP (or one that cannot be read: its own reading reports that)
+/// gives no frames.
 pub fn decode_frames(
     path: &Path,
     budget: usize,
     cancel: &AtomicBool,
     mut frame: impl FnMut(egui::ColorImage, Duration) -> bool,
-) -> anyhow::Result<usize> {
-    let reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    let decoder = image::codecs::gif::GifDecoder::new(reader)?;
+) -> anyhow::Result<Decoded> {
+    let Some(kind) = kind(path) else {
+        return Ok(Decoded::default());
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if kind == Kind::Gif => return Err(error.into()),
+        Err(_) => return Ok(Decoded::default()),
+    };
+    let reader = std::io::BufReader::new(file);
+    match kind {
+        Kind::Gif => {
+            let decoder = image::codecs::gif::GifDecoder::new(reader)?;
+            let plays = plays(decoder.loop_count(), kind);
+            play_frames(decoder.into_frames(), plays, budget, cancel, &mut frame)
+        }
+        Kind::Png => {
+            let Ok(decoder) = image::codecs::png::PngDecoder::new(reader) else {
+                return Ok(Decoded::default());
+            };
+            if !decoder.is_apng().unwrap_or(false) {
+                return Ok(Decoded::default());
+            }
+            let decoder = decoder.apng()?;
+            let plays = plays(decoder.loop_count(), kind);
+            play_frames(decoder.into_frames(), plays, budget, cancel, &mut frame)
+        }
+        Kind::WebP => {
+            let Ok(decoder) = image::codecs::webp::WebPDecoder::new(reader) else {
+                return Ok(Decoded::default());
+            };
+            if !decoder.has_animation() {
+                return Ok(Decoded::default());
+            }
+            let plays = plays(decoder.loop_count(), kind);
+            play_frames(decoder.into_frames(), plays, budget, cancel, &mut frame)
+        }
+    }
+}
+
+fn play_frames(
+    frames: image::Frames<'_>,
+    plays: Option<u32>,
+    budget: usize,
+    cancel: &AtomicBool,
+    frame: &mut impl FnMut(egui::ColorImage, Duration) -> bool,
+) -> anyhow::Result<Decoded> {
     let mut bytes = 0usize;
     let mut count = 0;
-    for next in decoder.into_frames() {
+    for next in frames {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let next = next?;
+        let next = next.map_err(|error| {
+            anyhow::anyhow!("the animation could not be decoded ({error}); showing the first frame")
+        })?;
         let (numer, denom) = next.delay().numer_denom_ms();
         let buffer = next.into_buffer();
         let size = [buffer.width() as usize, buffer.height() as usize];
@@ -60,12 +141,15 @@ pub fn decode_frames(
             break;
         }
     }
-    Ok(count)
+    Ok(Decoded {
+        frames: count,
+        plays,
+    })
 }
 
 enum Message {
     Frame(egui::TextureHandle, Duration),
-    Done,
+    Done(Option<u32>),
     Stopped(String),
 }
 
@@ -78,6 +162,9 @@ struct Playback {
     complete: bool,
     /// Decoding stopped (too large or an error): the first frame stays.
     stopped: bool,
+    /// How many times it plays (`None`: without end), and has played.
+    plays: Option<u32>,
+    played: u32,
     index: usize,
     due: Option<Instant>,
 }
@@ -92,7 +179,10 @@ impl Playback {
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 Message::Frame(texture, delay) => self.frames.push((texture, delay)),
-                Message::Done => self.complete = true,
+                Message::Done(plays) => {
+                    self.complete = true;
+                    self.plays = plays;
+                }
                 Message::Stopped(error) => {
                     self.stopped = true;
                     self.frames.clear();
@@ -105,7 +195,7 @@ impl Playback {
     /// Moves to the frame due at `now`. Returns the time until the next
     /// frame, or `None` while there is nothing to animate.
     fn advance(&mut self, now: Instant) -> Option<Duration> {
-        if self.stopped || self.frames.len() < 2 {
+        if self.stopped || self.frames.len() < 2 || self.plays.is_some_and(|n| self.played >= n) {
             return None;
         }
         let due = self.due.get_or_insert(now + self.frames[0].1);
@@ -119,6 +209,12 @@ impl Playback {
             if next < self.frames.len() {
                 self.index = next;
             } else if self.complete {
+                self.played += 1;
+                if self.plays.is_some_and(|n| self.played >= n) {
+                    // Played as many times as the file says: the last frame
+                    // stays (as in browsers).
+                    return None;
+                }
                 self.index = 0;
             } else {
                 // Waiting for the next frame: the decoder wakes the UI when
@@ -141,9 +237,9 @@ pub struct Player {
 }
 impl Player {
     /// The frame to show now for `path`, or `None` when the normal (first
-    /// frame) texture should be shown: not a GIF, a single frame, still
-    /// waiting for the second frame, or decoding stopped. The returned note
-    /// explains a stop once.
+    /// frame) texture should be shown: not an animation, a single frame,
+    /// still waiting for the second frame, or decoding stopped. The returned
+    /// note explains a stop once.
     pub fn frame(
         &mut self,
         ctx: &egui::Context,
@@ -153,7 +249,7 @@ impl Player {
         now: Instant,
     ) -> (Option<egui::TextureId>, Option<String>) {
         self.used = true;
-        if !is_gif(path) {
+        if kind(path).is_none() {
             self.playing = None;
             return (None, None);
         }
@@ -185,7 +281,7 @@ fn start(
     let cancel = Arc::new(AtomicBool::new(false));
     let (thread_ctx, thread_path, thread_cancel) = (ctx.clone(), path.to_owned(), cancel.clone());
     let _ = std::thread::Builder::new()
-        .name("gif frames".into())
+        .name("animation frames".into())
         .spawn(move || {
             let name = thread_path.to_string_lossy().into_owned();
             let mut index = 0;
@@ -199,7 +295,7 @@ fn start(
                 tx.send(Message::Frame(texture, delay)).is_ok()
             });
             let _ = tx.send(match result {
-                Ok(_) => Message::Done,
+                Ok(decoded) => Message::Done(decoded.plays),
                 Err(error) => Message::Stopped(format!("{error:#}")),
             });
             thread_ctx.request_repaint();
@@ -211,6 +307,8 @@ fn start(
         cancel,
         complete: false,
         stopped: false,
+        plays: None,
+        played: 0,
         index: 0,
         due: None,
     }
@@ -222,11 +320,18 @@ mod tests {
     use image::{codecs::gif::GifEncoder, Delay, Frame, Rgba, RgbaImage};
 
     fn write_gif(path: &Path, frames: &[(u8, u32)], size: u32) {
+        write_gif_repeat(path, frames, size, image::codecs::gif::Repeat::Infinite);
+    }
+
+    fn write_gif_repeat(
+        path: &Path,
+        frames: &[(u8, u32)],
+        size: u32,
+        repeat: image::codecs::gif::Repeat,
+    ) {
         let file = std::fs::File::create(path).unwrap();
         let mut encoder = GifEncoder::new(file);
-        encoder
-            .set_repeat(image::codecs::gif::Repeat::Infinite)
-            .unwrap();
+        encoder.set_repeat(repeat).unwrap();
         for (gray, ms) in frames {
             let buffer = RgbaImage::from_pixel(size, size, Rgba([*gray, *gray, *gray, 255]));
             encoder
@@ -240,6 +345,136 @@ mod tests {
         }
     }
 
+    fn write_apng(path: &Path, frames: &[(u8, u16)], size: u32, plays: u32) {
+        let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut encoder = png::Encoder::new(file, size, size);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_animated(frames.len() as u32, plays).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for (gray, ms) in frames {
+            writer.set_frame_delay(*ms, 1000).unwrap();
+            let buffer = RgbaImage::from_pixel(size, size, Rgba([*gray, *gray, *gray, 255]));
+            writer.write_image_data(buffer.as_raw()).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    /// An animated WebP: each frame a lossless still WebP's `VP8L` chunk in
+    /// an `ANMF` chunk.
+    fn write_webp(path: &Path, frames: &[(u8, u32)], size: u32, loops: u16) {
+        fn chunk(name: &[u8], data: &[u8]) -> Vec<u8> {
+            let mut out = name.to_vec();
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend(data);
+            if data.len() % 2 == 1 {
+                out.push(0);
+            }
+            out
+        }
+        let u24 = |v: u32| v.to_le_bytes()[..3].to_vec();
+        let mut body = b"WEBP".to_vec();
+        // Flags: animation and alpha.
+        let mut vp8x = vec![0x02 | 0x10, 0, 0, 0];
+        vp8x.extend(u24(size - 1));
+        vp8x.extend(u24(size - 1));
+        body.extend(chunk(b"VP8X", &vp8x));
+        let mut anim = vec![0u8; 4];
+        anim.extend(loops.to_le_bytes());
+        body.extend(chunk(b"ANIM", &anim));
+        for (gray, ms) in frames {
+            let mut still = vec![];
+            let buffer = RgbaImage::from_pixel(size, size, Rgba([*gray, *gray, *gray, 255]));
+            image::codecs::webp::WebPEncoder::new_lossless(&mut still)
+                .encode(buffer.as_raw(), size, size, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            assert_eq!(&still[12..16], b"VP8L");
+            let mut anmf = vec![];
+            for v in [0, 0, size - 1, size - 1, *ms] {
+                anmf.extend(u24(v));
+            }
+            // Flags: no blending (each frame replaces the canvas exactly).
+            anmf.push(0b10);
+            anmf.extend(&still[12..]);
+            body.extend(chunk(b"ANMF", &anmf));
+        }
+        let mut file = b"RIFF".to_vec();
+        file.extend((body.len() as u32).to_le_bytes());
+        file.extend(body);
+        std::fs::write(path, file).unwrap();
+    }
+
+    fn decode_all(path: &Path) -> (Decoded, Vec<(u8, u128)>) {
+        let mut seen = vec![];
+        let decoded = decode_frames(path, 1 << 20, &AtomicBool::new(false), |color, delay| {
+            seen.push((color.pixels[0].r(), delay.as_millis()));
+            true
+        })
+        .unwrap();
+        (decoded, seen)
+    }
+
+    #[test]
+    fn apng_and_webp_animations_decode_with_their_delays_and_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let apng = dir.path().join("a.png");
+        write_apng(&apng, &[(0, 50), (255, 120), (40, 0)], 8, 2);
+        let (decoded, seen) = decode_all(&apng);
+        assert_eq!(
+            decoded,
+            Decoded {
+                frames: 3,
+                plays: Some(2)
+            }
+        );
+        assert_eq!(seen, vec![(0, 50), (255, 120), (40, 100)]);
+        let webp = dir.path().join("a.webp");
+        write_webp(&webp, &[(10, 60), (200, 80)], 8, 0);
+        let (decoded, seen) = decode_all(&webp);
+        assert_eq!(
+            decoded,
+            Decoded {
+                frames: 2,
+                plays: None
+            }
+        );
+        assert_eq!(seen, vec![(10, 60), (200, 80)]);
+        write_webp(&webp, &[(10, 60), (200, 80)], 8, 3);
+        assert_eq!(decode_all(&webp).0.plays, Some(3));
+        // A GIF's loop count is the repetitions after the first play.
+        let gif = dir.path().join("a.gif");
+        write_gif_repeat(
+            &gif,
+            &[(0, 40), (255, 40)],
+            8,
+            image::codecs::gif::Repeat::Finite(2),
+        );
+        assert_eq!(
+            decode_all(&gif).0,
+            Decoded {
+                frames: 2,
+                plays: Some(3)
+            }
+        );
+        // Still images, or none at all: nothing to play, no error.
+        let still = RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 255]));
+        for name in ["still.png", "still.webp"] {
+            let path = dir.path().join(name);
+            still.save(&path).unwrap();
+            assert_eq!(decode_all(&path), (Decoded::default(), vec![]));
+        }
+        for name in ["none.png", "none.webp", "a.jpg"] {
+            assert_eq!(decode_all(&dir.path().join(name)).0, Decoded::default());
+        }
+        assert!(decode_frames(
+            &dir.path().join("none.gif"),
+            1 << 20,
+            &AtomicBool::new(false),
+            |_, _| true
+        )
+        .is_err());
+    }
+
     #[test]
     fn short_delays_play_like_in_browsers() {
         assert_eq!(frame_delay(0, 1), Duration::from_millis(100));
@@ -247,7 +482,11 @@ mod tests {
         assert_eq!(frame_delay(20, 1), Duration::from_millis(20));
         assert_eq!(frame_delay(70, 1), Duration::from_millis(70));
         assert_eq!(frame_delay(5, 0), Duration::from_millis(100));
-        assert!(is_gif(Path::new("a/B.GIF")) && !is_gif(Path::new("a.png")));
+        assert_eq!(kind(Path::new("a/B.GIF")), Some(Kind::Gif));
+        assert_eq!(kind(Path::new("a.png")), Some(Kind::Png));
+        assert_eq!(kind(Path::new("a.WebP")), Some(Kind::WebP));
+        assert_eq!(kind(Path::new("a.jpg")), None);
+        assert_eq!(kind(Path::new("gif")), None);
     }
 
     #[test]
@@ -262,7 +501,13 @@ mod tests {
             true
         })
         .unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(
+            n,
+            Decoded {
+                frames: 3,
+                plays: None
+            }
+        );
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0], (0, 50));
         assert_eq!(seen[1].1, 120);
@@ -299,6 +544,8 @@ mod tests {
             cancel: Arc::default(),
             complete,
             stopped: false,
+            plays: None,
+            played: 0,
             index: 0,
             due: None,
         }
@@ -339,6 +586,19 @@ mod tests {
         stopped.stopped = true;
         assert_eq!(stopped.advance(t0), None);
         assert_eq!(stopped.texture(), None);
+        // Played as many times as the file says: the last frame stays.
+        let mut twice = playback(&ctx, &[100, 100], true);
+        twice.plays = Some(2);
+        twice.advance(t0);
+        twice.advance(ms(250));
+        assert_eq!(twice.index, 0);
+        assert!(twice.advance(ms(350)).is_some());
+        assert_eq!(twice.index, 1);
+        assert_eq!(twice.advance(ms(400)), None);
+        assert_eq!(twice.index, 1);
+        assert_eq!(twice.advance(ms(5000)), None);
+        assert_eq!(twice.index, 1);
+        assert!(twice.texture().is_some());
     }
 
     #[test]
@@ -364,10 +624,36 @@ mod tests {
         }
         // A still image clears it; so does a frame where nothing asked.
         assert_eq!(
-            player.frame(&ctx, Path::new("b.png"), 64, filter, now).0,
+            player.frame(&ctx, Path::new("b.jpg"), 64, filter, now).0,
             None
         );
         assert!(player.playing.is_none());
+        // A PNG that is not animated: the normal image, no note.
+        let still = dir.path().join("still.png");
+        RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 255]))
+            .save(&still)
+            .unwrap();
+        for _ in 0..50 {
+            assert_eq!(
+                player.frame(&ctx, &still, 64, filter, Instant::now()),
+                (None, None)
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // An animated WebP plays.
+        let webp = dir.path().join("a.webp");
+        write_webp(&webp, &[(0, 40), (255, 40), (90, 40)], 8, 0);
+        let mut shown = std::collections::HashSet::new();
+        let mut now = Instant::now();
+        while shown.len() < 3 {
+            assert!(Instant::now() < end, "WebP frames never arrived");
+            if let (Some(id), _) = player.frame(&ctx, &webp, 64, filter, now) {
+                shown.insert(id);
+            }
+            player.end_frame();
+            now += Duration::from_millis(20);
+            std::thread::yield_now();
+        }
         player.frame(&ctx, &path, 64, filter, now);
         player.end_frame();
         assert!(player.playing.is_some());
