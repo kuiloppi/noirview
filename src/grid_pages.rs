@@ -146,6 +146,18 @@ impl Pages {
         let new = places(&page);
         if order == Order::Shuffle {
             self.left.retain(|p| !new.contains(p));
+            // The prepared next page (the last one, never on screen) was
+            // drawn before: its images go back to come next, without those
+            // of the chosen page, so no page repeats them in this round.
+            if self.pages.len() > self.cursor + 1 {
+                if let Some(prepared) = self.pages.pop() {
+                    for p in places(&prepared).into_iter().rev() {
+                        if !new.contains(&p) {
+                            self.left.push(p);
+                        }
+                    }
+                }
+            }
         }
         if !self.stepped && self.cursor == 0 && !self.pages.is_empty() {
             let old = std::mem::replace(&mut self.pages[0], page);
@@ -252,6 +264,59 @@ mod tests {
             let shown = first[0].to_string_lossy().parse::<usize>().unwrap();
             p.show_with(&v, 10, order, shown);
             assert_eq!(p.current(&v, 10, order).0, first);
+        }
+    }
+    #[test]
+    fn shuffle_does_not_repeat_the_chosen_page_on_the_prepared_next_page() {
+        // The next page is drawn ahead (for preloading), so it was often
+        // drawn with images of the page Show then brought: they came twice
+        // in the round.
+        let v = files(100);
+        let order = Order::Shuffle;
+        for round in 0..100 {
+            // In place of the first page, and after the page shown.
+            for stepped in [false, true] {
+                let mut p = Pages::default();
+                p.sync(&v, 10, order);
+                let (first, _) = p.current(&v, 10, order);
+                if stepped {
+                    p.step(true);
+                }
+                let (before, prepared) = p.current(&v, 10, order);
+                let wanted = (0..100)
+                    .find(|i| !before.contains(&PathBuf::from(format!("{i}"))))
+                    .unwrap();
+                p.show_with(&v, 10, order, wanted);
+                let (chosen, next) = p.current(&v, 10, order);
+                assert!(chosen.contains(&PathBuf::from(format!("{wanted}"))));
+                assert_eq!(next.len(), 10);
+                assert!(
+                    next.iter().all(|q| !chosen.contains(q)),
+                    "round {round}, stepped {stepped}"
+                );
+                // What was prepared still comes next, less the chosen images.
+                let kept: Vec<&PathBuf> = prepared.iter().filter(|q| !chosen.contains(q)).collect();
+                assert_eq!(&next.iter().take(kept.len()).collect::<Vec<_>>(), &kept);
+                // The rest of the round: every image once (the page the
+                // chosen one replaced, not looked at, included).
+                let mut seen: HashSet<PathBuf> = chosen.iter().cloned().collect();
+                if stepped {
+                    seen.extend(first.iter().cloned());
+                    seen.extend(before.iter().cloned());
+                }
+                let mut count = seen.len();
+                while count < 100 {
+                    p.step(true);
+                    let (page, _) = p.current(&v, 10, order);
+                    for q in page {
+                        assert!(seen.insert(q.clone()), "{q:?} twice, round {round}");
+                        count += 1;
+                        if count == 100 {
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     #[test]
