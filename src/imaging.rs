@@ -147,6 +147,7 @@ struct Processing {
     tile: u32,
     max_side: u32,
     cache_mb: usize,
+    colour: bool,
 }
 pub struct Images {
     queue: Arc<WorkQueue>,
@@ -535,6 +536,8 @@ impl Images {
         self.proxy_cache.seal();
     }
     pub fn configure(&mut self, s: &Settings, max_side: u32) {
+        self.disk_cache.set_colour_managed(s.colour_manage);
+        self.proxy_cache.set_colour_managed(s.colour_manage);
         self.disk_cache.configure(s.thumbnail_cache_mb);
         self.proxy_cache
             .configure(if s.loading_mode == crate::model::LoadingMode::Aggressive {
@@ -556,6 +559,7 @@ impl Images {
             tile: s.tile_size,
             max_side: max_side.min(8192),
             cache_mb: s.cache_mb,
+            colour: s.colour_manage,
         };
         if self.processing.as_ref() != Some(&processing) {
             if self.processing.is_some() {
@@ -1140,7 +1144,7 @@ fn decode_image(
     ensure!(!r.cancelled.load(Ordering::Relaxed), "cancelled");
     let reserve = |bytes| queue.is_none_or(|q| q.reserve_output(r, bytes));
     if r.key.preview {
-        match crate::jpeg_preview::decode(&r.key.path, reserve) {
+        match crate::jpeg_preview::decode(&r.key.path, r.settings.colour_manage, reserve) {
             Ok((pixels, dimensions)) => return Ok((pixels, dimensions, None).into()),
             Err(error) if error.is::<PrefetchDeferred>() => return Err(error),
             Err(_) => {}
@@ -1149,6 +1153,7 @@ fn decode_image(
             &r.key.path,
             512,
             r.settings.cache_mb,
+            r.settings.colour_manage,
             &r.cancelled,
             reserve,
         )?;
@@ -1164,6 +1169,7 @@ fn decode_image(
             &r.key.path,
             512,
             r.settings.cache_mb,
+            r.settings.colour_manage,
             &r.cancelled,
             reserve,
         ) {
@@ -1184,6 +1190,12 @@ fn decode_image(
         Some((r.settings.cache_mb.max(64) as u64 * 1024 * 1024).min(2 * 1024 * 1024 * 1024));
     reader.limits(limits.clone());
     let mut decoder = reader.into_decoder()?;
+    // The embedded colour profile, read before the pixels.
+    let icc = if r.settings.colour_manage {
+        decoder.icc_profile().ok().flatten()
+    } else {
+        None
+    };
     let (width, height) = decoder.dimensions();
     let cap = if r.key.thumb {
         512
@@ -1226,6 +1238,12 @@ fn decode_image(
     };
     if image.width() > cap || image.height() > cap {
         image = crate::resize::lanczos(image, crate::resize::fit(original, cap))?;
+    }
+    // To sRGB after the reduction (fewer pixels), before any enlargement.
+    if let Some(conversion) = icc.as_deref().and_then(crate::colour::ToSrgb::for_profile) {
+        let mut rgba = image.into_rgba8();
+        conversion.apply(&mut rgba);
+        image = DynamicImage::ImageRgba8(rgba);
     }
     if r.key.thumb {
         crate::decode_stats::add(crate::decode_stats::Phase::Resize, started);
@@ -2394,6 +2412,63 @@ mod tests {
         images.poll(&ctx, &settings, &keep);
         assert_eq!(images.textures.len(), 2);
     }
+    #[test]
+    fn images_with_an_embedded_profile_are_shown_in_srgb_in_every_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let linear = crate::colour::tests::profile(1.0, "Linear RGB");
+        let jpeg = |side: u32| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(side, side, image::Rgb([128, 128, 128]))
+                .write_to(&mut out, image::ImageFormat::Jpeg)
+                .unwrap();
+            crate::colour::tests::jpeg_with_icc(&out.into_inner(), &linear, 300)
+        };
+        let small = dir.path().join("small.jpg");
+        std::fs::write(&small, jpeg(64)).unwrap();
+        let large = dir.path().join("large.jpg");
+        std::fs::write(&large, jpeg(1400)).unwrap();
+        let no_ai = Mutex::new(None::<(PathBuf, ort::session::Session)>);
+        let centre =
+            |pixels: &RgbaImage| pixels.get_pixel(pixels.width() / 2, pixels.height() / 2)[0];
+        // Linear mid grey is about 188 in sRGB.
+        let converted = |v: u8| (182..=194).contains(&v);
+        for (path, thumb) in [
+            (&small, false),
+            (&small, true),
+            (&large, false),
+            (&large, true),
+        ] {
+            for on in [true, false] {
+                let mut r = request(path.clone());
+                r.key.thumb = thumb;
+                r.settings.colour_manage = on;
+                let (pixels, _, _) = decode(&r, &no_ai, None).unwrap();
+                let v = centre(&pixels);
+                assert_eq!(converted(v), on, "{path:?} thumb {thumb} on {on}: {v}");
+            }
+        }
+        // The JPEG thumbnail path (reduced decode) on its own.
+        let (pixels, _) =
+            crate::jpeg_scaled::decode(&large, 512, 768, true, &AtomicBool::new(false), |_| true)
+                .unwrap();
+        assert!(pixels.width() <= 512 && converted(centre(&pixels)));
+        // A PNG with the profile.
+        let png = dir.path().join("a.png");
+        {
+            let file = std::io::BufWriter::new(std::fs::File::create(&png).unwrap());
+            let mut info = png::Info::with_size(8, 8);
+            info.color_type = png::ColorType::Rgba;
+            info.bit_depth = png::BitDepth::Eight;
+            info.icc_profile = Some(linear.clone().into());
+            let encoder = png::Encoder::with_info(file, info).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[128u8, 128, 128, 255].repeat(64))
+                .unwrap();
+        }
+        let (pixels, _, _) = decode(&request(png.clone()), &no_ai, None).unwrap();
+        assert!(converted(centre(&pixels)), "{:?}", pixels.get_pixel(4, 4));
+    }
     fn request(path: PathBuf) -> Request {
         Request {
             key: Key {
@@ -2418,7 +2493,7 @@ mod tests {
         })
         .save(&path)
         .unwrap();
-        assert!(crate::jpeg_preview::decode(&path, |_| true).is_err());
+        assert!(crate::jpeg_preview::decode(&path, true, |_| true).is_err());
         let expected = image::open(&path).unwrap().into_rgba8();
         let ctx = egui::Context::default();
         let cache = Arc::new(ThumbnailCache::new(Some(cache_root.clone()), 512));
@@ -2495,7 +2570,8 @@ mod tests {
         padded.extend(&bytes[2..]);
         std::fs::write(&path, &padded).unwrap();
         assert!(
-            crate::jpeg_scaled::decode(&path, 512, 768, &AtomicBool::new(false), |_| true).is_err()
+            crate::jpeg_scaled::decode(&path, 512, 768, true, &AtomicBool::new(false), |_| true)
+                .is_err()
         );
         let (pixels, dimensions, _) = decode(&request, &Mutex::new(None), None).unwrap();
         assert_eq!(pixels, expected);

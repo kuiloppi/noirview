@@ -58,6 +58,7 @@ const SETTINGS_PAGES: &[&str] = &[
 const SETTINGS_RESET: [&[&str]; 12] = [
     &[
         "display_mode",
+        "colour_manage",
         "animate_gif",
         "animation_mb",
         "magnifier",
@@ -6948,6 +6949,7 @@ impl Viewer {
                     ctx,
                     &path,
                     self.lib.settings.animation_mb,
+                    self.lib.settings.colour_manage,
                     filter,
                     Instant::now(),
                 );
@@ -12997,6 +12999,12 @@ impl Viewer {
                         }
                     });
                     h.note(ui, "Fit shows the whole image. Fill covers the window and crops the edges, keeping the aspect ratio. Shrink only does not enlarge small images.");
+                    h.check(
+                        ui,
+                        &mut s.colour_manage,
+                        "Show images with an embedded colour profile in sRGB (colour management)",
+                    );
+                    h.note(ui, RichText::new("Photos saved in a wide colour space (Display P3 from phones, Adobe RGB) otherwise look dull or off. Images without a profile, or with an sRGB one, are shown as they are. The screen is taken to show sRGB. Thumbnails and first views are made again after a change.").color(MUTED));
                     h.check(
                         ui,
                         &mut s.animate_gif,

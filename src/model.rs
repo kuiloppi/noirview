@@ -452,6 +452,10 @@ pub struct Settings {
     /// Play animations (GIF, APNG, WebP) in the single image view and the big image from
     /// the grid (grid thumbnails show the first frame).
     pub animate_gif: bool,
+    /// An image with an embedded colour profile other than sRGB is
+    /// converted to sRGB (`colour.rs`).
+    #[serde(default = "yes")]
+    pub colour_manage: bool,
     /// Under grid images: only ♥ / ★ instead of "♥ Favorite" / "★ Elite".
     pub grid_marks_icons: bool,
     /// The green ring that fills up before a hovered control activates.
@@ -965,6 +969,7 @@ impl Default for Settings {
             hover_ms: 750,
             destructive_ms: 1500,
             animate_gif: true,
+            colour_manage: true,
             grid_marks_icons: false,
             hover_ring: true,
             animation_mb: 1024,

@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod bar_layout;
 mod clipboard;
+mod colour;
 // Catalog for large collections; the keyword cache stores its rows here.
 #[allow(dead_code)]
 mod catalog;

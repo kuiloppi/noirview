@@ -198,6 +198,7 @@ pub fn decode(
     path: &Path,
     cap: u32,
     budget_mb: usize,
+    colour: bool,
     cancelled: &AtomicBool,
     mut reserve: impl FnMut(usize) -> bool,
 ) -> Result<(RgbaImage, [u32; 2])> {
@@ -227,6 +228,9 @@ pub fn decode(
     let mut image = image.into_rgba8();
     if image.dimensions() != (requested[0], requested[1]) {
         image = resize_rgba(image, requested)?;
+    }
+    if colour {
+        crate::colour::to_srgb(crate::colour::jpeg_icc(&data).as_deref(), &mut image);
     }
     let mut image = DynamicImage::ImageRgba8(image);
     image.apply_orientation(orientation);
@@ -286,7 +290,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.JPG");
         std::fs::write(&path, bytes).unwrap();
-        decode(&path, cap, 768, &AtomicBool::new(false), |_| true).unwrap()
+        decode(&path, cap, 768, true, &AtomicBool::new(false), |_| true).unwrap()
     }
     #[test]
     fn source_without_embedded_thumbnail_scales_and_preserves_all_eight_orientations() {
@@ -296,7 +300,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let plain = dir.path().join("no-thumb.jpg");
                 std::fs::write(&plain, &bytes).unwrap();
-                assert!(crate::jpeg_preview::decode(&plain, |_| true).is_err());
+                assert!(crate::jpeg_preview::decode(&plain, true, |_| true).is_err());
                 let (actual, original) = run(&bytes, 128);
                 let mut reference = image::load_from_memory(&bytes).unwrap();
                 reference.apply_orientation(Orientation::from_exif(orientation).unwrap());
@@ -394,9 +398,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("photo.jpg");
         std::fs::write(&path, source(1, true)).unwrap();
-        let error = decode(&path, 128, 768, &AtomicBool::new(false), |_| false).unwrap_err();
+        let error = decode(&path, 128, 768, true, &AtomicBool::new(false), |_| false).unwrap_err();
         assert!(error.is::<crate::image_queue::PrefetchDeferred>());
-        let error = decode(&path, 128, 768, &AtomicBool::new(true), |_| {
+        let error = decode(&path, 128, 768, true, &AtomicBool::new(true), |_| {
             panic!("cancelled job must not reserve")
         })
         .unwrap_err();
@@ -411,13 +415,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.jpg");
         std::fs::write(&path, bytes).unwrap();
-        assert!(decode(&path, 512, 768, &AtomicBool::new(false), |_| panic!(
-            "huge header must fail before reservation"
-        ))
-        .is_err());
+        assert!(
+            decode(&path, 512, 768, true, &AtomicBool::new(false), |_| panic!(
+                "huge header must fail before reservation"
+            ))
+            .is_err()
+        );
         let bytes = source(1, true);
         std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
-        assert!(decode(&path, 128, 768, &AtomicBool::new(false), |_| true).is_err());
+        assert!(decode(&path, 128, 768, true, &AtomicBool::new(false), |_| true).is_err());
     }
     #[test]
     fn input_size_and_progressive_scratch_limits_fail_before_output_admission() {
@@ -426,23 +432,27 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(MAX_INPUT + 1).unwrap();
         drop(file);
-        assert!(decode(&path, 512, 768, &AtomicBool::new(false), |_| panic!(
-            "input limit must precede allocation"
-        ))
-        .unwrap_err()
-        .to_string()
-        .contains("input limit"));
+        assert!(
+            decode(&path, 512, 768, true, &AtomicBool::new(false), |_| panic!(
+                "input limit must precede allocation"
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("input limit")
+        );
         let mut bytes = include_bytes!("../tests/fixtures/jpeg/progressive.jpg").to_vec();
         let sof = bytes.windows(2).position(|w| w == [0xff, 0xc2]).unwrap();
         bytes[sof + 5..sof + 7].copy_from_slice(&4000u16.to_be_bytes());
         bytes[sof + 7..sof + 9].copy_from_slice(&4000u16.to_be_bytes());
         std::fs::write(&path, bytes).unwrap();
-        assert!(decode(&path, 512, 64, &AtomicBool::new(false), |_| panic!(
-            "coefficient limit must precede allocation"
-        ))
-        .unwrap_err()
-        .to_string()
-        .contains("working memory"));
+        assert!(
+            decode(&path, 512, 64, true, &AtomicBool::new(false), |_| panic!(
+                "coefficient limit must precede allocation"
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("working memory")
+        );
         let cancelled = AtomicBool::new(false);
         let mut reader = Cancellable {
             reader: Cursor::new([1, 2, 3]),
@@ -466,7 +476,7 @@ mod tests {
         for cap in caps {
             let start = Instant::now();
             let (image, original) =
-                decode(path, cap, 768, &AtomicBool::new(false), |_| true).unwrap();
+                decode(path, cap, 768, true, &AtomicBool::new(false), |_| true).unwrap();
             eprintln!(
                 "scaled JPEG cap={cap} {:?} -> {:?}: {:.3}s",
                 original,
@@ -507,7 +517,7 @@ mod bench {
         let all = std::time::Instant::now();
         for f in &files {
             let t = std::time::Instant::now();
-            let r = super::decode(f, 512, 768, &cancelled, |_| true);
+            let r = super::decode(f, 512, 768, true, &cancelled, |_| true);
             eprintln!(
                 "{:?} {:?} {:?}",
                 f.file_name().unwrap(),
@@ -565,7 +575,7 @@ mod bench {
                 let mut thumb = 0.;
                 for path in &files {
                     let t = Instant::now();
-                    super::decode(path, 512, 768, &cancelled, |_| true).unwrap();
+                    super::decode(path, 512, 768, true, &cancelled, |_| true).unwrap();
                     thumb += t.elapsed().as_secs_f64() * 1000. / files.len() as f64;
                 }
                 // The resize step alone, from the DCT-scaled size.

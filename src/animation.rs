@@ -64,10 +64,12 @@ fn plays(count: image::metadata::LoopCount, kind: Kind) -> Option<u32> {
 /// its delay to `frame` (which returns false to stop). Stops with an error
 /// before the frames would need more than `budget` bytes of RGBA. A still
 /// PNG or WebP (or one that cannot be read: its own reading reports that)
-/// gives no frames.
+/// gives no frames. With `colour`, frames with an embedded colour profile
+/// are converted to sRGB (as the still image is).
 pub fn decode_frames(
     path: &Path,
     budget: usize,
+    colour: bool,
     cancel: &AtomicBool,
     mut frame: impl FnMut(egui::ColorImage, Duration) -> bool,
 ) -> anyhow::Result<Decoded> {
@@ -84,35 +86,53 @@ pub fn decode_frames(
         Kind::Gif => {
             let decoder = image::codecs::gif::GifDecoder::new(reader)?;
             let plays = plays(decoder.loop_count(), kind);
-            play_frames(decoder.into_frames(), plays, budget, cancel, &mut frame)
+            let frames = decoder.into_frames();
+            play_frames(frames, plays, None, budget, cancel, &mut frame)
         }
         Kind::Png => {
-            let Ok(decoder) = image::codecs::png::PngDecoder::new(reader) else {
+            let Ok(mut decoder) = image::codecs::png::PngDecoder::new(reader) else {
                 return Ok(Decoded::default());
             };
             if !decoder.is_apng().unwrap_or(false) {
                 return Ok(Decoded::default());
             }
+            let conversion = conversion(colour, &mut decoder);
             let decoder = decoder.apng()?;
             let plays = plays(decoder.loop_count(), kind);
-            play_frames(decoder.into_frames(), plays, budget, cancel, &mut frame)
+            let frames = decoder.into_frames();
+            play_frames(frames, plays, conversion, budget, cancel, &mut frame)
         }
         Kind::WebP => {
-            let Ok(decoder) = image::codecs::webp::WebPDecoder::new(reader) else {
+            let Ok(mut decoder) = image::codecs::webp::WebPDecoder::new(reader) else {
                 return Ok(Decoded::default());
             };
             if !decoder.has_animation() {
                 return Ok(Decoded::default());
             }
+            let conversion = conversion(colour, &mut decoder);
             let plays = plays(decoder.loop_count(), kind);
-            play_frames(decoder.into_frames(), plays, budget, cancel, &mut frame)
+            let frames = decoder.into_frames();
+            play_frames(frames, plays, conversion, budget, cancel, &mut frame)
         }
     }
+}
+
+/// The conversion of the animation's embedded colour profile to sRGB.
+fn conversion(
+    colour: bool,
+    decoder: &mut impl image::ImageDecoder,
+) -> Option<Arc<crate::colour::ToSrgb>> {
+    if !colour {
+        return None;
+    }
+    let icc = decoder.icc_profile().ok().flatten()?;
+    crate::colour::ToSrgb::for_profile(&icc)
 }
 
 fn play_frames(
     frames: image::Frames<'_>,
     plays: Option<u32>,
+    conversion: Option<Arc<crate::colour::ToSrgb>>,
     budget: usize,
     cancel: &AtomicBool,
     frame: &mut impl FnMut(egui::ColorImage, Duration) -> bool,
@@ -127,7 +147,10 @@ fn play_frames(
             anyhow::anyhow!("the animation could not be decoded ({error}); showing the first frame")
         })?;
         let (numer, denom) = next.delay().numer_denom_ms();
-        let buffer = next.into_buffer();
+        let mut buffer = next.into_buffer();
+        if let Some(conversion) = &conversion {
+            conversion.apply(&mut buffer);
+        }
         let size = [buffer.width() as usize, buffer.height() as usize];
         bytes = bytes.saturating_add(size[0] * size[1] * 4);
         anyhow::ensure!(
@@ -245,6 +268,7 @@ impl Player {
         ctx: &egui::Context,
         path: &Path,
         budget_mb: usize,
+        colour: bool,
         filter: egui::TextureOptions,
         now: Instant,
     ) -> (Option<egui::TextureId>, Option<String>) {
@@ -254,7 +278,7 @@ impl Player {
             return (None, None);
         }
         if self.playing.as_ref().is_none_or(|p| p.path != path) {
-            self.playing = Some(start(ctx, path, budget_mb << 20, filter));
+            self.playing = Some(start(ctx, path, budget_mb << 20, colour, filter));
         }
         let playback = self.playing.as_mut().unwrap();
         let note = playback.receive();
@@ -275,6 +299,7 @@ fn start(
     ctx: &egui::Context,
     path: &Path,
     budget: usize,
+    colour: bool,
     filter: egui::TextureOptions,
 ) -> Playback {
     let (tx, rx) = mpsc::channel();
@@ -285,15 +310,21 @@ fn start(
         .spawn(move || {
             let name = thread_path.to_string_lossy().into_owned();
             let mut index = 0;
-            let result = decode_frames(&thread_path, budget, &thread_cancel, |color, delay| {
-                let texture = thread_ctx.load_texture(format!("{name}#{index}"), color, filter);
-                index += 1;
-                // Wake the UI once the second frame makes playback possible.
-                if index >= 2 {
-                    thread_ctx.request_repaint();
-                }
-                tx.send(Message::Frame(texture, delay)).is_ok()
-            });
+            let result = decode_frames(
+                &thread_path,
+                budget,
+                colour,
+                &thread_cancel,
+                |color, delay| {
+                    let texture = thread_ctx.load_texture(format!("{name}#{index}"), color, filter);
+                    index += 1;
+                    // Wake the UI once the second frame makes playback possible.
+                    if index >= 2 {
+                        thread_ctx.request_repaint();
+                    }
+                    tx.send(Message::Frame(texture, delay)).is_ok()
+                },
+            );
             let _ = tx.send(match result {
                 Ok(decoded) => Message::Done(decoded.plays),
                 Err(error) => Message::Stopped(format!("{error:#}")),
@@ -406,10 +437,16 @@ mod tests {
 
     fn decode_all(path: &Path) -> (Decoded, Vec<(u8, u128)>) {
         let mut seen = vec![];
-        let decoded = decode_frames(path, 1 << 20, &AtomicBool::new(false), |color, delay| {
-            seen.push((color.pixels[0].r(), delay.as_millis()));
-            true
-        })
+        let decoded = decode_frames(
+            path,
+            1 << 20,
+            true,
+            &AtomicBool::new(false),
+            |color, delay| {
+                seen.push((color.pixels[0].r(), delay.as_millis()));
+                true
+            },
+        )
         .unwrap();
         (decoded, seen)
     }
@@ -469,6 +506,7 @@ mod tests {
         assert!(decode_frames(
             &dir.path().join("none.gif"),
             1 << 20,
+            true,
             &AtomicBool::new(false),
             |_, _| true
         )
@@ -496,7 +534,7 @@ mod tests {
         write_gif(&path, &[(0, 50), (128, 120), (255, 0)], 16);
         let cancel = AtomicBool::new(false);
         let mut seen = vec![];
-        let n = decode_frames(&path, 1 << 20, &cancel, |color, delay| {
+        let n = decode_frames(&path, 1 << 20, true, &cancel, |color, delay| {
             seen.push((color.pixels[0].r(), delay.as_millis()));
             true
         })
@@ -515,7 +553,7 @@ mod tests {
         assert_eq!(seen[2], (255, 100));
         // Two 16×16 frames fit in 2 KiB, the third does not.
         let mut count = 0;
-        let error = decode_frames(&path, 2 * 16 * 16 * 4, &cancel, |_, _| {
+        let error = decode_frames(&path, 2 * 16 * 16 * 4, true, &cancel, |_, _| {
             count += 1;
             true
         })
@@ -615,7 +653,7 @@ mod tests {
         let mut now = start;
         while shown.len() < 3 {
             assert!(Instant::now() < end, "frames never arrived");
-            if let (Some(id), _) = player.frame(&ctx, &path, 64, filter, now) {
+            if let (Some(id), _) = player.frame(&ctx, &path, 64, true, filter, now) {
                 shown.insert(id);
             }
             player.end_frame();
@@ -624,7 +662,9 @@ mod tests {
         }
         // A still image clears it; so does a frame where nothing asked.
         assert_eq!(
-            player.frame(&ctx, Path::new("b.jpg"), 64, filter, now).0,
+            player
+                .frame(&ctx, Path::new("b.jpg"), 64, true, filter, now)
+                .0,
             None
         );
         assert!(player.playing.is_none());
@@ -635,7 +675,7 @@ mod tests {
             .unwrap();
         for _ in 0..50 {
             assert_eq!(
-                player.frame(&ctx, &still, 64, filter, Instant::now()),
+                player.frame(&ctx, &still, 64, true, filter, Instant::now()),
                 (None, None)
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -647,14 +687,14 @@ mod tests {
         let mut now = Instant::now();
         while shown.len() < 3 {
             assert!(Instant::now() < end, "WebP frames never arrived");
-            if let (Some(id), _) = player.frame(&ctx, &webp, 64, filter, now) {
+            if let (Some(id), _) = player.frame(&ctx, &webp, 64, true, filter, now) {
                 shown.insert(id);
             }
             player.end_frame();
             now += Duration::from_millis(20);
             std::thread::yield_now();
         }
-        player.frame(&ctx, &path, 64, filter, now);
+        player.frame(&ctx, &path, 64, true, filter, now);
         player.end_frame();
         assert!(player.playing.is_some());
         player.end_frame();
@@ -665,7 +705,7 @@ mod tests {
         let mut note = None;
         while note.is_none() {
             assert!(Instant::now() < end, "no note");
-            let (id, n) = player.frame(&ctx, &big, 1, filter, Instant::now());
+            let (id, n) = player.frame(&ctx, &big, 1, true, filter, Instant::now());
             assert_eq!(id, None);
             note = n;
             std::thread::yield_now();

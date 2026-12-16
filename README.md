@@ -7,7 +7,7 @@ A quiet, dark image viewer for Windows 10/11 (64-bit), written in Rust with egui
 
 ## Features
 
-- **Viewing:** fit, fill or shrink-only; full-window zoom and a magnifying glass on hold; animated GIF, PNG and WebP; fullscreen with an optional image-only mode; keep the previous image on screen while the next one loads.
+- **Viewing:** fit, fill or shrink-only; full-window zoom and a magnifying glass on hold; animated GIF, PNG and WebP; colour management (embedded profiles shown in sRGB); fullscreen with an optional image-only mode; keep the previous image on screen while the next one loads.
 - **Browsing:** in order, random or shuffle (with or without history), slideshow, mouse wheel and edge strips, go to an image or page by number, a notice when every image has been shown, recently viewed images, favorite folders.
 - **Thumbnail grid:** page sizes and size buttons, page order, wrap-around pages, hover preview, a big image view that can be browsed, selection for deleting, tagging and moving.
 - **Tags:** IPTC, XMP and Windows XP keywords read and written losslessly (sidecars supported), Favorite / Elite marks, a tag palette, filters (all / any / exclude), a keyword index in SQLite.

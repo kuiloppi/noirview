@@ -12,6 +12,8 @@ const MAX_HEADER: u64 = 1024 * 1024;
 const MAX_SIDE: u32 = 1024;
 struct Embedded {
     jpeg: Vec<u8>,
+    /// The source's colour profile (the preview is in its colours).
+    icc: Option<Vec<u8>>,
     orientation: u8,
     source_orientation: u8,
     source_size: [u32; 2],
@@ -87,6 +89,7 @@ fn exif_thumbnail(data: &[u8]) -> Option<Embedded> {
     }
     Some(Embedded {
         jpeg: jpeg.into(),
+        icc: None,
         orientation: thumb.orientation.or(main.orientation).unwrap_or(1),
         source_orientation: main.orientation.unwrap_or(1),
         source_size: [0, 0],
@@ -98,9 +101,10 @@ fn scan_header(
     let mut start = [0; 2];
     reader.read_exact(&mut start)?;
     ensure!(start == [0xff, 0xd8], "Not a JPEG");
-    let mut embedded = None;
+    let mut embedded: Option<Embedded> = None;
     let mut dimensions = None;
     let mut orientation = Orientation::NoTransforms;
+    let mut icc = crate::colour::JpegIcc::default();
     for _ in 0..256 {
         ensure!(
             reader.stream_position()? < MAX_HEADER,
@@ -137,10 +141,12 @@ fn scan_header(
             "JPEG preview header limit exceeded"
         );
         let sof = matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf);
-        if marker == 0xe1 || sof {
+        if marker == 0xe1 || marker == 0xe2 || sof {
             let mut data = vec![0; length];
             reader.read_exact(&mut data)?;
-            if marker == 0xe1 {
+            if marker == 0xe2 {
+                icc.push(&data);
+            } else if marker == 0xe1 {
                 if let Some(tiff) = data.strip_prefix(b"Exif\0\0") {
                     if let Some(value) = Orientation::from_exif_chunk(tiff) {
                         orientation = value;
@@ -164,6 +170,9 @@ fn scan_header(
         dimensions.iter().all(|n| *n > 0),
         "Invalid source dimensions"
     );
+    if let Some(embedded) = &mut embedded {
+        embedded.icc = icc.profile();
+    }
     Ok((embedded, dimensions, orientation))
 }
 fn probe(reader: &mut (impl Read + Seek)) -> Result<Embedded> {
@@ -177,10 +186,17 @@ pub(crate) fn source_info(reader: &mut (impl Read + Seek)) -> Result<([u32; 2], 
     Ok((dimensions, orientation))
 }
 
-pub fn decode(path: &Path, reserve: impl FnOnce(usize) -> bool) -> Result<(RgbaImage, [u32; 2])> {
-    let embedded = probe(&mut File::open(path)?)?;
-    let mut reader =
-        image::ImageReader::with_format(Cursor::new(embedded.jpeg), image::ImageFormat::Jpeg);
+pub fn decode(
+    path: &Path,
+    colour: bool,
+    reserve: impl FnOnce(usize) -> bool,
+) -> Result<(RgbaImage, [u32; 2])> {
+    let mut embedded = probe(&mut File::open(path)?)?;
+    let icc = embedded.icc.take().filter(|_| colour);
+    let mut reader = image::ImageReader::with_format(
+        Cursor::new(std::mem::take(&mut embedded.jpeg)),
+        image::ImageFormat::Jpeg,
+    );
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(8 * 1024 * 1024);
     limits.max_image_width = Some(MAX_SIDE);
@@ -212,7 +228,9 @@ pub fn decode(path: &Path, reserve: impl FnOnce(usize) -> bool) -> Result<(RgbaI
         (0.98..=1.02).contains(&ratio),
         "Embedded preview is cropped or has a different aspect ratio"
     );
-    Ok((image.into_rgba8(), original))
+    let mut image = image.into_rgba8();
+    crate::colour::to_srgb(icc.as_deref(), &mut image);
+    Ok((image, original))
 }
 
 #[cfg(test)]
@@ -281,7 +299,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("source.jpg");
             std::fs::write(&path, file).unwrap();
-            let (pixels, original) = decode(&path, |n| {
+            let (pixels, original) = decode(&path, true, |n| {
                 assert_eq!(n, 8 * 12 * 4);
                 true
             })
@@ -333,7 +351,7 @@ mod tests {
         let path = dir.path().join("oversized.jpg");
         std::fs::write(&path, file).unwrap();
         let allocated = AtomicBool::new(false);
-        assert!(decode(&path, |_| {
+        assert!(decode(&path, true, |_| {
             allocated.store(true, Ordering::Relaxed);
             true
         })
@@ -354,7 +372,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cropped.jpg");
         std::fs::write(&path, file).unwrap();
-        assert!(decode(&path, |_| true)
+        assert!(decode(&path, true, |_| true)
             .unwrap_err()
             .to_string()
             .contains("aspect ratio"));

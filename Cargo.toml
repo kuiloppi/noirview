@@ -1,6 +1,6 @@
 [package]
 name = "noirview"
-version = "0.1.154"
+version = "0.1.155"
 edition = "2021"
 rust-version = "1.89"
 description = "A quiet, GPU-rendered image viewer for Windows"
@@ -38,6 +38,8 @@ jpeg-decoder = { version = "0.3.2", default-features = false }
 md5 = "0.8"
 fast_image_resize = "6.1.0"
 flate2 = "1"
+# Embedded colour profiles (ICC) to sRGB (`src/colour.rs`).
+qcms = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["directml"] }

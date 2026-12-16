@@ -163,6 +163,9 @@ pub struct Alert {
 const DISK_ALERT: &str = "\0disk";
 struct Core {
     root: Option<PathBuf>,
+    /// Pixels are colour-managed (`colour.rs`): part of every key, so a
+    /// change of the setting makes the images again.
+    colour: AtomicBool,
     wake: Arc<dyn Fn() + Send + Sync>,
     reader: Mutex<Option<Connection>>,
     budget: AtomicUsize,
@@ -377,6 +380,7 @@ impl ThumbnailCache {
     ) -> Self {
         let core = Arc::new(Core {
             root,
+            colour: AtomicBool::new(true),
             wake: Arc::new(wake),
             reader: Mutex::new(None),
             budget: AtomicUsize::new(budget_bytes(budget_mb)),
@@ -579,6 +583,10 @@ impl ThumbnailCache {
             tx,
             worker: worker_handle,
         }
+    }
+    /// Whether the images are colour-managed (Settings `colour_manage`).
+    pub fn set_colour_managed(&self, on: bool) {
+        self.core.colour.store(on, Ordering::Relaxed);
     }
     pub fn configure(&self, mb: usize) {
         let bytes = budget_bytes(mb);
@@ -822,6 +830,9 @@ impl ThumbnailCache {
         let mut hash = Sha256::new();
         hash.update(b"NoirView thumbnail pixels");
         hash.update([VERSION]);
+        if self.core.colour.load(Ordering::Relaxed) {
+            hash.update(b"embedded colour profiles to sRGB");
+        }
         hash.update(kind.cap().to_le_bytes());
         let path_bytes = source.as_os_str().as_encoded_bytes();
         hash.update((path_bytes.len() as u64).to_le_bytes());
@@ -1701,6 +1712,19 @@ mod tests {
             .unwrap();
         let s = cache.stats();
         assert_eq!((s.bytes, s.entries), (bytes as u64, entries as u64));
+    }
+    #[test]
+    fn keys_follow_the_colour_management_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, b"x").unwrap();
+        let cache = ThumbnailCache::new(Some(dir.path().join("cache")), 64);
+        let on = cache.token(&path, Kind::Thumbnail).unwrap().key;
+        cache.set_colour_managed(false);
+        let off = cache.token(&path, Kind::Thumbnail).unwrap().key;
+        assert_ne!(on, off);
+        cache.set_colour_managed(true);
+        assert_eq!(cache.token(&path, Kind::Thumbnail).unwrap().key, on);
     }
     #[test]
     fn entries_stay_current_when_only_the_keywords_of_their_image_are_written() {
