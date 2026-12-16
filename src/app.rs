@@ -3836,6 +3836,10 @@ impl Viewer {
         let Some(point) = self.back.take() else {
             return;
         };
+        if self.in_this_list(&point) && self.pending_open.is_none() {
+            self.back_in_place(point);
+            return;
+        }
         let image = point.image.clone();
         match (point.library.clone(), point.folder.clone()) {
             (Some(roots), _) => self.open_library(roots, image, false),
@@ -3845,6 +3849,33 @@ impl Viewer {
         if self.pending_open.is_some() {
             self.back_restore = Some(point);
         }
+    }
+    /// The Back point is in the list open now (a Show within it).
+    fn in_this_list(&self, point: &BackPoint) -> bool {
+        point.library == self.library && point.folder == self.folder
+    }
+    /// Back within the open list: the view, the image and the grid page it
+    /// left, without opening anything (the filters stay as they are).
+    fn back_in_place(&mut self, point: BackPoint) {
+        if point.grid != self.grid && self.move_grid.is_none() {
+            self.toggle_grid();
+        }
+        if let Some(image) = point
+            .image
+            .filter(|p| self.visible.position_of_path(p).is_some())
+        {
+            self.current = Some(image.clone());
+            self.lib.last_image = Some(image);
+        }
+        self.grid_jump_page = None;
+        if point.grid && !point.page.is_empty() {
+            self.grid_viewer = None;
+            self.grid_jump_to = point.page.first().cloned();
+            self.grid_jump_any = true;
+            self.grid_jump_frames = 0;
+            self.grid_jump_page = Some(point.page);
+        }
+        self.changed();
     }
     /// The Back point's view on the folder just opened: the view, filters,
     /// the Shuffle round and the grid page.
@@ -3888,7 +3919,14 @@ impl Viewer {
             .clone()
             .filter(|p| show && self.visible.position_of_path(p).is_some())
         {
-            // Already in the list: the page or the image, no opening.
+            // Already in the list: the page or the image, no opening. Back
+            // returns to the page (or image) left, unless it already leads
+            // to another list (that way back stays).
+            if self.lib.settings.back_button
+                && !self.back.as_ref().is_some_and(|b| !self.in_this_list(b))
+            {
+                self.back = self.back_point();
+            }
             self.current = Some(path.clone());
             self.lib.last_image = Some(path.clone());
             if self.grid {
@@ -3944,7 +3982,11 @@ impl Viewer {
         let total = s.back_seconds.max(1.);
         let fraction = (remaining / total).clamp(0., 1.);
         let paused = point.paused;
-        let label = point.label();
+        let label = if point.library == self.library && point.folder == self.folder {
+            "where you were in this list".to_string()
+        } else {
+            point.label()
+        };
         let size = s.back_size;
         let start = s
             .back_pos
@@ -7230,7 +7272,13 @@ impl Viewer {
                         } else if self.grid_jump_any {
                             let order = self.lib.settings.grid_page_order;
                             self.grid_pages.sync(&self.visible, count, order);
-                            if !self.grid_pages.shows(&path) {
+                            // A page shown again: that page, not just one
+                            // with its first image.
+                            let shown = match &self.grid_jump_page {
+                                Some(page) => self.grid_pages.shows_page(&self.visible, page),
+                                None => self.grid_pages.shows(&path),
+                            };
+                            if !shown {
                                 match &self.grid_jump_page {
                                     Some(page) => {
                                         self.grid_pages.show_page(&self.visible, count, order, page)
@@ -20269,10 +20317,12 @@ mod tests {
         v.filter = Filter::default();
         v.rebuild();
         pump(&mut v, &|v| !v.view_pending);
-        // Shown in the list as it is: no opening.
+        // Shown in the list as it is: no opening; Back stays in the list.
         v.history_go(moved.clone(), Some(moved.join("same.jpg")), true);
-        assert!(v.pending_open.is_none() && v.back.is_none());
+        assert!(v.pending_open.is_none());
+        assert!(v.back.as_ref().is_some_and(|b| v.in_this_list(b)));
         assert_eq!(v.current, Some(b.join("same.jpg")));
+        v.back = None;
         // The Shuffle round goes on when the list opens again.
         v.lib.settings.order = crate::model::Order::Shuffle;
         v.rebuild();
@@ -20389,6 +20439,12 @@ mod tests {
         assert_eq!(v.folder, Some(two.clone()));
         assert!(v.page_paths().0.contains(&shown));
         assert!(!v.filter.favorite);
+        // Show of another image there: no opening, and Back still leads to
+        // the first folder.
+        v.history_go(two.clone(), Some(two.join("001.jpg")), true);
+        assert!(v.pending_open.is_none());
+        assert_eq!(v.back.as_ref().unwrap().folder, Some(one.clone()));
+        pump(&mut v);
         // Back: the folder, the filter, the page and the round as they were.
         v.go_back();
         assert!(v.back.is_none());
@@ -20396,16 +20452,31 @@ mod tests {
         assert_eq!(v.folder, Some(one.clone()));
         assert!(v.grid && v.filter.favorite);
         assert_eq!(v.page_paths().0, page);
-        assert_eq!(v.current, Some(image));
+        assert_eq!(v.current, Some(image.clone()));
         for p in &seen {
             assert!(v.nav.round_seen().contains(p), "{p:?}");
         }
-        // Show of an image already in the list: no opening, no Back.
-        let here = one.join("005.jpg");
+        // Show of an image already in the list: no opening; Back returns to
+        // the page and the image left, in place.
+        let here = one
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| v.lib.photos.get(p).is_some_and(|m| m.favorite))
+            .find(|p| !page.contains(p))
+            .unwrap();
         v.history_go(one.clone(), Some(here.clone()), true);
-        assert!(v.pending_open.is_none() && v.back.is_none());
+        assert!(v.pending_open.is_none());
+        assert_eq!(v.back.as_ref().unwrap().page, page);
         pump(&mut v);
         assert!(v.page_paths().0.contains(&here));
+        assert_ne!(v.page_paths().0, page);
+        v.go_back();
+        assert!(v.back.is_none() && v.pending_open.is_none());
+        pump(&mut v);
+        assert_eq!(v.folder, Some(one.clone()));
+        assert_eq!(v.page_paths().0, page);
+        assert_eq!(v.current, Some(image));
     }
     #[test]
     fn keywords_are_kept_for_the_open_folder_only_and_come_back_when_it_opens_again() {
@@ -20474,6 +20545,98 @@ mod tests {
         v.rebuild();
         pump(&mut v, &|v| !v.view_pending);
         assert_eq!(v.visible.len(), 2);
+    }
+    #[test]
+    fn marks_stay_when_a_folder_and_the_watched_list_open_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::model::plain_path(&dir.path().canonicalize().unwrap());
+        let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
+        for f in [&a, &b, &c] {
+            std::fs::create_dir_all(f).unwrap();
+        }
+        let keyworded = include_bytes!("../tests/fixtures/iptc-keywords.jpg");
+        let (m1, m2) = (a.join("m1.jpg"), a.join("m2.jpg"));
+        std::fs::write(&m1, keyworded).unwrap();
+        std::fs::write(&m2, keyworded).unwrap();
+        std::fs::write(b.join("x.jpg"), keyworded).unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+            .save(c.join("y.jpg"))
+            .unwrap();
+        let store = Store {
+            path: base.join("data/library.json"),
+            exe_dir: base.clone(),
+        };
+        let mut lib = Library::default();
+        lib.photos.entry(m1.clone()).or_default().favorite = true;
+        lib.photos.entry(m2.clone()).or_default().elite = true;
+        for path in [&a, &b] {
+            lib.settings
+                .watched_folders
+                .push(crate::model::WatchedFolder {
+                    path: path.clone(),
+                    subfolders: false,
+                    ..Default::default()
+                });
+        }
+        store.save(&lib).unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.lib = store.load().unwrap();
+        v.store = Some(store.clone());
+        v.persist_allowed = true;
+        v.dirty = true;
+        let tx = v.tx.clone();
+        v.writer = Some(StateWriter::new(store, move |n| {
+            let _ = tx.send(Event::State(n));
+        }));
+        let pump = |v: &mut Viewer, check: &dyn Fn(&Viewer) -> bool| {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                v.poll(&ctx);
+                v.retire.pump();
+                v.begin_open();
+                v.poll_folder(&ctx);
+                v.queue_identity(&ctx);
+                v.poll_view(&ctx);
+                if let Some(writer) = &mut v.writer {
+                    let _ = writer.save(&mut v.lib);
+                }
+                if check(v) {
+                    break;
+                }
+                assert!(Instant::now() < end, "stalled");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let settled = |v: &Viewer| {
+            v.pending_open.is_none()
+                && v.last_index.is_some()
+                && !v.view_pending
+                && !v.identity_inflight
+                && !v.identity_pending
+        };
+        let marked = |v: &Viewer| {
+            v.lib.photos.get(&m1).is_some_and(|m| m.favorite)
+                && v.lib.photos.get(&m2).is_some_and(|m| m.elite)
+        };
+        v.open(a.clone());
+        pump(&mut v, &settled);
+        assert!(marked(&v), "a");
+        v.open(c.clone());
+        pump(&mut v, &settled);
+        assert!(marked(&v), "c");
+        v.open(a.clone());
+        pump(&mut v, &settled);
+        assert!(marked(&v), "a again");
+        v.open_library(v.watched_roots(None), None, false);
+        pump(&mut v, &settled);
+        assert!(marked(&v), "library");
+        assert!(v.lib.photos[&m1].tags.contains("järvi"));
+        v.filter.favorite = true;
+        v.rebuild();
+        pump(&mut v, &|v| !v.view_pending);
+        assert_eq!(v.visible.as_slice(), std::slice::from_ref(&m1));
+        v.writer.take().unwrap().shutdown();
     }
     #[test]
     fn marks_follow_a_move_to_the_path_the_folder_lists() {

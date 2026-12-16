@@ -175,6 +175,15 @@ impl Pages {
             .get(self.cursor)
             .is_some_and(|p| p.iter().any(|q| q == path))
     }
+    /// Whether the page on screen is `page` (its images still listed).
+    pub fn shows_page(&self, visible: &VisibleFiles, page: &[PathBuf]) -> bool {
+        let page: Vec<PathBuf> = page
+            .iter()
+            .filter(|p| visible.position_of_path(p).is_some())
+            .cloned()
+            .collect();
+        self.pages.get(self.cursor) == Some(&page)
+    }
     pub fn step(&mut self, next: bool) {
         self.stepped = true;
         if next {
