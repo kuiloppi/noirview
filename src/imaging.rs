@@ -181,6 +181,47 @@ pub fn proxy_root(thumbnails: &std::path::Path) -> PathBuf {
     name.push("-proxies");
     thumbnails.with_file_name(name)
 }
+/// The image at `path` as a thumbnail at each size offered
+/// (`THUMBNAIL_SIDES`), stored as the cache stores it and read back: the
+/// Settings preview. (Side, pixels, stored bytes); smaller sizes are made
+/// from the largest, as making existing thumbnails smaller does.
+pub fn thumbnail_samples(
+    path: &std::path::Path,
+    settings: &Settings,
+) -> Result<Vec<(u32, RgbaImage, usize)>> {
+    let largest = *crate::model::THUMBNAIL_SIDES.last().unwrap();
+    let request = Request {
+        key: Key {
+            path: path.into(),
+            thumb: true,
+            preview: false,
+            revision: 0,
+        },
+        settings: Settings {
+            thumbnail_side: largest,
+            ..settings.clone()
+        },
+        max_side: largest,
+        cancelled: AtomicBool::new(false),
+        unwanted: AtomicBool::new(false),
+    };
+    let no_ai = Mutex::new(None::<(PathBuf, ort::session::Session)>);
+    let (pixels, _, _) = decode(&request, &no_ai, None)?;
+    let source = DynamicImage::ImageRgba8(pixels);
+    crate::model::THUMBNAIL_SIDES
+        .into_iter()
+        .map(|side| {
+            let size = crate::resize::fit([source.width(), source.height()], side);
+            let made = if size == [source.width(), source.height()] {
+                source.to_rgba8()
+            } else {
+                crate::resize::lanczos(source.clone(), size)?.into_rgba8()
+            };
+            let (stored, bytes) = crate::thumbnail_cache::as_stored(&made)?;
+            Ok((side, stored, bytes))
+        })
+        .collect()
+}
 /// Makes and stores the grid thumbnail of one image unless the disk cache
 /// already has it (background pass and folder watcher; no window needed).
 #[cfg(test)]
@@ -258,6 +299,7 @@ pub fn generate_cached(
                     settings.proxy_min_side,
                     true,
                     true,
+                    settings.thumbnail_side(),
                 );
                 Step {
                     outcome: Outcome::Generated,
@@ -958,6 +1000,7 @@ fn store_reduced(
     min_side: u32,
     for_all: bool,
     background: bool,
+    thumbnail_side: u32,
 ) -> bool {
     let dimensions = [image.width(), image.height()];
     let reduce = |cap: u32| {
@@ -979,7 +1022,7 @@ fn store_reduced(
         }
     }
     if let Some((cache, token)) = thumbnail {
-        if let Ok(pixels) = reduce(512) {
+        if let Ok(pixels) = reduce(thumbnail_side) {
             if background {
                 cache.store_when_room(token, &pixels, dimensions, BACKGROUND_WAIT);
             } else {
@@ -1014,12 +1057,13 @@ fn harvest(
     if thumbnail.is_none() && proxy.is_none() {
         return None;
     }
-    let (min_side, for_all) = (
+    let (min_side, for_all, side) = (
         r.settings.proxy_min_side,
         r.settings.first_views_for(&r.key.path),
+        r.settings.thumbnail_side(),
     );
     Some(Box::new(move |image: &DynamicImage| {
-        store_reduced(image, thumbnail, proxy, min_side, for_all, false);
+        store_reduced(image, thumbnail, proxy, min_side, for_all, false, side);
     }))
 }
 fn decode_cached(
@@ -1167,7 +1211,7 @@ fn decode_image(
     {
         match crate::jpeg_scaled::decode(
             &r.key.path,
-            512,
+            r.settings.thumbnail_side(),
             r.settings.cache_mb,
             r.settings.colour_manage,
             &r.cancelled,
@@ -1198,7 +1242,7 @@ fn decode_image(
     };
     let (width, height) = decoder.dimensions();
     let cap = if r.key.thumb {
-        512
+        r.settings.thumbnail_side()
     } else {
         r.max_side.min(8192)
     } as u64;
@@ -1232,7 +1276,7 @@ fn decode_image(
     image.apply_orientation(orientation);
     let original = [image.width(), image.height()];
     let cap = if r.key.thumb {
-        512
+        r.settings.thumbnail_side()
     } else {
         r.max_side.min(8192)
     };
@@ -2411,6 +2455,64 @@ mod tests {
         assert_eq!(images.textures.len(), 1);
         images.poll(&ctx, &settings, &keep);
         assert_eq!(images.textures.len(), 2);
+    }
+    #[test]
+    fn thumbnails_are_made_at_the_size_set_and_earlier_ones_stay_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        image::RgbImage::from_fn(1600, 1200, |x, y| {
+            image::Rgb([(x / 7) as u8, (y / 5) as u8, 90])
+        })
+        .save(&photo)
+        .unwrap();
+        let drawing = dir.path().join("drawing.png");
+        image::RgbaImage::from_pixel(900, 300, image::Rgba([10, 200, 30, 255]))
+            .save(&drawing)
+            .unwrap();
+        let no_ai = Mutex::new(None::<(PathBuf, ort::session::Session)>);
+        for side in crate::model::THUMBNAIL_SIDES {
+            for path in [&photo, &drawing] {
+                let mut r = request(path.clone());
+                r.key.thumb = true;
+                r.settings.thumbnail_side = side;
+                let (pixels, dimensions, _) = decode(&r, &no_ai, None).unwrap();
+                assert_eq!(pixels.width().max(pixels.height()), side, "{path:?}");
+                assert!(dimensions[0] > side);
+            }
+            // The reduced JPEG decode used for grid thumbnails.
+            let (pixels, _) = crate::jpeg_scaled::decode(
+                &photo,
+                side,
+                768,
+                true,
+                &AtomicBool::new(false),
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(pixels.width(), side);
+        }
+        // Off the scale: the nearest size offered.
+        let mut s = Settings {
+            thumbnail_side: 1000,
+            ..Default::default()
+        };
+        assert_eq!(s.thumbnail_side(), 512);
+        s.thumbnail_side = 300;
+        assert_eq!(s.thumbnail_side(), 320);
+        // The background pass stores at the size set; a later size finds it
+        // (the key does not change), so thumbnails made before stay usable.
+        let cache = Arc::new(ThumbnailCache::new(Some(dir.path().join("cache")), 64));
+        s.thumbnail_side = 256;
+        generate_thumbnail(&cache, &photo, &s);
+        cache.flush();
+        let token = cache.token(&photo, Kind::Thumbnail).unwrap();
+        let (pixels, dimensions) = cache.load(&token, |_| true).unwrap().unwrap();
+        assert_eq!((pixels.width(), dimensions), (256, [1600, 1200]));
+        s.thumbnail_side = 512;
+        assert!(matches!(
+            generate_thumbnail(&cache, &photo, &s),
+            crate::pregen::Outcome::Cached
+        ));
     }
     #[test]
     fn images_with_an_embedded_profile_are_shown_in_srgb_in_every_path() {

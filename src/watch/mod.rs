@@ -700,6 +700,8 @@ pub struct Handle {
     /// Prepares first views as well as thumbnails: the folders they are made
     /// in (`Settings::first_view_scope_key`).
     pub first_views: Option<u64>,
+    /// The longer side thumbnails are made at.
+    pub thumbnail_side: u32,
     pub status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
     check_now: Arc<AtomicBool>,
@@ -713,6 +715,7 @@ impl Handle {
         let folders = setup.folders.clone();
         let pace = setup.settings.watch_pace;
         let journal = journal_wanted(&setup.settings);
+        let thumbnail_side = setup.settings.thumbnail_side();
         let first_views = setup
             .proxies
             .is_some()
@@ -738,6 +741,7 @@ impl Handle {
             pace,
             journal,
             first_views,
+            thumbnail_side,
             status,
             stop,
             check_now,

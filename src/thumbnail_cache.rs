@@ -24,9 +24,13 @@ use std::{
 pub const PROXY_SIDE: u32 = 2560;
 const VERSION: u8 = 1;
 const MAX_BLOB: usize = 6 * 1024 * 1024;
-// Opaque thumbnails are stored as JPEG (~40-80 KiB), so the byte budget, not
-// the entry count, normally decides how many fit.
-const MAX_ENTRIES: i64 = 65536;
+// Opaque thumbnails are stored as JPEG (~10-40 KiB by their size), so the
+// byte budget, not the entry count, decides how many fit: the count is only
+// a backstop, at least this many and one per `ENTRY_FLOOR` bytes of budget.
+const MAX_ENTRIES: u64 = 65536;
+/// The smallest entry the count backstop allows for (a 256 px thumbnail is
+/// about 9 KiB): it must never stop a budget from filling with bytes.
+const ENTRY_FLOOR: u64 = 4 * 1024;
 /// A budget with no practical limit (MiB); only free disk space stops writes.
 pub const UNLIMITED_MB: usize = 1 << 28;
 /// How often free disk space is checked again.
@@ -213,6 +217,48 @@ struct Core {
     refused: AtomicU64,
     /// Shares that refused an entry (until their budget or usage changes).
     refusing: Mutex<HashSet<String>>,
+    /// Thumbnails being made again at another size (`remake`).
+    remake: Mutex<Option<RemakeJob>>,
+}
+/// Thumbnails made again at another size (Settings): how far the run is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Remake {
+    pub side: u32,
+    /// Entries looked at, of about `total` (all entries when it began).
+    pub examined: u64,
+    pub total: u64,
+    /// Made smaller from their stored copy (no image file read).
+    pub shrunk: u64,
+    /// Removed, to be made again from their image (they were smaller).
+    pub removed: u64,
+    /// Bytes of the entries changed, before and after.
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    /// Stored copies that could not be read (removed: made again later).
+    pub failed: u64,
+    pub finished: bool,
+    pub stopped: bool,
+    pub error: Option<String>,
+}
+struct RemakeJob {
+    progress: Remake,
+    /// The last entry looked at (key order).
+    cursor: Vec<u8>,
+    epoch: u64,
+    stop: bool,
+}
+/// Entries the remake looks at in one turn of the writer.
+const REMAKE_BATCH: usize = 64;
+/// What one turn of the remake did.
+#[derive(Default)]
+struct RemakeTurn {
+    examined: u64,
+    last: Vec<u8>,
+    shrunk: u64,
+    removed: u64,
+    failed: u64,
+    bytes_before: u64,
+    bytes_after: u64,
 }
 impl Core {
     /// Free space on the cache's disk (checked at most every `SPACE_CHECK`).
@@ -316,6 +362,8 @@ struct Ready {
     epoch: u64,
     blob: Vec<u8>,
     dimensions: [u32; 2],
+    /// The stored image's longer side (px).
+    side: u32,
 }
 struct PendingWrite {
     token: Token,
@@ -412,6 +460,7 @@ impl ThumbnailCache {
             alerts: Mutex::new(Vec::new()),
             refused: AtomicU64::new(0),
             refusing: Mutex::new(HashSet::new()),
+            remake: Mutex::new(None),
         });
         let mut worker_handle = None;
         let tx = if core.root.is_some() {
@@ -421,6 +470,16 @@ impl ThumbnailCache {
             worker_handle = Some(std::thread::spawn(move || {
                 let mut connection = None;
                 let mut flushes = Vec::new();
+                // What is stored is counted from the start (Settings shows
+                // it and asks about thumbnails made at another size), not
+                // only after the first write.
+                if worker
+                    .root
+                    .as_ref()
+                    .is_some_and(|root| root.join(DATABASE).exists())
+                {
+                    let _ = worker.writer(&mut connection);
+                }
                 loop {
                     let command = match rx.try_recv() {
                         Ok(command) => Some(command),
@@ -429,7 +488,8 @@ impl ThumbnailCache {
                                 || !worker.claims.lock().unwrap().is_empty()
                                 || !worker.forgets.lock().unwrap().is_empty()
                                 || !worker.unknowns.lock().unwrap().is_empty()
-                                || !worker.rekeys.lock().unwrap().is_empty() =>
+                                || !worker.rekeys.lock().unwrap().is_empty()
+                                || worker.remaking() =>
                         {
                             None
                         }
@@ -570,6 +630,11 @@ impl ThumbnailCache {
                     }
                     if worker.needs_prune.swap(false, Ordering::Relaxed) {
                         let _ = worker.prune(&mut connection);
+                    }
+                    // Thumbnails at another size, a little at a time and
+                    // only while nothing new waits to be stored.
+                    if worker.remaking() && worker.pending.lock().unwrap().jobs.is_empty() {
+                        worker.remake_step(&mut connection);
                     }
                     (worker.wake)();
                 }
@@ -1010,10 +1075,88 @@ impl ThumbnailCache {
         tx.send(Command::Clear(reply)).map_err(|e| e.to_string())?;
         rx.recv().map_err(|e| e.to_string())?
     }
+    /// Makes the thumbnails stored at another longer side than `side`
+    /// fit it, in the background: larger ones are made smaller from their
+    /// stored copy (no image file is read), smaller ones (their image is
+    /// larger) are removed, to be made again from the image when next
+    /// needed. Replaces a run already going.
+    pub fn remake(&self, side: u32) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        *self.core.remake.lock().unwrap() = Some(RemakeJob {
+            progress: Remake {
+                side,
+                total: self.stats().entries,
+                ..Default::default()
+            },
+            cursor: Vec::new(),
+            epoch: self.core.epoch.load(Ordering::Relaxed),
+            stop: false,
+        });
+        let _ = tx.try_send(Command::Wake);
+    }
+    /// Stops the run (what was made stays made).
+    pub fn stop_remake(&self) {
+        if let Some(job) = self.core.remake.lock().unwrap().as_mut() {
+            job.stop = true;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(Command::Wake);
+        }
+    }
+    /// The run going or last finished, if any.
+    pub fn remake_progress(&self) -> Option<Remake> {
+        self.core
+            .remake
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|job| job.progress.clone())
+    }
+    /// Forgets a finished run's report.
+    pub fn forget_remake(&self) {
+        let mut remake = self.core.remake.lock().unwrap();
+        if remake.as_ref().is_some_and(|job| job.progress.finished) {
+            *remake = None;
+        }
+    }
     #[cfg(test)]
     pub(crate) fn flush(&self) {
         self.wait_idle(Duration::from_secs(10)).unwrap();
     }
+}
+/// A thumbnail as it is stored: encoded the same way and read back (the
+/// Settings preview of the thumbnail sizes), with its stored bytes.
+pub fn as_stored(pixels: &RgbaImage) -> Result<(RgbaImage, usize)> {
+    let blob = encode(pixels)?;
+    let format = if blob.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        image::ImageFormat::Jpeg
+    } else {
+        image::ImageFormat::Png
+    };
+    let back = image::load_from_memory_with_format(&blob, format)?.into_rgba8();
+    Ok((back, blob.len()))
+}
+/// A stored thumbnail made smaller to `side` (longer side), stored the same
+/// way; with its new longer side.
+fn shrink_blob(blob: &[u8], side: u32) -> Result<(Vec<u8>, u32)> {
+    let format = if blob.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        image::ImageFormat::Jpeg
+    } else {
+        image::ImageFormat::Png
+    };
+    let cap = Kind::Thumbnail.cap();
+    let mut reader = image::ImageReader::with_format(Cursor::new(blob), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(cap);
+    limits.max_image_height = Some(cap);
+    limits.max_alloc = Some((cap as u64 * cap as u64 * 8).max(8 << 20));
+    reader.limits(limits);
+    let image = reader.decode()?;
+    let size = crate::resize::fit([image.width(), image.height()], side);
+    let small = crate::resize::lanczos(image, size)?.into_rgba8();
+    Ok((encode(&small)?, size[0].max(size[1])))
 }
 impl Drop for ThumbnailCache {
     fn drop(&mut self) {
@@ -1108,6 +1251,199 @@ impl Core {
         }).optional().ok().flatten().filter(|(_,d)| d.iter().all(|n| *n>0))
     }
     /// Counts failed writes and keeps the newest reason.
+    fn remaking(&self) -> bool {
+        self.remake
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|job| !job.progress.finished)
+    }
+    /// One turn of `ThumbnailCache::remake`: the next entries in key order.
+    fn remake_step(&self, connection: &mut Option<Connection>) {
+        let (side, cursor) = {
+            let mut remake = self.remake.lock().unwrap();
+            let Some(job) = remake.as_mut().filter(|job| !job.progress.finished) else {
+                return;
+            };
+            if job.stop
+                || job.epoch != self.epoch.load(Ordering::Relaxed)
+                || self.budget.load(Ordering::Relaxed) == 0
+            {
+                job.progress.finished = true;
+                job.progress.stopped = true;
+                return;
+            }
+            (job.progress.side, job.cursor.clone())
+        };
+        let turn = self.remake_batch(connection, side, &cursor);
+        let mut remake = self.remake.lock().unwrap();
+        let Some(job) = remake.as_mut() else {
+            return;
+        };
+        match turn {
+            Ok(None) => job.progress.finished = true,
+            Ok(Some(turn)) => {
+                let p = &mut job.progress;
+                p.examined += turn.examined;
+                p.total = p.total.max(p.examined);
+                p.shrunk += turn.shrunk;
+                p.removed += turn.removed;
+                p.failed += turn.failed;
+                p.bytes_before += turn.bytes_before;
+                p.bytes_after += turn.bytes_after;
+                job.cursor = turn.last;
+            }
+            // Another process writing: tried again on the next turn.
+            Err(error) if busy(&error) => {}
+            Err(error) => {
+                job.progress.finished = true;
+                job.progress.error = Some(format!("{error:#}"));
+            }
+        }
+    }
+    /// The entries after `cursor`: thumbnails larger than `side` made
+    /// smaller, smaller ones whose image is larger removed. `None` when no
+    /// entries are left.
+    fn remake_batch(
+        &self,
+        connection: &mut Option<Connection>,
+        side: u32,
+        cursor: &[u8],
+    ) -> Result<Option<RemakeTurn>> {
+        let c = self.writer(connection)?;
+        let cap = Kind::Thumbnail.cap();
+        // Key, longer side made (0: before sizes were kept, at most `cap`),
+        // the image's longer side, bytes, share; other kinds skipped.
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(Vec<u8>, u32, u32, u32, u64, String)> = c
+            .prepare_cached(
+                "SELECT key, kind, side, MAX(source_width, source_height), size, pool FROM thumbnails WHERE key > ?1 ORDER BY key LIMIT ?2",
+            )?
+            .query_map(params![cursor, REMAKE_BATCH as i64], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?.clamp(0, u32::MAX as i64) as u32,
+                    r.get::<_, i64>(2)?.clamp(0, u32::MAX as i64) as u32,
+                    r.get::<_, i64>(3)?.clamp(0, u32::MAX as i64) as u32,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some(last) = rows.last().map(|row| row.0.clone()) else {
+            return Ok(None);
+        };
+        let mut turn = RemakeTurn {
+            examined: rows.len() as u64,
+            last,
+            ..Default::default()
+        };
+        let mut shrink = Vec::new();
+        let mut remove = Vec::new();
+        for (key, kind, made, image, size, pool) in rows {
+            if kind != cap {
+                continue;
+            }
+            let made = if made == 0 { cap.min(image) } else { made };
+            if made > side {
+                shrink.push((key, size, pool));
+            } else if made < side.min(image) {
+                remove.push((key, size, pool));
+            }
+        }
+        let blobs: Vec<Option<Vec<u8>>> = shrink
+            .iter()
+            .map(|(key, ..)| {
+                c.query_row(
+                    "SELECT png FROM thumbnails WHERE key=?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .collect::<rusqlite::Result<_>>()?;
+        // Decoding and resizing on a few threads (the writer waits).
+        let threads = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(1, 4);
+        let per = blobs.len().div_ceil(threads).max(1);
+        let made: Vec<Option<(Vec<u8>, u32)>> = std::thread::scope(|scope| {
+            let parts: Vec<_> = blobs
+                .chunks(per)
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|blob| {
+                                let blob = blob.as_deref()?;
+                                std::panic::catch_unwind(|| shrink_blob(blob, side))
+                                    .ok()
+                                    .and_then(Result::ok)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            parts
+                .into_iter()
+                .zip(blobs.chunks(per))
+                .flat_map(|(part, blobs)| part.join().unwrap_or_else(|_| vec![None; blobs.len()]))
+                .collect()
+        });
+        let mut usage = self.usage.lock().unwrap().clone();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut drop_entry = |key: &[u8], size: u64, pool: &str| -> Result<bool> {
+            // Unchanged since it was read (not replaced meanwhile).
+            let gone = tx.execute(
+                "DELETE FROM thumbnails WHERE key=?1 AND size=?2",
+                params![key, size as i64],
+            )? == 1;
+            if gone {
+                let entry = usage.entry(pool.to_owned()).or_default();
+                entry.0 = entry.0.saturating_sub(size);
+                entry.1 = entry.1.saturating_sub(1);
+            }
+            Ok(gone)
+        };
+        for (key, size, pool) in &remove {
+            if drop_entry(key, *size, pool)? {
+                turn.removed += 1;
+                turn.bytes_before += size;
+            }
+        }
+        let mut replaced = Vec::new();
+        for ((key, size, pool), made) in shrink.iter().zip(made) {
+            match made {
+                Some((blob, new_side)) => replaced.push((key, *size, pool, blob, new_side)),
+                None => {
+                    if drop_entry(key, *size, pool)? {
+                        turn.failed += 1;
+                    }
+                }
+            }
+        }
+        for (key, size, pool, blob, new_side) in replaced {
+            let len = blob.len() as u64;
+            if tx.execute(
+                "UPDATE thumbnails SET png=?1, size=?2, side=?3 WHERE key=?4 AND size=?5",
+                params![blob, len as i64, new_side, key, size as i64],
+            )? == 1
+            {
+                let entry = usage.entry(pool.clone()).or_default();
+                entry.0 = entry.0.saturating_sub(size) + len;
+                turn.shrunk += 1;
+                turn.bytes_before += size;
+                turn.bytes_after += len;
+            }
+        }
+        tx.commit()?;
+        let (bytes, entries) = usage
+            .values()
+            .fold((0, 0), |(b, e), (ub, ue)| (b + ub, e + ue));
+        *self.usage.lock().unwrap() = usage;
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.entries.store(entries, Ordering::Relaxed);
+        Ok(Some(turn))
+    }
     fn failed(&self, count: u64, error: &anyhow::Error) {
         self.errors.fetch_add(count, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = Some(format!("{error:#}"));
@@ -1174,6 +1510,19 @@ impl Core {
                      ALTER TABLE thumbnails ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
+            // Each entry's longer side in pixels (the thumbnail size it was
+            // made at, or its image's if smaller); 0 for entries made before,
+            // all at most 512 (`made_side`).
+            let has_side: bool = c.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='side'",
+                [],
+                |r| r.get::<_, i64>(0).map(|n| n > 0),
+            )?;
+            if !has_side {
+                c.execute_batch(
+                    "ALTER TABLE thumbnails ADD COLUMN side INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
             c.execute_batch(
                 "CREATE INDEX IF NOT EXISTS thumbnail_pool ON thumbnails(pool, used);
                  CREATE INDEX IF NOT EXISTS thumbnail_source ON thumbnails(source);",
@@ -1216,6 +1565,7 @@ impl Core {
             epoch: token.epoch,
             blob,
             dimensions: job.dimensions,
+            side: size[0].max(size[1]),
         }))
     }
     /// Stores prepared entries in one transaction. Each goes to its watched
@@ -1291,7 +1641,7 @@ impl Core {
             )?;
             used = now.max(used + 1);
             tx.execute(
-                "INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used,pool,source,kind) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used,pool,source,kind,side) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     item.key,
                     item.blob,
@@ -1301,7 +1651,8 @@ impl Core {
                     used,
                     name,
                     item.source_name,
-                    item.kind
+                    item.kind,
+                    item.side
                 ],
             )?;
             if let Some((old, size)) = previous {
@@ -1620,6 +1971,11 @@ fn delete_versions(
     }
     Ok(())
 }
+/// The most entries a budget (bytes) holds: the bytes decide, the count is a
+/// backstop (see `MAX_ENTRIES`).
+fn entry_limit(budget: usize) -> u64 {
+    MAX_ENTRIES.max(budget as u64 / ENTRY_FLOOR)
+}
 /// `trim` with the share's totals kept by the caller (no `SUM` over the
 /// table): removes its least recently used entries down to `budget`.
 fn trim_running(
@@ -1628,7 +1984,7 @@ fn trim_running(
     pool: &str,
     usage: &mut HashMap<String, (u64, u64)>,
 ) -> Result<()> {
-    let max_entries = MAX_ENTRIES.max((budget / (64 * 1024)).min(i64::MAX as usize) as i64) as u64;
+    let max_entries = entry_limit(budget);
     loop {
         let (bytes, entries) = usage.get(pool).copied().unwrap_or_default();
         if bytes <= budget as u64 && entries <= max_entries {
@@ -1659,8 +2015,7 @@ fn trim(c: &Connection, budget: usize, pool: &str) -> Result<(u64, u64)> {
         params![pool],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    // Large budgets hold more entries (first views of big folders).
-    let max_entries = MAX_ENTRIES.max((budget / (64 * 1024)).min(i64::MAX as usize) as i64);
+    let max_entries = entry_limit(budget).min(i64::MAX as u64) as i64;
     while bytes > budget.min(i64::MAX as usize) as i64 || entries > max_entries {
         let (key, size): (Vec<u8>, i64) = c.query_row(
             "SELECT key,size FROM thumbnails WHERE pool=?1 ORDER BY used,key LIMIT 1",
@@ -1712,6 +2067,181 @@ mod tests {
             .unwrap();
         let s = cache.stats();
         assert_eq!((s.bytes, s.entries), (bytes as u64, entries as u64));
+    }
+    fn noisy(width: u32, height: u32, alpha: bool) -> RgbaImage {
+        let mut seed = width * 31 + height;
+        RgbaImage::from_fn(width, height, |_, _| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let a = if alpha { (seed >> 4) as u8 } else { 255 };
+            image::Rgba([(seed >> 16) as u8, (seed >> 8) as u8, seed as u8, a])
+        })
+    }
+    fn wait_remade(cache: &ThumbnailCache) -> Remake {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let progress = cache.remake_progress().unwrap();
+            if progress.finished || Instant::now() > deadline {
+                return progress;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    fn longer_side(cache: &ThumbnailCache, path: &Path, kind: Kind) -> Option<u32> {
+        let token = cache.token(path, kind).unwrap();
+        let (pixels, _) = cache.load(&token, |_| true).unwrap()?;
+        Some(pixels.width().max(pixels.height()))
+    }
+    #[test]
+    fn what_is_stored_is_counted_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let image = source(dir.path(), "image.jpg");
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        cache.store(
+            cache.token(&image, Kind::Thumbnail).unwrap(),
+            &noisy(512, 384, false),
+            [4000, 3000],
+        );
+        cache.wait_idle(Duration::from_secs(10)).unwrap();
+        let stored = cache.stats();
+        assert_eq!(stored.entries, 1);
+        drop(cache);
+        // Opened again: counted before anything is written.
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cache.stats().entries == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.stats().bytes, stored.bytes);
+        assert_eq!(cache.stats().writes, 0);
+        // No file is made for an empty cache that is only opened.
+        let empty = dir.path().join("empty");
+        let cache = ThumbnailCache::new(Some(empty.clone()), 64);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cache.stats().entries, 0);
+        assert!(!empty.join(DATABASE).exists());
+    }
+    #[test]
+    fn thumbnails_are_made_again_at_another_size_from_their_stored_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let big = source(dir.path(), "big.jpg");
+        let clear = source(dir.path(), "clear.png");
+        let small = source(dir.path(), "small.jpg");
+        let older = source(dir.path(), "older.jpg");
+        let made_small = source(dir.path(), "made-small.jpg");
+        let token = |path: &Path, kind| cache.token(path, kind).unwrap();
+        cache.store(
+            token(&big, Kind::Thumbnail),
+            &noisy(512, 384, false),
+            [4000, 3000],
+        );
+        cache.store(
+            token(&clear, Kind::Thumbnail),
+            &noisy(512, 256, true),
+            [2048, 1024],
+        );
+        // Its image is smaller than any size: nothing to do.
+        cache.store(
+            token(&small, Kind::Thumbnail),
+            &noisy(200, 150, false),
+            [200, 150],
+        );
+        cache.store(
+            token(&older, Kind::Thumbnail),
+            &noisy(384, 512, false),
+            [3000, 4000],
+        );
+        // Made while the size was 256 px.
+        cache.store(
+            token(&made_small, Kind::Thumbnail),
+            &noisy(256, 192, false),
+            [4000, 3000],
+        );
+        // Previews are another kind: never touched.
+        cache.store(
+            token(&big, Kind::Preview),
+            &noisy(1024, 768, false),
+            [4000, 3000],
+        );
+        cache.flush();
+        // An entry from before sizes were kept (made at 512 px).
+        let key = token(&older, Kind::Thumbnail).key;
+        Connection::open(root.join(DATABASE))
+            .unwrap()
+            .execute("UPDATE thumbnails SET side=0 WHERE key=?1", params![key])
+            .unwrap();
+        let before = cache.stats().bytes;
+
+        cache.remake(256);
+        let done = wait_remade(&cache);
+        assert!(
+            done.finished && !done.stopped && done.error.is_none(),
+            "{done:?}"
+        );
+        assert_eq!(
+            (done.shrunk, done.removed, done.failed),
+            (3, 0, 0),
+            "{done:?}"
+        );
+        assert_eq!(done.examined, 6);
+        assert!(done.bytes_after < done.bytes_before / 2, "{done:?}");
+        assert_eq!(longer_side(&cache, &big, Kind::Thumbnail), Some(256));
+        assert_eq!(longer_side(&cache, &clear, Kind::Thumbnail), Some(256));
+        assert_eq!(longer_side(&cache, &older, Kind::Thumbnail), Some(256));
+        assert_eq!(longer_side(&cache, &small, Kind::Thumbnail), Some(200));
+        assert_eq!(longer_side(&cache, &made_small, Kind::Thumbnail), Some(256));
+        assert_eq!(longer_side(&cache, &big, Kind::Preview), Some(1024));
+        // Transparency stays exact PNG.
+        let (pixels, _) = cache
+            .load(&token(&clear, Kind::Thumbnail), |_| true)
+            .unwrap()
+            .unwrap();
+        assert!(pixels.pixels().any(|p| p[3] < 255));
+        totals_match(&cache, &root);
+        assert!(cache.stats().bytes < before);
+
+        // Larger again: the smaller entries of larger images go (made again
+        // from the image when needed); the small image's stays.
+        cache.remake(384);
+        let done = wait_remade(&cache);
+        assert_eq!((done.shrunk, done.removed), (0, 4), "{done:?}");
+        for path in [&big, &clear, &older, &made_small] {
+            assert!(!cache.contains(&token(path, Kind::Thumbnail)), "{path:?}");
+        }
+        assert_eq!(longer_side(&cache, &small, Kind::Thumbnail), Some(200));
+        assert_eq!(longer_side(&cache, &big, Kind::Preview), Some(1024));
+        totals_match(&cache, &root);
+
+        // Stopped: it ends at once and reports it.
+        cache.store(
+            token(&big, Kind::Thumbnail),
+            &noisy(384, 288, false),
+            [4000, 3000],
+        );
+        cache.flush();
+        let pause = pause(&cache);
+        cache.remake(256);
+        cache.stop_remake();
+        drop(pause);
+        let done = wait_remade(&cache);
+        assert!(done.finished && done.stopped, "{done:?}");
+        assert_eq!(longer_side(&cache, &big, Kind::Thumbnail), Some(384));
+        cache.forget_remake();
+        assert_eq!(cache.remake_progress(), None);
+    }
+    #[test]
+    fn the_byte_budget_not_the_entry_count_decides_what_fits() {
+        // 4 GiB of ~35 KiB thumbnails is about 120 000; the count once
+        // stopped at 65 536 (it assumed 64 KiB each).
+        let gib = 1usize << 30;
+        for (budget, average) in [(4 * gib, 35 << 10), (gib, 9 << 10), (gib / 2, 35 << 10)] {
+            assert!(entry_limit(budget) >= (budget / average) as u64, "{budget}");
+        }
+        assert_eq!(entry_limit(0), MAX_ENTRIES);
+        assert_eq!(entry_limit(usize::MAX), usize::MAX as u64 / ENTRY_FLOOR);
     }
     #[test]
     fn keys_follow_the_colour_management_setting() {

@@ -323,6 +323,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "prefetch_ahead",
         "prefetch_behind",
         "thumbnail_cache_mb",
+        "thumbnail_side",
         "cache_mb",
         "memory_use",
         "low_latency_display",
@@ -1207,6 +1208,7 @@ type PregenKey = (
     Option<PathBuf>,
     crate::model::LoadingMode,
     u64,
+    u32,
 );
 #[derive(Clone, Copy)]
 enum TagAction {
@@ -1562,8 +1564,12 @@ fn round_count(n: u64) -> String {
         n.to_string()
     }
 }
-/// Typical entry sizes before any are stored.
+/// Typical entry sizes before any are stored (thumbnails at 512 px).
 const TYPICAL_THUMBNAIL: u64 = 40 << 10;
+/// A typical thumbnail stored at `side` px (bytes go with the pixels).
+fn typical_thumbnail(side: u32) -> u64 {
+    TYPICAL_THUMBNAIL * u64::from(side) * u64::from(side) / (512 * 512)
+}
 const TYPICAL_FIRST_VIEW: u64 = 768 << 10;
 /// "45 s", "12 min 4 s", "1 h 5 min".
 fn spoken_duration(d: Duration) -> String {
@@ -2932,6 +2938,13 @@ pub struct Viewer {
     grid_start: usize,
     /// Tile area of the last drawn grid, used by the page-size rounding.
     grid_area: Option<crate::grid_layout::Area>,
+    /// The grid's image box as last drawn (points): the thumbnail size
+    /// preview in Settings draws at it.
+    grid_tile: Option<Vec2>,
+    /// Settings: the stored thumbnail sizes, made from the image on screen.
+    thumb_preview: crate::thumb_sizes::Preview,
+    /// The last run making thumbnails at another size has been taken in.
+    remake_followed: bool,
     /// What the background thumbnail pass was last started for.
     pregen_key: Option<PregenKey>,
     /// The cache sizes the pass last saw, and when they last changed.
@@ -3264,6 +3277,9 @@ impl Viewer {
             tag_selection: Default::default(),
             grid_start: 0,
             grid_area: None,
+            grid_tile: None,
+            thumb_preview: Default::default(),
+            remake_followed: true,
             pregen_key: None,
             pregen_budgets: None,
             pregen_budget_changed: None,
@@ -4750,6 +4766,11 @@ impl Viewer {
                         self.images.forget_small();
                         self.grid_timer = None;
                         self.pregen_key = None;
+                        // Made again at the size set.
+                        let side = self.lib.settings.thumbnail_side();
+                        self.lib.settings.thumbnail_sizes_made = vec![side];
+                        self.lib.settings.thumbnails_kept_at = 0;
+                        self.changed();
                         self.notify("Thumbnail cache cleared (disk and memory)");
                     }
                     Err(error) => self.notify(format!("Cannot clear thumbnail cache: {error}")),
@@ -7472,6 +7493,7 @@ impl Viewer {
         // Laid out for the page size, not the paths on a short last page, so
         // cells keep the same size on every page.
         let l = layout(count, area);
+        self.grid_tile = Some(Vec2::new(l.image_w, l.image_h));
         let cell = Vec2::new(l.image_w, l.image_h + CAPTION);
         let used = Vec2::new(
             l.columns as f32 * cell.x + (l.columns - 1) as f32 * GAP,
@@ -12585,9 +12607,20 @@ impl Viewer {
         }
     }
     fn settings_window(&mut self, ctx: &egui::Context) {
+        // Thumbnails are made at the size set from now on (also after
+        // Cancel or Reset put another size back).
+        let side = self.lib.settings.thumbnail_side();
+        if !self.lib.settings.thumbnail_sizes_made.contains(&side) {
+            self.lib.settings.thumbnail_sizes_made.push(side);
+            self.changed();
+        }
+        self.follow_remake();
         if !self.settings {
             self.settings_snapshot = None;
             self.edit_grid_settings_of(false);
+            if !self.thumb_preview.samples().is_empty() || self.thumb_preview.busy() {
+                self.thumb_preview = Default::default();
+            }
             return;
         }
         // What Cancel goes back to.
@@ -12657,6 +12690,14 @@ impl Viewer {
                     }
                 }
                 "clear_thumbnails" => self.dialog = Some(Dialog::ClearThumbnails),
+                "remake_thumbnails" => {
+                    self.images
+                        .disk_cache
+                        .remake(self.lib.settings.thumbnail_side());
+                    self.remake_followed = false;
+                }
+                "remake_stop" => self.images.disk_cache.stop_remake(),
+                "remake_forget" => self.images.disk_cache.forget_remake(),
                 "recover" => {
                     self.dialog = Some(Dialog::Recover(self.lib.settings.destination.clone()))
                 }
@@ -12980,6 +13021,7 @@ impl Viewer {
             _ => {}
         }
         let pregen_pause = self.pregen_pause();
+        let tile = self.preview_tile(ui.ctx());
         let first_views_here = self
             .visible
             .first()
@@ -14538,6 +14580,7 @@ impl Viewer {
                         self.images.disk_cache.clone(),
                         self.images.proxy_cache.clone(),
                     );
+                    let typical = typical_thumbnail(s.thumbnail_side());
                     for (i, folder) in s.watched_folders.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
                             h.path_note(ui, "", &folder.path, false, &tail, None, true);
@@ -14558,7 +14601,7 @@ impl Viewer {
                                 folder.thumbnail_mb,
                                 used,
                                 (all.bytes, all.entries),
-                                TYPICAL_THUMBNAIL,
+                                typical,
                             );
                             h.number(
                                 ui,
@@ -15056,7 +15099,7 @@ impl Viewer {
                             s.thumbnail_cache_mb,
                             general,
                             (all.bytes, all.entries),
-                            TYPICAL_THUMBNAIL,
+                            typical_thumbnail(s.thumbnail_side()),
                         );
                         if !room.is_empty() {
                             h.note(
@@ -15068,6 +15111,208 @@ impl Viewer {
                         }
                     }
                     h.note(ui, "Speeds up reopening thumbnails. Zero disables disk caching; full image detail is preserved.");
+                    ui.add_space(6.);
+                    ui.horizontal_wrapped(|ui| {
+                        h.note(ui, "Thumbnail size (longer side)");
+                        for side in crate::model::THUMBNAIL_SIDES {
+                            if h.button(
+                                ui,
+                                format!("{side} px"),
+                                s.thumbnail_side() == side,
+                                true,
+                                false,
+                            ) {
+                                s.thumbnail_side = side;
+                            }
+                        }
+                    });
+                    h.note(ui, RichText::new("Smaller thumbnails take less disk space and come from the disk a little faster, but look softer in large grid tiles. Images opened in full are not affected.").color(MUTED));
+                    let side = s.thumbnail_side();
+                    match self.current.as_deref() {
+                        None => {
+                            h.note(ui, RichText::new("Open an image to see here how its thumbnail looks at each size.").color(MUTED));
+                        }
+                        Some(path) => {
+                            let preview = &mut self.thumb_preview;
+                            preview.want(ui.ctx(), path, s);
+                            if let Some(error) = preview.error() {
+                                h.note(
+                                    ui,
+                                    RichText::new(format!("No preview of this image: {error}"))
+                                        .color(MUTED),
+                                );
+                            } else if preview.busy() {
+                                h.note(ui, RichText::new("Making the preview…").color(MUTED));
+                            } else if let Some(chosen) = preview.sample(side) {
+                                let largest = *crate::model::THUMBNAIL_SIDES.last().unwrap();
+                                let ppp = ui.ctx().pixels_per_point();
+                                let mut shown = vec![chosen];
+                                if side != largest {
+                                    shown.extend(preview.sample(largest));
+                                }
+                                // Within the width there is (never wider, or the
+                                // window would grow with it frame by frame).
+                                const SPACE: f32 = 16.;
+                                let n = shown.len() as f32;
+                                let room = Vec2::new(
+                                    ((ui.available_width() - SPACE * (n - 1.)) / n - 2.)
+                                        .floor()
+                                        .max(80.),
+                                    360.,
+                                );
+                                let mut cut = false;
+                                ui.horizontal_top(|ui| {
+                                    for (i, sample) in shown.iter().enumerate() {
+                                        if i > 0 {
+                                            ui.add_space(SPACE);
+                                        }
+                                        ui.vertical(|ui| {
+                                            // The caption wraps under its image.
+                                            ui.set_max_width(room.x);
+                                            cut |= crate::thumb_sizes::draw(ui, sample, tile, room);
+                                            let what = if sample.side == side {
+                                                "chosen"
+                                            } else {
+                                                "the largest"
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} px ({what}) · this image {}",
+                                                    sample.side,
+                                                    byte_size(sample.bytes as u64)
+                                                ))
+                                                .color(MUTED),
+                                            );
+                                        });
+                                    }
+                                });
+                                h.note(
+                                    ui,
+                                    RichText::new(format!(
+                                        "As a grid tile is drawn now: {:.0} × {:.0} points, {:.0} × {:.0} screen pixels{}.",
+                                        tile.x,
+                                        tile.y,
+                                        tile.x * ppp,
+                                        tile.y * ppp,
+                                        if cut { "; the middle of the tile is shown" } else { "" }
+                                    ))
+                                    .color(MUTED),
+                                );
+                                let sizes: Vec<String> = preview
+                                    .samples()
+                                    .iter()
+                                    .map(|sample| {
+                                        format!(
+                                            "{} px {}",
+                                            sample.side,
+                                            byte_size(sample.bytes as u64)
+                                        )
+                                    })
+                                    .collect();
+                                h.note(
+                                    ui,
+                                    RichText::new(format!(
+                                        "This image stored: {}",
+                                        sizes.join(" · ")
+                                    ))
+                                    .color(MUTED),
+                                );
+                            }
+                        }
+                    }
+                    // Thumbnails made before at other sizes.
+                    let remake = self.images.disk_cache.remake_progress();
+                    let running = remake.as_ref().is_some_and(|r| !r.finished);
+                    if let Some(r) = &remake {
+                        let changed = if r.shrunk > 0 {
+                            format!(
+                                " · {} made smaller (from {} to {})",
+                                r.shrunk,
+                                byte_size(r.bytes_before),
+                                byte_size(r.bytes_after)
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let removed = if r.removed + r.failed > 0 {
+                            format!(
+                                " · {} to be made again from their images",
+                                r.removed + r.failed
+                            )
+                        } else {
+                            String::new()
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            if running {
+                                h.note(
+                                    ui,
+                                    format!(
+                                        "Making thumbnails {} px: {} / {} looked at{changed}{removed}",
+                                        r.side, r.examined, r.total
+                                    ),
+                                );
+                                if h.button(ui, "Stop", false, true, false) {
+                                    actions.push("remake_stop");
+                                }
+                            } else {
+                                let how = if let Some(error) = &r.error {
+                                    format!("stopped by an error: {error}")
+                                } else if r.stopped {
+                                    "stopped".to_owned()
+                                } else {
+                                    "done".to_owned()
+                                };
+                                h.note(
+                                    ui,
+                                    format!(
+                                        "Thumbnails {} px: {how} · {} looked at{changed}{removed}",
+                                        r.side, r.examined
+                                    ),
+                                );
+                                if h.button(ui, "OK", false, true, false) {
+                                    actions.push("remake_forget");
+                                }
+                            }
+                        });
+                    }
+                    let others: Vec<u32> = s
+                        .thumbnail_sizes_made
+                        .iter()
+                        .copied()
+                        .filter(|&made| made != side)
+                        .collect();
+                    if !running
+                        && !others.is_empty()
+                        && s.thumbnails_kept_at != side
+                        && self.images.disk_cache.stats().entries > 0
+                    {
+                        let list: Vec<String> = others.iter().map(|o| format!("{o} px")).collect();
+                        h.note(
+                            ui,
+                            format!(
+                                "Thumbnails made before at {} keep their size unless you choose:",
+                                list.join(" and ")
+                            ),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if h.button(ui, format!("Make them {side} px now"), false, true, false)
+                            {
+                                actions.push("remake_thumbnails");
+                            }
+                            if h.button(ui, "Keep them as they are", false, true, false) {
+                                s.thumbnails_kept_at = side;
+                            }
+                        });
+                        let mut how = Vec::new();
+                        if others.iter().any(|&o| o > side) {
+                            how.push("Larger ones are made smaller from their stored copies: no image files are read, and the disk space is freed as it goes.");
+                        }
+                        if others.iter().any(|&o| o < side) {
+                            how.push("Smaller ones are removed and made again from their images when they are shown (in watched folders also in the background).");
+                        }
+                        how.push("Kept, they stay as they are, and only new thumbnails are made at the new size.");
+                        h.note(ui, RichText::new(how.join(" ")).color(MUTED));
+                    }
                     if let Some(p) = self.images.pregen_progress() {
                         h.note(
                             ui,
@@ -15796,6 +16041,56 @@ impl Viewer {
         self.images.invalidate();
         self.changed();
     }
+    /// A finished run making thumbnails at another size: they are all at
+    /// that size now (unless stopped), and thumbnails removed to be made
+    /// again from their images leave memory too.
+    fn follow_remake(&mut self) {
+        if self.remake_followed {
+            return;
+        }
+        let Some(done) = self.images.disk_cache.remake_progress() else {
+            self.remake_followed = true;
+            return;
+        };
+        if !done.finished {
+            return;
+        }
+        self.remake_followed = true;
+        if !done.stopped && done.error.is_none() {
+            self.lib.settings.thumbnail_sizes_made = vec![done.side];
+            self.lib.settings.thumbnails_kept_at = 0;
+            self.changed();
+        }
+        if done.removed > 0 || done.failed > 0 {
+            self.images.forget_small();
+        }
+        // Room freed, or thumbnails to be made again: the background pass
+        // goes over the images once more.
+        if done.removed + done.failed + done.shrunk > 0 {
+            self.pregen_key = None;
+        }
+        // The folder watcher makes removed ones again on a check of every image.
+        if done.removed + done.failed > 0 {
+            if let Some(handle) = &self.watch.handle {
+                handle.check_now();
+            }
+        }
+    }
+    /// The grid's image box (points), or as it would be on this screen.
+    fn preview_tile(&self, ctx: &egui::Context) -> Vec2 {
+        if let Some(tile) = self.grid_tile {
+            return tile;
+        }
+        let screen = ctx.screen_rect();
+        let area = crate::grid_layout::Area {
+            width: (screen.width() - 24.).max(100.),
+            height: (screen.height() - 90.).max(100.),
+            gap: 12.,
+            caption: 34.,
+        };
+        let l = crate::grid_layout::layout(self.grid_count(), area);
+        Vec2::new(l.image_w, l.image_h)
+    }
     /// Settings' Cancel: back to the settings as they were when the window
     /// opened, and close it.
     fn cancel_settings(&mut self) {
@@ -15811,6 +16106,10 @@ impl Viewer {
             let mut before = *before;
             before.profiles = std::mem::take(&mut self.lib.settings.profiles);
             before.favorite_places = std::mem::take(&mut self.lib.settings.favorite_places);
+            // What thumbnails were made at stays known.
+            before.thumbnail_sizes_made =
+                std::mem::take(&mut self.lib.settings.thumbnail_sizes_made);
+            before.thumbnails_kept_at = self.lib.settings.thumbnails_kept_at;
             // Notes moved meanwhile stay where they were put.
             before.save_note_pos = self.lib.settings.save_note_pos;
             before.close_note_pos = self.lib.settings.close_note_pos;
@@ -16820,6 +17119,7 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             s.watch_folders,
             s.thumbnail_cache_mb,
             s.watch_pace,
+            s.thumbnail_side(),
             // The background process prepares first views by these too.
             (
                 s.loading_mode,
@@ -16866,6 +17166,7 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
                 && h.pace == config.settings.watch_pace
                 && h.journal == journal
                 && h.first_views == first_view_key
+                && h.thumbnail_side == config.settings.thumbnail_side()
                 && !h.finished()
                 && self
                     .watch
@@ -17241,6 +17542,8 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             s.loading_mode,
             // A pass that already covered the folder runs again for first views.
             s.first_view_scope_key(),
+            // New thumbnails are made at the size set.
+            s.thumbnail_side(),
         );
         // A cache size change restarts the pass only where it stopped short
         // (a full cache, first views not made), once the value has settled.
@@ -18106,6 +18409,64 @@ mod tests {
         let mut viewer = Viewer::bootstrap(ctx.clone(), "test GPU".into(), None, startup);
         viewer.startup = None;
         viewer
+    }
+    #[test]
+    fn thumbnails_made_at_another_size_are_asked_about_and_made_again() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        v.images = crate::imaging::Images::new(ctx.clone(), Some(dir.path().join("cache")), 64);
+        let photo = dir.path().join("photo.jpg");
+        image::RgbImage::from_fn(1600, 1200, |x, y| {
+            image::Rgb([(x / 7) as u8, (y / 5) as u8, 90])
+        })
+        .save(&photo)
+        .unwrap();
+        let cache = v.images.disk_cache.clone();
+        crate::imaging::generate_thumbnail(&cache, &photo, &v.lib.settings);
+        cache.wait_idle(Duration::from_secs(10)).unwrap();
+        let side_of = |cache: &crate::thumbnail_cache::ThumbnailCache| {
+            let token = cache
+                .token(&photo, crate::thumbnail_cache::Kind::Thumbnail)
+                .unwrap();
+            cache
+                .load(&token, |_| true)
+                .unwrap()
+                .map(|(p, _)| p.width())
+        };
+        assert_eq!(side_of(&cache), Some(512));
+        let frame = |v: &mut Viewer| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| v.settings_window(ctx));
+        };
+        v.settings = true;
+        frame(&mut v);
+        assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![512]);
+        // A smaller size: the thumbnails made before are still 512 px.
+        v.lib.settings.thumbnail_side = 256;
+        frame(&mut v);
+        assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![512, 256]);
+        assert_eq!(side_of(&cache), Some(512));
+        // Made 256 px now (Settings' button).
+        cache.remake(256);
+        v.remake_followed = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cache.remake_progress().unwrap().finished && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        frame(&mut v);
+        assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![256]);
+        assert_eq!(side_of(&cache), Some(256));
+        // Kept at another size: no question while it is set.
+        v.lib.settings.thumbnail_side = 384;
+        v.lib.settings.thumbnails_kept_at = 384;
+        frame(&mut v);
+        assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![256, 384]);
+        // Cancel puts the size back but what was made stays known.
+        v.cancel_settings();
+        assert_eq!(v.lib.settings.thumbnail_side, 512);
+        assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![256, 384]);
+        frame(&mut v);
+        assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![256, 384, 512]);
     }
     #[test]
     fn the_grid_scrolls_on_with_in_order_pages_only() {

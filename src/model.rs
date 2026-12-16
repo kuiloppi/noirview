@@ -431,6 +431,9 @@ impl WatchedFolder {
 fn yes() -> bool {
     true
 }
+/// Stored thumbnail sizes (longer side, px) offered in Settings; the largest
+/// is `thumbnail_cache::Kind::Thumbnail`'s cap.
+pub const THUMBNAIL_SIDES: [u32; 5] = [256, 320, 384, 448, 512];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -842,6 +845,16 @@ pub struct Settings {
     pub grid_sideways_left_next: bool,
     pub show_favorites_button: bool,
     pub thumbnail_cache_mb: usize,
+    /// Longer side of stored thumbnails (px; `thumbnail_side()` keeps it to
+    /// `THUMBNAIL_SIDES`). Thumbnails made before keep theirs unless they
+    /// are made again (Settings).
+    pub thumbnail_side: u32,
+    /// The size at which the user chose to keep thumbnails made at another
+    /// size (no question while it is the size set); 0: none.
+    pub thumbnails_kept_at: u32,
+    /// Sizes stored thumbnails may have (each size set since they were all
+    /// last made at one size); Settings asks about the others.
+    pub thumbnail_sizes_made: Vec<u32>,
     /// Folder for the thumbnail cache; empty keeps it next to the user data.
     pub thumbnail_cache_dir: PathBuf,
     pub delete_size: f32,
@@ -1186,6 +1199,9 @@ impl Default for Settings {
             grid_sideways_left_next: false,
             show_favorites_button: true,
             thumbnail_cache_mb: 512,
+            thumbnail_side: 512,
+            thumbnails_kept_at: 0,
+            thumbnail_sizes_made: vec![512],
             thumbnail_cache_dir: PathBuf::new(),
             delete_size: 100.,
             delete_color: [221, 55, 76, 255],
@@ -1388,6 +1404,14 @@ pub fn path_under(path: &Path, root: &Path) -> bool {
     }
 }
 impl Settings {
+    /// Longer side of thumbnails made now (px), one of `THUMBNAIL_SIDES`.
+    pub fn thumbnail_side(&self) -> u32 {
+        let wanted = self.thumbnail_side;
+        THUMBNAIL_SIDES
+            .into_iter()
+            .min_by_key(|side| side.abs_diff(wanted))
+            .unwrap_or(512)
+    }
     /// Watched folders' own shares of the thumbnail cache (`first_views`:
     /// of the first-view cache).
     pub fn cache_pools(&self, first_views: bool) -> Vec<crate::thumbnail_cache::Pool> {
@@ -1712,6 +1736,9 @@ pub const PROFILE_EXCLUDED: &[&str] = &[
     "usn_autostart",
     "thumbnail_cache_dir",
     "thumbnail_cache_mb",
+    "thumbnail_side",
+    "thumbnails_kept_at",
+    "thumbnail_sizes_made",
     "pregenerate_thumbnails",
     "loading_mode",
     "cache_while_active",

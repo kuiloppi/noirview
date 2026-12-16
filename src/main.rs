@@ -46,6 +46,7 @@ mod state;
 mod storage;
 mod sysinfo;
 mod tags;
+mod thumb_sizes;
 mod thumbnail_cache;
 // Parts of the USN client are used on Windows only.
 #[cfg_attr(not(windows), allow(dead_code))]
