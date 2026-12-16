@@ -39,6 +39,9 @@ const JPEG_QUALITY: u8 = 90;
 const PENDING_BYTES: usize = 64 * 1024 * 1024;
 const PENDING_ENTRIES: usize = 128;
 const DATABASE: &str = "cache-v1.sqlite3";
+/// Tries of a read held off by a lock (10, 20, 30, 40 ms apart, plus the
+/// connection's own 20 ms each).
+const READ_TRIES: u32 = 5;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -472,14 +475,9 @@ impl ThumbnailCache {
                 let mut flushes = Vec::new();
                 // What is stored is counted from the start (Settings shows
                 // it and asks about thumbnails made at another size), not
-                // only after the first write.
-                if worker
-                    .root
-                    .as_ref()
-                    .is_some_and(|root| root.join(DATABASE).exists())
-                {
-                    let _ = worker.writer(&mut connection);
-                }
+                // only after the first write; read only, so reads made
+                // meanwhile are not held up.
+                worker.count_stored();
                 loop {
                     let command = match rx.try_recv() {
                         Ok(command) => Some(command),
@@ -835,13 +833,11 @@ impl ThumbnailCache {
         let sources: Vec<String> = self
             .core
             .read_with(|c| {
-                let mut statement = c
-                    .prepare("SELECT DISTINCT source FROM thumbnails WHERE pool=?1 AND source<>''")
-                    .ok()?;
-                let rows = statement
-                    .query_map(params![name], |r| r.get::<_, String>(0))
-                    .ok()?;
-                Some(rows.filter_map(|r| r.ok()).collect())
+                let mut statement = c.prepare(
+                    "SELECT DISTINCT source FROM thumbnails WHERE pool=?1 AND source<>''",
+                )?;
+                let rows = statement.query_map(params![name], |r| r.get::<_, String>(0))?;
+                Ok(Some(rows.filter_map(|r| r.ok()).collect()))
             })
             .unwrap_or_default();
         for source in sources {
@@ -864,8 +860,6 @@ impl ThumbnailCache {
                 |r| Ok([r.get::<_, u32>(0)?, r.get::<_, u32>(1)?]),
             )
             .optional()
-            .ok()
-            .flatten()
         })
     }
     /// Whether a current entry exists, without decoding it.
@@ -1204,51 +1198,90 @@ impl Core {
                 |_| Ok(()),
             )
             .optional()
-            .ok()
-            .flatten()
         })
         .is_some()
     }
-    fn read_with<T>(&self, f: impl FnOnce(&Connection) -> Option<T>) -> Option<T> {
-        let mut reader = self.reader.lock().unwrap();
-        if reader.is_none() {
-            let c = Connection::open_with_flags(
-                self.root.as_ref()?.join(DATABASE),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .ok()?;
-            c.busy_timeout(Duration::from_millis(20)).ok()?;
-            if c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
-                .ok()?
-                != VERSION as u32
-            {
-                return None;
-            }
-            *reader = Some(c);
+    /// A read-only connection to the cache of this version; `Ok(None)`
+    /// when there is none (no file yet, another version).
+    fn open_reader(&self) -> rusqlite::Result<Option<Connection>> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let path = root.join(DATABASE);
+        if !path.exists() {
+            return Ok(None);
         }
-        f(reader.as_ref()?)
+        let c = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        c.busy_timeout(Duration::from_millis(20))?;
+        let version: u32 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        Ok((version == VERSION as u32).then_some(c))
+    }
+    /// `f` on the shared read-only connection. A brief lock (another
+    /// connection opening or closing the file, its log being recovered or
+    /// checkpointed: on Windows these hold readers off) is waited out for
+    /// a moment; anything else reads as nothing stored.
+    fn read_with<T>(&self, f: impl Fn(&Connection) -> rusqlite::Result<Option<T>>) -> Option<T> {
+        let mut reader = self.reader.lock().unwrap();
+        for attempt in 0..READ_TRIES {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+            }
+            if reader.is_none() {
+                match self.open_reader() {
+                    Ok(Some(c)) => *reader = Some(c),
+                    Ok(None) => return None,
+                    Err(e) if sqlite_busy(&e) => continue,
+                    Err(_) => return None,
+                }
+            }
+            match f(reader.as_ref()?) {
+                Ok(found) => return found,
+                Err(e) if sqlite_busy(&e) => continue,
+                Err(_) => return None,
+            }
+        }
+        None
     }
     fn read(&self, token: &Token) -> Option<(Vec<u8>, [u32; 2])> {
-        let mut reader = self.reader.lock().unwrap();
-        if reader.is_none() {
-            let c = Connection::open_with_flags(
-                self.root.as_ref()?.join(DATABASE),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        self.read_with(|c| {
+            c.query_row(
+                "SELECT png, source_width, source_height FROM thumbnails WHERE key=?1 AND size<=?2 AND length(png)<=?2",
+                params![token.key, MAX_BLOB as i64],
+                |row| {
+                    let dimensions = [row.get::<_, u32>(1)?, row.get::<_, u32>(2)?];
+                    Ok((row.get::<_, Vec<u8>>(0)?, dimensions))
+                },
             )
-            .ok()?;
-            c.busy_timeout(Duration::from_millis(20)).ok()?;
-            if c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
-                .ok()?
-                != VERSION as u32
-            {
-                return None;
-            }
-            *reader = Some(c);
+            .optional()
+        })
+        .filter(|(_, d)| d.iter().all(|n| *n > 0))
+    }
+    /// What is stored, counted before the writer opens the file (it counts
+    /// again then): on a connection of its own, read only.
+    fn count_stored(&self) {
+        let counted = (|| -> rusqlite::Result<Option<(u64, u64)>> {
+            let Some(c) = self.open_reader()? else {
+                return Ok(None);
+            };
+            c.busy_timeout(Duration::from_millis(500))?;
+            c.query_row(
+                "SELECT COALESCE(SUM(size),0), COUNT(*) FROM thumbnails",
+                [],
+                |r| {
+                    Ok(Some((
+                        r.get::<_, i64>(0)?.max(0) as u64,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    )))
+                },
+            )
+        })();
+        if let Ok(Some((bytes, entries))) = counted {
+            self.bytes.store(bytes, Ordering::Relaxed);
+            self.entries.store(entries, Ordering::Relaxed);
         }
-        reader.as_ref()?.query_row("SELECT png, source_width, source_height FROM thumbnails WHERE key=?1 AND size<=?2 AND length(png)<=?2", params![token.key, MAX_BLOB as i64], |row| {
-            let dimensions = [row.get::<_,u32>(1)?,row.get::<_,u32>(2)?];
-            Ok((row.get::<_,Vec<u8>>(0)?,dimensions))
-        }).optional().ok().flatten().filter(|(_,d)| d.iter().all(|n| *n>0))
     }
     /// Counts failed writes and keeps the newest reason.
     fn remaking(&self) -> bool {
@@ -1925,6 +1958,11 @@ fn damaged(error: &anyhow::Error) -> bool {
         })
     })
 }
+/// SQLite's "busy" or "locked": another connection holds the file a moment.
+fn sqlite_busy(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(code, _)
+        if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+}
 fn busy(error: &anyhow::Error) -> bool {
     error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
         matches!(e, rusqlite::Error::SqliteFailure(code, _)
@@ -2090,6 +2128,38 @@ mod tests {
         let token = cache.token(path, kind).unwrap();
         let (pixels, _) = cache.load(&token, |_| true).unwrap()?;
         Some(pixels.width().max(pixels.height()))
+    }
+    #[test]
+    fn a_read_waits_out_a_brief_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let image = source(dir.path(), "image.jpg");
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        cache.store(
+            cache.token(&image, Kind::Thumbnail).unwrap(),
+            &noisy(512, 384, false),
+            [4000, 3000],
+        );
+        cache.wait_idle(Duration::from_secs(10)).unwrap();
+        drop(cache);
+        // Another connection holds the whole file (as one opening, closing
+        // or checkpointing it does for a moment on Windows).
+        let locker = Connection::open(root.join(DATABASE)).unwrap();
+        locker
+            .pragma_update(None, "locking_mode", "EXCLUSIVE")
+            .unwrap();
+        locker
+            .execute_batch("BEGIN IMMEDIATE; UPDATE thumbnails SET used=used; COMMIT;")
+            .unwrap();
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let token = cache.token(&image, Kind::Thumbnail).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(locker);
+        });
+        let read = cache.load(&token, |_| true).unwrap();
+        release.join().unwrap();
+        assert_eq!(read.map(|(p, d)| (p.width(), d)), Some((512, [4000, 3000])));
     }
     #[test]
     fn what_is_stored_is_counted_from_the_start() {
