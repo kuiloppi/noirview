@@ -254,6 +254,17 @@ impl KeywordIndex {
             .map(cached)
             .filter(|row| &row.stamp == stamp))
     }
+    /// The row stored for one file at this file state by another connection
+    /// (the folder watcher's), without writing this one's gathered rows
+    /// first: what this connection gathered, its caller already knows.
+    pub fn get_stored(&self, path: &Path, stamp: &Fingerprint) -> Result<Option<CachedKeywords>> {
+        Ok(self
+            .catalog
+            .borrow()
+            .get(path)?
+            .map(cached)
+            .filter(|row| &row.stamp == stamp))
+    }
     /// Gathers rows (the scope arguments are kept for the callers; a file has
     /// one row). They are written in larger groups, at the latest before the
     /// next read or `finish`.

@@ -737,7 +737,7 @@ fn run_roots(
                         && model::supported(path)
                         && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
                     if present && !files.contains(path) && !new.contains(path) {
-                        work.schedule(path.clone(), true, true);
+                        work.changed(path.clone());
                         new.push(path.clone());
                     } else if !present && files.contains(path) && !removed.contains(path) {
                         cached.remove(&keyword_index::key(path));
@@ -778,7 +778,7 @@ fn run_roots(
                             cached.retain(|p, _| valid.contains(p));
                             for path in &next {
                                 if !files.contains(path) {
-                                    work.schedule(path.clone(), true, true);
+                                    work.changed(path.clone());
                                 }
                             }
                             files = next.into();
@@ -828,7 +828,7 @@ fn run_roots(
             }
             for path in incoming.dirty {
                 if files.contains(&path) {
-                    work.schedule(path, true, true);
+                    work.changed(path);
                 }
             }
             progress.total += work.pending.len().saturating_sub(before);
@@ -851,16 +851,16 @@ fn run_roots(
                 return;
             }
         }
-        if let Some((path, force, resend)) = work.pop() {
+        if let Some((path, check)) = work.pop() {
             if files.contains(&path) {
                 // Only checks (not forced reads) use the listing: the first
                 // one's, or after lost notifications the one made then.
-                let listed = listed.remove(&path).filter(|_| !force);
+                let listed = listed.remove(&path).filter(|_| !check.force);
                 if let Some(item) = index_one(
                     &path,
                     listed.as_ref(),
-                    force,
-                    resend,
+                    check,
+                    index.as_ref(),
                     &mut cached,
                     &mut writes,
                     current,
@@ -978,6 +978,17 @@ fn send_identities(
     }
     send(Update::Identities(Arc::new(snapshot)))
 }
+/// How one queued path is looked at (`IndexWork::pop`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Check {
+    /// Read even if its file state is the one read before.
+    force: bool,
+    /// Unchanged: its known keywords are sent again (`IndexWork::check`).
+    resend: bool,
+    /// Reported changed: a row another reader (the folder watcher) stored
+    /// for its present state is used instead of a read (`IndexWork::changed`).
+    shared: bool,
+}
 #[derive(Default)]
 struct IndexWork {
     pending: HashMap<PathBuf, bool>,
@@ -988,8 +999,19 @@ struct IndexWork {
     /// keywords are sent again (rows sent before were for the older
     /// generation and are not applied).
     resend: HashSet<PathBuf>,
+    /// Reported new or changed by the file system (`Check::shared`).
+    shared: HashSet<PathBuf>,
 }
 impl IndexWork {
+    /// Reported new or changed: read, unless the folder watcher has already
+    /// stored a row for the state it is in now. A path already queued
+    /// otherwise (the first pass, a rebuild) keeps its own kind of check.
+    fn changed(&mut self, path: PathBuf) {
+        if !self.pending.contains_key(&path) {
+            self.shared.insert(path.clone());
+        }
+        self.schedule(path, true, true);
+    }
     /// After lost notifications: `path` is checked against its stored
     /// fingerprint and read only if it differs.
     fn check(&mut self, path: PathBuf) {
@@ -1010,31 +1032,40 @@ impl IndexWork {
             self.low.push_back(path);
         }
     }
-    /// The next path, whether it is read in any case, and whether its known
-    /// keywords are sent again when it is unchanged.
-    fn pop(&mut self) -> Option<(PathBuf, bool, bool)> {
-        while let Some(path) = self.high.pop_front() {
-            self.urgent.remove(&path);
-            if let Some(force) = self.pending.remove(&path) {
-                let resend = self.resend.remove(&path);
-                return Some((path, force, resend));
+    /// The next path and how it is looked at.
+    fn pop(&mut self) -> Option<(PathBuf, Check)> {
+        let path = loop {
+            if let Some(path) = self.high.pop_front() {
+                self.urgent.remove(&path);
+                if self.pending.contains_key(&path) {
+                    break path;
+                }
+            } else {
+                let path = self.low.pop_front()?;
+                if self.pending.contains_key(&path) {
+                    break path;
+                }
             }
-        }
-        while let Some(path) = self.low.pop_front() {
-            if let Some(force) = self.pending.remove(&path) {
-                let resend = self.resend.remove(&path);
-                return Some((path, force, resend));
-            }
-        }
-        None
+        };
+        let force = self.pending.remove(&path).unwrap_or_default();
+        let resend = self.resend.remove(&path);
+        let shared = self.shared.remove(&path);
+        Some((
+            path,
+            Check {
+                force,
+                resend,
+                shared,
+            },
+        ))
     }
 }
 #[allow(clippy::too_many_arguments)]
 fn index_one(
     path: &Path,
     listed: Option<&Fingerprint>,
-    force: bool,
-    resend: bool,
+    check: Check,
+    catalog: Option<&KeywordIndex>,
     cached: &mut HashMap<Vec<u8>, CachedKeywords>,
     writes: &mut Vec<(Vec<u8>, CachedKeywords)>,
     current: &impl Fn() -> bool,
@@ -1043,6 +1074,11 @@ fn index_one(
     progress: &mut Progress,
     retries: &mut Retries,
 ) -> Option<Keywords> {
+    let Check {
+        force,
+        resend,
+        shared,
+    } = check;
     let (revision, generation) = revisions.snapshot(path);
     let key = keyword_index::key(path);
     // Unchanged: its known keywords again when asked (else nothing).
@@ -1066,6 +1102,20 @@ fn index_one(
         if !force && before.reusable() && cached.get(&key).is_some_and(|row| row.stamp == before) {
             progress.cached += 1;
             return known(cached, &key);
+        }
+        // Reported changed, and the folder watcher has read it in the state
+        // it is in now, one this reader has not read: its row is used, as
+        // the watcher uses this reader's rows. The state this reader read
+        // last (an edit that kept size and times) is read again.
+        if shared && before.reusable() && cached.get(&key).is_none_or(|row| row.stamp != before) {
+            if let Some(row) = catalog.and_then(|c| c.get_stored(path, &before).ok().flatten()) {
+                progress.cached += 1;
+                let tags = row.tags.clone();
+                retries.done(path);
+                crate::failures::resolved(path, crate::failures::What::Keywords);
+                cached.insert(key.clone(), row);
+                return Ok(Some(tags));
+            }
         }
         progress.read += 1;
         // Keyword reads step aside briefly while visible grid tiles wait.
@@ -2205,6 +2255,313 @@ mod tests {
                 after.cached
             );
         });
+    }
+    #[test]
+    fn rows_the_folder_watcher_stored_for_a_files_present_state_are_used_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("images");
+        fs::create_dir(&images).unwrap();
+        let path = |name: &str| images.join(name);
+        for name in ["a.png", "b.png", "c.png"] {
+            fs::write(path(name), format!("{name} v1")).unwrap();
+        }
+        let db = dir.path().join("cache.sqlite3");
+        let read_paths = Arc::new(Mutex::new(Vec::new()));
+        let revisions = Revisions::default();
+        let changes = Arc::new(ChangeInbox::new(revisions.clone(), Arc::new(|| {})));
+        let active = AtomicBool::new(true);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // What the folder watcher does: reads a file and stores its row.
+        let watcher_stores = |file: &Path, tags: &str| {
+            let mut index = KeywordIndex::open(&db).unwrap();
+            let row = CachedKeywords {
+                stamp: Fingerprint::capture(file).unwrap(),
+                tags: BTreeSet::from([tags.to_owned()]).into(),
+            };
+            index
+                .store(&images, true, &[(keyword_index::key(file), row)])
+                .unwrap();
+            index.finish().unwrap();
+        };
+        let event = |kind: EventKind, file: &Path| {
+            changes.record(Ok(notify::Event::new(kind).add_path(file.to_path_buf())));
+        };
+        let modified = || EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+        std::thread::scope(|scope| {
+            {
+                let read_paths = read_paths.clone();
+                let (tx, images, db, revisions, changes, active) =
+                    (&tx, &images, &db, &revisions, changes.clone(), &active);
+                scope.spawn(move || {
+                    run(
+                        images.clone(),
+                        true,
+                        Some(db.clone()),
+                        false,
+                        &|u| tx.send(u).is_ok(),
+                        &|| active.load(Ordering::Relaxed),
+                        revisions,
+                        changes,
+                        move |file: &Path| {
+                            read_paths.lock().unwrap().push(file.to_path_buf());
+                            Ok(BTreeSet::from([fs::read_to_string(file)?]))
+                        },
+                    )
+                });
+            }
+            struct Stop<'a>(&'a AtomicBool, &'a ChangeInbox);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Relaxed);
+                    self.1.stop();
+                }
+            }
+            let _stop = Stop(&active, &changes);
+            let pass = || {
+                let mut tags = HashMap::new();
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+                        Update::Keywords(rows) => {
+                            for row in rows {
+                                if revisions.accepts(&row) {
+                                    tags.insert(row.path, row.tags);
+                                }
+                            }
+                        }
+                        Update::Complete(_) => return tags,
+                        _ => {}
+                    }
+                }
+            };
+            let read_since = |from: usize| read_paths.lock().unwrap()[from..].to_vec();
+            pass();
+            assert_eq!(read_since(0).len(), 3);
+            let tag = |t: &str| -> crate::model::Tags { BTreeSet::from([t.to_owned()]).into() };
+
+            // A new image the watcher has read already: its row, no read.
+            let d = path("d.png");
+            fs::write(&d, "d v1").unwrap();
+            watcher_stores(&d, "d by the watcher");
+            let before = read_paths.lock().unwrap().len();
+            event(EventKind::Create(notify::event::CreateKind::File), &d);
+            let got = pass();
+            assert_eq!(read_since(before), Vec::<PathBuf>::new());
+            assert_eq!(got[&d], tag("d by the watcher"));
+
+            // A changed image (another size) the watcher has read: its row.
+            let a = path("a.png");
+            fs::write(&a, "a v2, longer").unwrap();
+            watcher_stores(&a, "a by the watcher");
+            let before = read_paths.lock().unwrap().len();
+            event(modified(), &a);
+            let got = pass();
+            assert_eq!(read_since(before), Vec::<PathBuf>::new());
+            assert_eq!(got[&a], tag("a by the watcher"));
+
+            // Changed keeping its size and time: the state this reader read
+            // last, so it is read again whatever the catalog holds.
+            let b = path("b.png");
+            let stamp = fs::metadata(&b).unwrap().modified().unwrap();
+            fs::write(&b, "b.png v2").unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&b)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            watcher_stores(&b, "stale");
+            let before = read_paths.lock().unwrap().len();
+            event(modified(), &b);
+            let got = pass();
+            assert_eq!(read_since(before), vec![b.clone()]);
+            assert_eq!(got[&b], tag("b.png v2"));
+
+            // New, and the watcher has not read it: read.
+            let e = path("e.png");
+            fs::write(&e, "e v1").unwrap();
+            let before = read_paths.lock().unwrap().len();
+            event(EventKind::Create(notify::event::CreateKind::File), &e);
+            let got = pass();
+            assert_eq!(read_since(before), vec![e.clone()]);
+            assert_eq!(got[&e], tag("e v1"));
+        });
+        // Rebuilding the index reads every image, rows or not.
+        let reads = AtomicUsize::new(0);
+        let active = AtomicBool::new(true);
+        let revisions = Revisions::default();
+        run(
+            images.clone(),
+            true,
+            Some(db.clone()),
+            true,
+            &|u| {
+                if matches!(u, Update::Complete(_)) {
+                    active.store(false, Ordering::Relaxed);
+                }
+                true
+            },
+            &|| active.load(Ordering::Relaxed),
+            &revisions,
+            Arc::new(ChangeInbox::new(revisions.clone(), Arc::new(|| {}))),
+            |file: &Path| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(BTreeSet::from([fs::read_to_string(file)?]))
+            },
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 5);
+    }
+    /// Stage D, point 5: the viewer and the folder watcher (in the open
+    /// program) on the same watched folder, images copied in. How many
+    /// metadata reads each does, and so how many images both read.
+    /// `NOIRVIEW_D5_IMAGES` sets how many are copied (default 1000).
+    #[test]
+    #[ignore]
+    fn d5_duplicate_work() {
+        use crate::watch::{source::DirectorySource, Handle, Setup};
+        let n: usize = std::env::var("NOIRVIEW_D5_IMAGES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        let source = tmp.path().join("camera");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(tmp.path().join("data")).unwrap();
+        let jpeg = |path: &Path, shade: usize| {
+            image::RgbImage::from_fn(640, 480, |x, y| {
+                image::Rgb([(x as usize ^ shade) as u8, (y as usize + shade) as u8, 90])
+            })
+            .save(path)
+            .unwrap();
+        };
+        for i in 0..200 {
+            jpeg(&root.join(format!("old{i:05}.jpg")), i);
+        }
+        for i in 0..n {
+            jpeg(&source.join(format!("new{i:05}.jpg")), i * 7);
+        }
+        let db = tmp.path().join("data/keyword-index.sqlite3");
+        let folders = vec![crate::model::WatchedFolder {
+            path: root.clone(),
+            subfolders: true,
+            ..Default::default()
+        }];
+        let cache = Arc::new(crate::thumbnail_cache::ThumbnailCache::new(
+            Some(tmp.path().join("thumbs")),
+            512,
+        ));
+        let handle = Handle::start(
+            Setup {
+                folders: folders.clone(),
+                settings: crate::model::Settings::default(),
+                cache: cache.clone(),
+                proxies: None,
+                keyword_db: Some(db.clone()),
+                state_db: tmp.path().join("data/watch-state.sqlite3"),
+                owner: "test",
+                gate: Arc::new(|| true),
+                stop_requested: Arc::new(|| false),
+            },
+            Box::new(DirectorySource::new(&folders)),
+        )
+        .unwrap();
+        let wait = |what: &str, until: &dyn Fn(&crate::watch::Status) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(600);
+            loop {
+                let s = handle.status();
+                if until(&s) {
+                    return s;
+                }
+                assert!(Instant::now() < deadline, "{what}: {s:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait("first pass", &|s| {
+            s.state == "watching" && s.thumbnails >= 200
+        });
+        // The viewer opens the watched folder (its keywords already stored).
+        let reads = Arc::new(AtomicUsize::new(0));
+        // Read by the viewer although the watcher had stored it already.
+        let stored_before = Arc::new(AtomicUsize::new(0));
+        let read_by_viewer = Arc::new(Mutex::new(HashSet::new()));
+        let mut loader = FolderLoader::new(|| {});
+        {
+            let (reads, read_by_viewer, stored_before) =
+                (reads.clone(), read_by_viewer.clone(), stored_before.clone());
+            let index = KeywordIndex::open(&db).unwrap();
+            loader.start_reader(root.clone(), true, Some(db.clone()), false, move |path| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                read_by_viewer.lock().unwrap().insert(path.to_path_buf());
+                let stamp = Fingerprint::capture(path)?;
+                if index.get_any(path, &stamp)?.is_some() {
+                    stored_before.fetch_add(1, Ordering::Relaxed);
+                }
+                crate::metadata::read(path)
+            });
+        }
+        let drain = |loader: &FolderLoader, quiet: Duration| {
+            let mut last = Instant::now();
+            let mut passes = 0;
+            while last.elapsed() < quiet {
+                match loader.try_recv() {
+                    Ok(Update::Complete(_)) => {
+                        passes += 1;
+                        last = Instant::now();
+                    }
+                    Ok(_) => last = Instant::now(),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            passes
+        };
+        drain(&loader, Duration::from_secs(2));
+        let opened = reads.load(Ordering::Relaxed);
+        let watcher_before = handle.status().keywords;
+        let thumbs_before = handle.status().thumbnails;
+        read_by_viewer.lock().unwrap().clear();
+        reads.store(0, Ordering::Relaxed);
+        stored_before.store(0, Ordering::Relaxed);
+        // Copied in, one after another (as a file manager copies), with
+        // `NOIRVIEW_D5_GAP_MS` between files (a slower disk or network).
+        let gap = Duration::from_millis(
+            std::env::var("NOIRVIEW_D5_GAP_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        );
+        let started = Instant::now();
+        for i in 0..n {
+            let name = format!("new{i:05}.jpg");
+            fs::copy(source.join(&name), root.join(&name)).unwrap();
+            std::thread::sleep(gap);
+        }
+        let copied = started.elapsed();
+        let mut passes = 0;
+        loop {
+            passes += drain(&loader, Duration::from_millis(500));
+            let s = handle.status();
+            if s.thumbnails >= thumbs_before + n as u64 && s.state == "watching" {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(600), "{s:?}");
+        }
+        passes += drain(&loader, Duration::from_secs(3));
+        let all = started.elapsed();
+        let viewer = reads.load(Ordering::Relaxed);
+        let distinct = read_by_viewer.lock().unwrap().len();
+        let watcher = (handle.status().keywords - watcher_before) as usize;
+        let both = (viewer.min(distinct) + watcher).saturating_sub(n);
+        eprintln!(
+            "D5: opened a watched folder of 200 images: viewer read {opened}. Copied {n} images in ({:.2}s); all done after {:.2}s ({passes} viewer passes). Metadata reads: viewer {viewer} ({distinct} images), watcher {watcher}; read by both: {both} ({:.0}% of the new images), viewer reads beyond one per image: {}; the viewer read {} the watcher had stored already, the watcher {} the viewer had read but not yet stored",
+            copied.as_secs_f64(),
+            all.as_secs_f64(),
+            both as f64 * 100. / n.max(1) as f64,
+            viewer.saturating_sub(distinct),
+            stored_before.load(Ordering::Relaxed),
+            both.saturating_sub(stored_before.load(Ordering::Relaxed)),
+        );
+        handle.stop();
     }
     #[test]
     fn stale_index_results_cannot_overwrite_edits_or_readd_removed_images() {
