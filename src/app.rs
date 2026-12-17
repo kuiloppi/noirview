@@ -13022,6 +13022,7 @@ impl Viewer {
         }
         let pregen_pause = self.pregen_pause();
         let tile = self.preview_tile(ui.ctx());
+        let sample_image = self.preview_image();
         let first_views_here = self
             .visible
             .first()
@@ -15126,13 +15127,13 @@ impl Viewer {
                             }
                         }
                     });
-                    h.note(ui, RichText::new("Smaller thumbnails take less disk space and come from the disk a little faster, but look softer in large grid tiles. Images opened in full are not affected.").color(MUTED));
+                    h.note(ui, RichText::new("Grid thumbnails are drawn from these, and so is the quick preview shown while an image loads. Smaller ones take less disk space and come from the disk a little faster, but look softer in large grid tiles. Images opened in full are not affected.").color(MUTED));
                     let side = s.thumbnail_side();
-                    match self.current.as_deref() {
+                    match &sample_image {
                         None => {
-                            h.note(ui, RichText::new("Open an image to see here how its thumbnail looks at each size.").color(MUTED));
+                            h.note(ui, RichText::new("Open a folder to see here how its thumbnails look at each size.").color(MUTED));
                         }
-                        Some(path) => {
+                        Some((path, which)) => {
                             let preview = &mut self.thumb_preview;
                             preview.want(ui.ctx(), path, s);
                             if let Some(error) = preview.error() {
@@ -15212,7 +15213,10 @@ impl Viewer {
                                 h.note(
                                     ui,
                                     RichText::new(format!(
-                                        "This image stored: {}",
+                                        "{} ({which}) stored: {}",
+                                        path.file_name()
+                                            .map(|n| n.to_string_lossy())
+                                            .unwrap_or_default(),
                                         sizes.join(" · ")
                                     ))
                                     .color(MUTED),
@@ -16075,6 +16079,16 @@ impl Viewer {
                 handle.check_now();
             }
         }
+    }
+    /// The image the thumbnail size preview is made of: in the grid the
+    /// first of the page on screen, else the image open; and which it is.
+    fn preview_image(&mut self) -> Option<(PathBuf, &'static str)> {
+        if self.grid {
+            if let Some(first) = self.page_paths().0.into_iter().next() {
+                return Some((first, "first on the grid page"));
+            }
+        }
+        self.current.clone().map(|path| (path, "the image open"))
     }
     /// The grid's image box (points), or as it would be on this screen.
     fn preview_tile(&self, ctx: &egui::Context) -> Vec2 {
@@ -18467,6 +18481,33 @@ mod tests {
         assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![256, 384]);
         frame(&mut v);
         assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![256, 384, 512]);
+    }
+    #[test]
+    fn the_thumbnail_size_preview_is_made_of_what_is_on_screen() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.current = None;
+        v.visible = Default::default();
+        assert_eq!(v.preview_image(), None);
+        let paths: Vec<PathBuf> = (0..30)
+            .map(|i| PathBuf::from(format!("{i:02}.jpg")))
+            .collect();
+        v.visible = paths.clone().into();
+        v.current = Some(paths[25].clone());
+        // The image view: the image open.
+        v.grid = false;
+        assert_eq!(
+            v.preview_image(),
+            Some((paths[25].clone(), "the image open"))
+        );
+        // The grid: the first image of the page on screen.
+        v.grid = true;
+        v.lib.settings.grid_page_order = crate::model::Order::Sequential;
+        v.grid_start = v.grid_count();
+        assert_eq!(
+            v.preview_image(),
+            Some((paths[v.grid_count()].clone(), "first on the grid page"))
+        );
     }
     #[test]
     fn the_grid_scrolls_on_with_in_order_pages_only() {
