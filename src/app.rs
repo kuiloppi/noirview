@@ -1552,6 +1552,18 @@ fn room_for(budget_mb: usize, used: (u64, u64), overall: (u64, u64), typical: u6
     let fits = (budget_mb as u64 * (1 << 20)) / average;
     format!(" · room for about {}", round_count(fits))
 }
+/// What is open (a folder, else the watched folders, else a list), as the
+/// thumbnails made again in it only are named.
+fn open_name(folder: Option<&Path>, library: bool) -> String {
+    match folder {
+        Some(folder) => folder.file_name().map_or_else(
+            || folder.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        ),
+        None if library => "the watched folders open".to_owned(),
+        None => "the open list".to_owned(),
+    }
+}
 /// 41 237 → "41 000", 1 234 567 → "1.2 million".
 fn round_count(n: u64) -> String {
     if n >= 1_000_000 {
@@ -12696,6 +12708,7 @@ impl Viewer {
                         .remake(self.lib.settings.thumbnail_side());
                     self.remake_followed = false;
                 }
+                "remake_folder" => self.remake_open_folder(),
                 "remake_stop" => self.images.disk_cache.stop_remake(),
                 "remake_forget" => self.images.disk_cache.forget_remake(),
                 "recover" => {
@@ -15151,41 +15164,18 @@ impl Viewer {
                                 if side != largest {
                                     shown.extend(preview.sample(largest));
                                 }
-                                // Within the width there is (never wider, or the
-                                // window would grow with it frame by frame).
-                                const SPACE: f32 = 16.;
-                                let n = shown.len() as f32;
-                                let room = Vec2::new(
-                                    ((ui.available_width() - SPACE * (n - 1.)) / n - 2.)
-                                        .floor()
-                                        .max(80.),
-                                    360.,
-                                );
-                                let mut cut = false;
-                                ui.horizontal_top(|ui| {
-                                    for (i, sample) in shown.iter().enumerate() {
-                                        if i > 0 {
-                                            ui.add_space(SPACE);
-                                        }
-                                        ui.vertical(|ui| {
-                                            // The caption wraps under its image.
-                                            ui.set_max_width(room.x);
-                                            cut |= crate::thumb_sizes::draw(ui, sample, tile, room);
-                                            let what = if sample.side == side {
-                                                "chosen"
-                                            } else {
-                                                "the largest"
-                                            };
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} px ({what}) · this image {}",
-                                                    sample.side,
-                                                    byte_size(sample.bytes as u64)
-                                                ))
-                                                .color(MUTED),
-                                            );
-                                        });
-                                    }
+                                let cut = crate::thumb_sizes::row(ui, &shown, tile, |sample| {
+                                    let what = if sample.side == side {
+                                        "chosen"
+                                    } else {
+                                        "the largest"
+                                    };
+                                    RichText::new(format!(
+                                        "{} px ({what}) · this image {}",
+                                        sample.side,
+                                        byte_size(sample.bytes as u64)
+                                    ))
+                                    .color(MUTED)
                                 });
                                 h.note(
                                     ui,
@@ -15246,12 +15236,16 @@ impl Viewer {
                         } else {
                             String::new()
                         };
+                        let (place, looked) = match &r.only {
+                            Some(name) => (format!(" in {name}"), " images"),
+                            None => (String::new(), ""),
+                        };
                         ui.horizontal_wrapped(|ui| {
                             if running {
                                 h.note(
                                     ui,
                                     format!(
-                                        "Making thumbnails {} px: {} / {} looked at{changed}{removed}",
+                                        "Making thumbnails {} px{place}: {} / {}{looked} looked at{changed}{removed}",
                                         r.side, r.examined, r.total
                                     ),
                                 );
@@ -15269,7 +15263,7 @@ impl Viewer {
                                 h.note(
                                     ui,
                                     format!(
-                                        "Thumbnails {} px: {how} · {} looked at{changed}{removed}",
+                                        "Thumbnails {} px{place}: {how} · {}{looked} looked at{changed}{removed}",
                                         r.side, r.examined
                                     ),
                                 );
@@ -15294,14 +15288,33 @@ impl Viewer {
                         h.note(
                             ui,
                             format!(
-                                "Thumbnails made before at {} keep their size unless you choose:",
-                                list.join(" and ")
+                                "Thumbnails made before at {} ({} stored, from every folder) keep their size unless you choose:",
+                                list.join(" and "),
+                                self.images.disk_cache.stats().entries
                             ),
                         );
+                        let open = self.files.len();
+                        let open_name = open_name(self.folder.as_deref(), self.library.is_some());
                         ui.horizontal_wrapped(|ui| {
-                            if h.button(ui, format!("Make them {side} px now"), false, true, false)
-                            {
+                            if h.button(
+                                ui,
+                                format!("Make them {side} px in every folder"),
+                                false,
+                                true,
+                                false,
+                            ) {
                                 actions.push("remake_thumbnails");
+                            }
+                            if open > 0
+                                && h.button(
+                                    ui,
+                                    format!("Only in {open_name} ({open} images)"),
+                                    false,
+                                    true,
+                                    false,
+                                )
+                            {
+                                actions.push("remake_folder");
                             }
                             if h.button(ui, "Keep them as they are", false, true, false) {
                                 s.thumbnails_kept_at = side;
@@ -15313,6 +15326,9 @@ impl Viewer {
                         }
                         if others.iter().any(|&o| o < side) {
                             how.push("Smaller ones are removed and made again from their images when they are shown (in watched folders also in the background).");
+                        }
+                        if open > 0 {
+                            how.push("Only in the open folder: the others keep their size, and you can choose for them later.");
                         }
                         how.push("Kept, they stay as they are, and only new thumbnails are made at the new size.");
                         h.note(ui, RichText::new(how.join(" ")).color(MUTED));
@@ -16060,7 +16076,8 @@ impl Viewer {
             return;
         }
         self.remake_followed = true;
-        if !done.stopped && done.error.is_none() {
+        // Every folder's are the new size now (one folder's: others may not be).
+        if !done.stopped && done.error.is_none() && done.only.is_none() {
             self.lib.settings.thumbnail_sizes_made = vec![done.side];
             self.lib.settings.thumbnails_kept_at = 0;
             self.changed();
@@ -16079,6 +16096,20 @@ impl Viewer {
                 handle.check_now();
             }
         }
+    }
+    /// The open folder's thumbnails made at the size set (Settings' "Only
+    /// in" button); other folders' keep theirs.
+    fn remake_open_folder(&mut self) {
+        let name = self.open_name();
+        self.images.disk_cache.remake_images(
+            self.lib.settings.thumbnail_side(),
+            name,
+            self.files.iter(),
+        );
+        self.remake_followed = false;
+    }
+    fn open_name(&self) -> String {
+        open_name(self.folder.as_deref(), self.library.is_some())
     }
     /// The image the thumbnail size preview is made of: in the grid the
     /// first of the page on screen, else the image open; and which it is.
@@ -18481,6 +18512,66 @@ mod tests {
         assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![256, 384]);
         frame(&mut v);
         assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![256, 384, 512]);
+    }
+    #[test]
+    fn thumbnails_can_be_made_again_in_the_open_folder_only() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        v.images = crate::imaging::Images::new(ctx.clone(), Some(dir.path().join("cache")), 64);
+        let cache = v.images.disk_cache.clone();
+        let make = |folder: &Path| {
+            std::fs::create_dir_all(folder).unwrap();
+            let photo = folder.join("photo.jpg");
+            image::RgbImage::from_fn(1600, 1200, |x, y| {
+                image::Rgb([(x / 7) as u8, (y / 5) as u8, 90])
+            })
+            .save(&photo)
+            .unwrap();
+            crate::imaging::generate_thumbnail(&cache, &photo, &v.lib.settings);
+            photo
+        };
+        let open = make(&dir.path().join("Holiday"));
+        let other = make(&dir.path().join("Other"));
+        cache.wait_idle(Duration::from_secs(10)).unwrap();
+        let side_of = |photo: &Path| {
+            let token = cache
+                .token(photo, crate::thumbnail_cache::Kind::Thumbnail)
+                .unwrap();
+            cache
+                .load(&token, |_| true)
+                .unwrap()
+                .map(|(p, _)| p.width())
+        };
+        let frame = |v: &mut Viewer| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| v.settings_window(ctx));
+        };
+        v.folder = Some(dir.path().join("Holiday"));
+        v.files = vec![open.clone()].into();
+        assert_eq!(v.open_name(), "Holiday");
+        v.settings = true;
+        frame(&mut v);
+        v.lib.settings.thumbnail_side = 256;
+        frame(&mut v);
+        assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![512, 256]);
+
+        v.remake_open_folder();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cache.remake_progress().unwrap().finished && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let done = cache.remake_progress().unwrap();
+        assert_eq!(done.only.as_deref(), Some("Holiday"));
+        assert_eq!((done.examined, done.shrunk), (1, 1));
+        frame(&mut v);
+        assert_eq!(side_of(&open), Some(256));
+        assert_eq!(side_of(&other), Some(512));
+        // Other folders' are still 512 px: the question stays for them.
+        assert_eq!(v.lib.settings.thumbnail_sizes_made, vec![512, 256]);
+        assert_eq!(v.lib.settings.thumbnails_kept_at, 0);
+        // Names for what else can be open.
+        assert_eq!(open_name(None, true), "the watched folders open");
+        assert_eq!(open_name(None, false), "the open list");
     }
     #[test]
     fn the_thumbnail_size_preview_is_made_of_what_is_on_screen() {

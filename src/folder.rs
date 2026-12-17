@@ -722,6 +722,10 @@ fn run_roots(
             // Only changed files are opened again for their identity (new
             // files have none yet); a lost-event refresh opens every file.
             let refresh_all = incoming.refresh_all;
+            if refresh_all {
+                // The first listing is older than what was lost.
+                listed.clear();
+            }
             let changed: HashSet<PathBuf> = incoming.dirty.iter().cloned().collect();
             // Images that appeared or disappeared, one by one: no listing.
             if !incoming.rescan && !incoming.members.is_empty() {
@@ -798,6 +802,11 @@ fn run_roots(
                                 }
                             }
                         }
+                        // Made after what was lost: each file is checked
+                        // against it, without asking the file system again.
+                        if refresh_all {
+                            listed = scanned.listed;
+                        }
                     }
                     Err(_) if !library && !folder.exists() => {
                         send(Update::FolderGone(folder.clone()));
@@ -808,15 +817,18 @@ fn run_roots(
                     }
                 }
             }
+            // After lost notifications every file is checked: only those
+            // whose size or modification time differ from what was read
+            // before are read again. (An edit that keeps both is noticed
+            // when the keyword index is rebuilt.) Changed paths are read.
             if incoming.refresh_all {
                 for path in &files {
-                    work.schedule(path.clone(), true, true);
+                    work.check(path.clone());
                 }
-            } else {
-                for path in incoming.dirty {
-                    if files.contains(&path) {
-                        work.schedule(path, true, true);
-                    }
+            }
+            for path in incoming.dirty {
+                if files.contains(&path) {
+                    work.schedule(path, true, true);
                 }
             }
             progress.total += work.pending.len().saturating_sub(before);
@@ -839,14 +851,16 @@ fn run_roots(
                 return;
             }
         }
-        if let Some((path, force)) = work.pop() {
+        if let Some((path, force, resend)) = work.pop() {
             if files.contains(&path) {
-                // Only the initial pass (not forced) uses the listing.
+                // Only checks (not forced reads) use the listing: the first
+                // one's, or after lost notifications the one made then.
                 let listed = listed.remove(&path).filter(|_| !force);
                 if let Some(item) = index_one(
                     &path,
                     listed.as_ref(),
                     force,
+                    resend,
                     &mut cached,
                     &mut writes,
                     current,
@@ -970,8 +984,18 @@ struct IndexWork {
     urgent: HashSet<PathBuf>,
     high: VecDeque<PathBuf>,
     low: VecDeque<PathBuf>,
+    /// Checked after lost notifications: when unchanged, their known
+    /// keywords are sent again (rows sent before were for the older
+    /// generation and are not applied).
+    resend: HashSet<PathBuf>,
 }
 impl IndexWork {
+    /// After lost notifications: `path` is checked against its stored
+    /// fingerprint and read only if it differs.
+    fn check(&mut self, path: PathBuf) {
+        self.resend.insert(path.clone());
+        self.schedule(path, false, true);
+    }
     fn schedule(&mut self, path: PathBuf, force: bool, urgent: bool) {
         let fresh = !self.pending.contains_key(&path);
         self.pending
@@ -986,16 +1010,20 @@ impl IndexWork {
             self.low.push_back(path);
         }
     }
-    fn pop(&mut self) -> Option<(PathBuf, bool)> {
+    /// The next path, whether it is read in any case, and whether its known
+    /// keywords are sent again when it is unchanged.
+    fn pop(&mut self) -> Option<(PathBuf, bool, bool)> {
         while let Some(path) = self.high.pop_front() {
             self.urgent.remove(&path);
             if let Some(force) = self.pending.remove(&path) {
-                return Some((path, force));
+                let resend = self.resend.remove(&path);
+                return Some((path, force, resend));
             }
         }
         while let Some(path) = self.low.pop_front() {
             if let Some(force) = self.pending.remove(&path) {
-                return Some((path, force));
+                let resend = self.resend.remove(&path);
+                return Some((path, force, resend));
             }
         }
         None
@@ -1006,6 +1034,7 @@ fn index_one(
     path: &Path,
     listed: Option<&Fingerprint>,
     force: bool,
+    resend: bool,
     cached: &mut HashMap<Vec<u8>, CachedKeywords>,
     writes: &mut Vec<(Vec<u8>, CachedKeywords)>,
     current: &impl Fn() -> bool,
@@ -1016,6 +1045,13 @@ fn index_one(
 ) -> Option<Keywords> {
     let (revision, generation) = revisions.snapshot(path);
     let key = keyword_index::key(path);
+    // Unchanged: its known keywords again when asked (else nothing).
+    let known = |cached: &HashMap<Vec<u8>, CachedKeywords>, key: &[u8]| {
+        Ok(cached
+            .get(key)
+            .filter(|_| resend)
+            .map(|row| row.tags.clone()))
+    };
     let result = (|| -> Result<Option<crate::model::Tags>> {
         if !revision.is_multiple_of(2) {
             return Ok(None);
@@ -1024,12 +1060,12 @@ fn index_one(
         // (The stored value is always one read from the file itself.)
         if !force && keyword_index::listed_current(listed, cached.get(&key)) {
             progress.cached += 1;
-            return Ok(None);
+            return known(cached, &key);
         }
         let before = Fingerprint::capture(path)?;
         if !force && before.reusable() && cached.get(&key).is_some_and(|row| row.stamp == before) {
             progress.cached += 1;
-            return Ok(None);
+            return known(cached, &key);
         }
         progress.read += 1;
         // Keyword reads step aside briefly while visible grid tiles wait.
@@ -2077,6 +2113,98 @@ mod tests {
         assert_eq!(removed.total, 4999);
         assert_eq!(removed.read, 0);
         eprintln!("5000-image index: cold {:.3}s ({} metadata reads); warm {:.3}s ({} metadata reads); changed: {} read / {} cached",cold.elapsed.as_secs_f64(),cold.read,warm.elapsed.as_secs_f64(),warm.read,changed.read,changed.cached);
+    }
+    #[test]
+    fn after_lost_notifications_only_changed_files_are_read_and_all_keywords_come_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("images");
+        fs::create_dir(&images).unwrap();
+        let paths: Vec<PathBuf> = (0..2000)
+            .map(|n| {
+                let path = images.join(format!("{n:05}.png"));
+                fs::write(&path, format!("v{n}")).unwrap();
+                path
+            })
+            .collect();
+        let db = dir.path().join("cache.sqlite3");
+        let reads = AtomicUsize::new(0);
+        let revisions = Revisions::default();
+        let changes = Arc::new(ChangeInbox::new(revisions.clone(), Arc::new(|| {})));
+        let active = AtomicBool::new(true);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    images.clone(),
+                    false,
+                    Some(db.clone()),
+                    false,
+                    &|u| tx.send(u).is_ok(),
+                    &|| active.load(Ordering::Relaxed),
+                    &revisions,
+                    changes.clone(),
+                    |path: &Path| {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        Ok(BTreeSet::from([fs::read_to_string(path)?]))
+                    },
+                )
+            });
+            // The run stops however the test ends (else a failure would wait
+            // for it forever).
+            struct Stop<'a>(&'a AtomicBool, &'a ChangeInbox);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Relaxed);
+                    self.1.stop();
+                }
+            }
+            let _stop = Stop(&active, &changes);
+            // One pass: the keywords applied (as the app applies them).
+            let pass = || {
+                let mut tags = HashMap::new();
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+                        Update::Keywords(rows) => {
+                            for row in rows {
+                                if revisions.accepts(&row) {
+                                    tags.insert(row.path, row.tags);
+                                }
+                            }
+                        }
+                        Update::Complete(progress) => return (tags, progress),
+                        _ => {}
+                    }
+                }
+            };
+            let (first, cold) = pass();
+            assert_eq!(first.len(), paths.len());
+            assert_eq!(reads.load(Ordering::Relaxed), paths.len());
+            // One file changes while notifications are lost (the watcher's
+            // buffer overflowed).
+            fs::write(&paths[7], "changed, and longer").unwrap();
+            changes.record(Ok(notify::Event::new(EventKind::Any)));
+            let (second, after) = pass();
+            // Only the changed file is read again.
+            assert_eq!(reads.load(Ordering::Relaxed), paths.len() + 1);
+            assert_eq!((after.read, after.cached), (1, paths.len() - 1));
+            // Every file's keywords come again, for the new generation (rows
+            // sent before it are no longer applied).
+            assert_eq!(second.len(), paths.len());
+            assert_eq!(
+                second[&paths[7]],
+                BTreeSet::from(["changed, and longer".to_owned()])
+            );
+            assert_eq!(second[&paths[8]], BTreeSet::from(["v8".to_owned()]));
+            eprintln!(
+                "{} images: cold pass {:.3}s ({} reads); after lost notifications {:.3}s ({} read, {} checked)",
+                paths.len(),
+                cold.elapsed.as_secs_f64(),
+                cold.read,
+                after.elapsed.as_secs_f64(),
+                after.read,
+                after.cached
+            );
+        });
     }
     #[test]
     fn stale_index_results_cannot_overwrite_edits_or_readd_removed_images() {

@@ -227,7 +227,11 @@ struct Core {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Remake {
     pub side: u32,
-    /// Entries looked at, of about `total` (all entries when it began).
+    /// Only the images of this (`remake_images`: what the caller named
+    /// them), not the whole cache.
+    pub only: Option<String>,
+    /// Entries looked at, of about `total` (all entries when it began), or
+    /// with `only` images, of all of them.
     pub examined: u64,
     pub total: u64,
     /// Made smaller from their stored copy (no image file read).
@@ -247,8 +251,18 @@ struct RemakeJob {
     progress: Remake,
     /// The last entry looked at (key order).
     cursor: Vec<u8>,
+    /// With `only`: the images' names as stored, looked at from `next`.
+    images: Vec<String>,
+    next: usize,
     epoch: u64,
     stop: bool,
+}
+/// The entries one turn of the remake looks at.
+enum RemakeBatch {
+    /// The next ones in key order after this key.
+    After(Vec<u8>),
+    /// Those of these images.
+    Images(Vec<String>),
 }
 /// Entries the remake looks at in one turn of the writer.
 const REMAKE_BATCH: usize = 64;
@@ -1075,16 +1089,38 @@ impl ThumbnailCache {
     /// larger) are removed, to be made again from the image when next
     /// needed. Replaces a run already going.
     pub fn remake(&self, side: u32) {
+        self.start_remake(side, None, Vec::new());
+    }
+    /// As `remake`, for the thumbnails of these images only (an open
+    /// folder): `name` is how the progress names them.
+    pub fn remake_images<'a>(
+        &self,
+        side: u32,
+        name: String,
+        images: impl IntoIterator<Item = &'a PathBuf>,
+    ) {
+        let images: Vec<String> = images.into_iter().map(|p| source_name(p)).collect();
+        self.start_remake(side, Some(name), images);
+    }
+    fn start_remake(&self, side: u32, only: Option<String>, images: Vec<String>) {
         let Some(tx) = &self.tx else {
             return;
+        };
+        let total = if only.is_some() {
+            images.len() as u64
+        } else {
+            self.stats().entries
         };
         *self.core.remake.lock().unwrap() = Some(RemakeJob {
             progress: Remake {
                 side,
-                total: self.stats().entries,
+                only,
+                total,
                 ..Default::default()
             },
             cursor: Vec::new(),
+            images,
+            next: 0,
             epoch: self.core.epoch.load(Ordering::Relaxed),
             stop: false,
         });
@@ -1259,31 +1295,43 @@ impl Core {
         })
         .filter(|(_, d)| d.iter().all(|n| *n > 0))
     }
-    /// What is stored, counted before the writer opens the file (it counts
-    /// again then): on a connection of its own, read only.
+    /// What is stored, in all and in each share (watched folders' own),
+    /// counted before the writer opens the file (it counts again then): on
+    /// a connection of its own, read only.
     fn count_stored(&self) {
-        let counted = (|| -> rusqlite::Result<Option<(u64, u64)>> {
+        let counted = (|| -> rusqlite::Result<Option<HashMap<String, (u64, u64)>>> {
             let Some(c) = self.open_reader()? else {
                 return Ok(None);
             };
             c.busy_timeout(Duration::from_millis(500))?;
-            c.query_row(
-                "SELECT COALESCE(SUM(size),0), COUNT(*) FROM thumbnails",
-                [],
-                |r| {
-                    Ok(Some((
-                        r.get::<_, i64>(0)?.max(0) as u64,
+            let mut statement = c.prepare(
+                "SELECT pool, COALESCE(SUM(size),0), COUNT(*) FROM thumbnails GROUP BY pool",
+            )?;
+            let rows = statement.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
                         r.get::<_, i64>(1)?.max(0) as u64,
-                    )))
-                },
-            )
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ),
+                ))
+            })?;
+            Ok(Some(rows.collect::<rusqlite::Result<_>>()?))
         })();
-        if let Ok(Some((bytes, entries))) = counted {
-            self.bytes.store(bytes, Ordering::Relaxed);
-            self.entries.store(entries, Ordering::Relaxed);
+        if let Ok(Some(counted)) = counted {
+            let (bytes, entries) = counted
+                .values()
+                .fold((0, 0), |(b, e), (ub, ue)| (b + ub, e + ue));
+            let mut usage = self.usage.lock().unwrap();
+            // Unless the writer counted already.
+            if usage.is_empty() {
+                *usage = counted;
+                self.bytes.store(bytes, Ordering::Relaxed);
+                self.entries.store(entries, Ordering::Relaxed);
+            }
         }
     }
-    /// Counts failed writes and keeps the newest reason.
+    /// Whether thumbnails are being made at another size.
     fn remaking(&self) -> bool {
         self.remake
             .lock()
@@ -1291,9 +1339,10 @@ impl Core {
             .as_ref()
             .is_some_and(|job| !job.progress.finished)
     }
-    /// One turn of `ThumbnailCache::remake`: the next entries in key order.
+    /// One turn of `ThumbnailCache::remake`: the next entries in key order
+    /// (or the next images' entries).
     fn remake_step(&self, connection: &mut Option<Connection>) {
-        let (side, cursor) = {
+        let (side, batch) = {
             let mut remake = self.remake.lock().unwrap();
             let Some(job) = remake.as_mut().filter(|job| !job.progress.finished) else {
                 return;
@@ -1306,9 +1355,15 @@ impl Core {
                 job.progress.stopped = true;
                 return;
             }
-            (job.progress.side, job.cursor.clone())
+            let batch = if job.progress.only.is_some() {
+                let end = (job.next + REMAKE_BATCH).min(job.images.len());
+                RemakeBatch::Images(job.images[job.next..end].to_vec())
+            } else {
+                RemakeBatch::After(job.cursor.clone())
+            };
+            (job.progress.side, batch)
         };
-        let turn = self.remake_batch(connection, side, &cursor);
+        let turn = self.remake_batch(connection, side, batch);
         let mut remake = self.remake.lock().unwrap();
         let Some(job) = remake.as_mut() else {
             return;
@@ -1324,6 +1379,7 @@ impl Core {
                 p.failed += turn.failed;
                 p.bytes_before += turn.bytes_before;
                 p.bytes_after += turn.bytes_after;
+                job.next += turn.examined as usize;
                 job.cursor = turn.last;
             }
             // Another process writing: tried again on the next turn.
@@ -1334,42 +1390,64 @@ impl Core {
             }
         }
     }
-    /// The entries after `cursor`: thumbnails larger than `side` made
-    /// smaller, smaller ones whose image is larger removed. `None` when no
-    /// entries are left.
+    /// The entries of `batch`: thumbnails larger than `side` made smaller,
+    /// smaller ones whose image is larger removed. `None` when no entries
+    /// (or images) are left.
     fn remake_batch(
         &self,
         connection: &mut Option<Connection>,
         side: u32,
-        cursor: &[u8],
+        batch: RemakeBatch,
     ) -> Result<Option<RemakeTurn>> {
         let c = self.writer(connection)?;
         let cap = Kind::Thumbnail.cap();
         // Key, longer side made (0: before sizes were kept, at most `cap`),
         // the image's longer side, bytes, share; other kinds skipped.
-        #[allow(clippy::type_complexity)]
-        let rows: Vec<(Vec<u8>, u32, u32, u32, u64, String)> = c
-            .prepare_cached(
-                "SELECT key, kind, side, MAX(source_width, source_height), size, pool FROM thumbnails WHERE key > ?1 ORDER BY key LIMIT ?2",
-            )?
-            .query_map(params![cursor, REMAKE_BATCH as i64], |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, i64>(1)?.clamp(0, u32::MAX as i64) as u32,
-                    r.get::<_, i64>(2)?.clamp(0, u32::MAX as i64) as u32,
-                    r.get::<_, i64>(3)?.clamp(0, u32::MAX as i64) as u32,
-                    r.get::<_, i64>(4)?.max(0) as u64,
-                    r.get::<_, String>(5)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let Some(last) = rows.last().map(|row| row.0.clone()) else {
-            return Ok(None);
+        const COLUMNS: &str =
+            "SELECT key, kind, side, MAX(source_width, source_height), size, pool FROM thumbnails";
+        let row = |r: &rusqlite::Row| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?.clamp(0, u32::MAX as i64) as u32,
+                r.get::<_, i64>(2)?.clamp(0, u32::MAX as i64) as u32,
+                r.get::<_, i64>(3)?.clamp(0, u32::MAX as i64) as u32,
+                r.get::<_, i64>(4)?.max(0) as u64,
+                r.get::<_, String>(5)?,
+            ))
         };
-        let mut turn = RemakeTurn {
-            examined: rows.len() as u64,
-            last,
-            ..Default::default()
+        #[allow(clippy::type_complexity)]
+        let (rows, mut turn): (Vec<(Vec<u8>, u32, u32, u32, u64, String)>, _) = match batch {
+            RemakeBatch::After(cursor) => {
+                let rows: Vec<_> = c
+                    .prepare_cached(&format!("{COLUMNS} WHERE key > ?1 ORDER BY key LIMIT ?2"))?
+                    .query_map(params![cursor, REMAKE_BATCH as i64], row)?
+                    .collect::<rusqlite::Result<_>>()?;
+                let Some(last) = rows.last().map(|row| row.0.clone()) else {
+                    return Ok(None);
+                };
+                let turn = RemakeTurn {
+                    examined: rows.len() as u64,
+                    last,
+                    ..Default::default()
+                };
+                (rows, turn)
+            }
+            RemakeBatch::Images(images) => {
+                if images.is_empty() {
+                    return Ok(None);
+                }
+                // By the source index: the folder's entries only.
+                let marks = vec!["?"; images.len()].join(",");
+                let rows: Vec<_> = c
+                    .prepare(&format!("{COLUMNS} WHERE source IN ({marks})"))?
+                    .query_map(rusqlite::params_from_iter(&images), row)?
+                    .collect::<rusqlite::Result<_>>()?;
+                let turn = RemakeTurn {
+                    examined: images.len() as u64,
+                    ..Default::default()
+                };
+                (rows, turn)
+            }
         };
         let mut shrink = Vec::new();
         let mut remove = Vec::new();
@@ -1477,6 +1555,7 @@ impl Core {
         self.entries.store(entries, Ordering::Relaxed);
         Ok(Some(turn))
     }
+    /// Counts failed writes and keeps the newest reason.
     fn failed(&self, count: u64, error: &anyhow::Error) {
         self.errors.fetch_add(count, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = Some(format!("{error:#}"));
@@ -1740,7 +1819,6 @@ impl Core {
         *self.usage.lock().unwrap() = usage;
         Ok((bytes, entries))
     }
-    /// Moves an existing entry into a watched folder's share.
     /// Moves existing entries into their watched folders' shares (one
     /// transaction).
     #[allow(clippy::type_complexity)]
@@ -2191,6 +2269,125 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(cache.stats().entries, 0);
         assert!(!empty.join(DATABASE).exists());
+    }
+    #[test]
+    fn a_watched_folders_share_is_counted_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let watched = dir.path().join("watched");
+        fs::create_dir_all(&watched).unwrap();
+        let pools = || vec![Pool::new(&watched, true, 64, false)];
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        cache.set_pools(pools());
+        for name in ["a.jpg", "b.jpg"] {
+            let image = source(&watched, name);
+            cache.store(
+                cache.token(&image, Kind::Thumbnail).unwrap(),
+                &noisy(512, 384, false),
+                [4000, 3000],
+            );
+        }
+        let elsewhere = source(dir.path(), "c.jpg");
+        cache.store(
+            cache.token(&elsewhere, Kind::Thumbnail).unwrap(),
+            &noisy(512, 384, false),
+            [4000, 3000],
+        );
+        cache.flush();
+        let share = cache.pool_usage(&watched);
+        assert_eq!(share.1, 2);
+        let general = cache.general_usage();
+        assert_eq!(general.1, 1);
+        drop(cache);
+        // Opened again: each share counted before the writer opens the file
+        // (the watched folder's row in Settings).
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cache.stats().entries == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cache.pool_usage(&watched), share);
+        assert_eq!(cache.general_usage(), general);
+        // The writer counts again when it opens: the same.
+        cache.set_pools(pools());
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched), share);
+        assert_eq!(cache.general_usage(), general);
+        assert_eq!(cache.stats().writes, 0);
+    }
+    #[test]
+    fn one_folders_thumbnails_are_made_again_and_no_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let folder = dir.path().join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let inside: Vec<PathBuf> = (0..(REMAKE_BATCH + 6))
+            .map(|i| source(&folder, &format!("{i:03}.jpg")))
+            .collect();
+        let outside = source(dir.path(), "outside.jpg");
+        for path in inside.iter().chain([&outside]) {
+            cache.store(
+                cache.token(path, Kind::Thumbnail).unwrap(),
+                &noisy(64, 48, false),
+                [4000, 3000],
+            );
+        }
+        // Made at 512 px (a small stand-in: what counts is the size kept).
+        cache.flush();
+        Connection::open(root.join(DATABASE))
+            .unwrap()
+            .execute("UPDATE thumbnails SET side=512", [])
+            .unwrap();
+        let big = &inside[3];
+        cache.store(
+            cache.token(big, Kind::Thumbnail).unwrap(),
+            &noisy(512, 384, false),
+            [4000, 3000],
+        );
+        let outside_big = source(dir.path(), "outside-big.jpg");
+        cache.store(
+            cache.token(&outside_big, Kind::Thumbnail).unwrap(),
+            &noisy(512, 384, false),
+            [4000, 3000],
+        );
+        cache.flush();
+        // Listed but never stored: looked at all the same.
+        let mut listed = inside.clone();
+        listed.push(folder.join("not-stored.jpg"));
+
+        cache.remake_images(256, "folder".into(), &listed);
+        let done = wait_remade(&cache);
+        assert!(
+            done.finished && !done.stopped && done.error.is_none(),
+            "{done:?}"
+        );
+        assert_eq!(done.only.as_deref(), Some("folder"));
+        assert_eq!(
+            (done.examined, done.total),
+            (listed.len() as u64, listed.len() as u64)
+        );
+        // The folder's (in more than one turn) are 256 px, and only those.
+        assert_eq!(done.shrunk, inside.len() as u64, "{done:?}");
+        assert_eq!(longer_side(&cache, big, Kind::Thumbnail), Some(256));
+        assert_eq!(
+            longer_side(&cache, &outside_big, Kind::Thumbnail),
+            Some(512)
+        );
+        let side_of = |path: &Path| -> i64 {
+            Connection::open(root.join(DATABASE))
+                .unwrap()
+                .query_row(
+                    "SELECT side FROM thumbnails WHERE key=?1",
+                    params![cache.token(path, Kind::Thumbnail).unwrap().key],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        // The stand-in in the second turn: its size as it is now is kept.
+        assert_eq!(side_of(&inside[REMAKE_BATCH + 5]), 64);
+        assert_eq!(side_of(&outside), 512);
+        totals_match(&cache, &root);
     }
     #[test]
     fn thumbnails_are_made_again_at_another_size_from_their_stored_copies() {

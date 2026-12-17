@@ -119,6 +119,42 @@ pub fn draw(ui: &mut egui::Ui, sample: &Sample, tile: Vec2, room: Vec2) -> bool 
     view != shown
 }
 
+/// The samples side by side, each with its caption under it, within the
+/// width there is. Returns whether any was cut to the room.
+pub fn row(
+    ui: &mut egui::Ui,
+    shown: &[&Sample],
+    tile: Vec2,
+    caption: impl Fn(&Sample) -> egui::RichText,
+) -> bool {
+    const GAP: f32 = 16.;
+    let room = Vec2::new(column(ui.available_width(), shown.len(), GAP), 360.);
+    let mut cut = false;
+    ui.horizontal_top(|ui| {
+        // The row's own item spacing is the only gap between the samples, so
+        // the sum in `column` is exact.
+        ui.spacing_mut().item_spacing.x = GAP;
+        for sample in shown {
+            ui.vertical(|ui| {
+                // The caption wraps under its image.
+                ui.set_max_width(room.x);
+                cut |= draw(ui, sample, tile, room);
+                ui.label(caption(sample));
+            });
+        }
+    });
+    cut
+}
+
+/// The width of each of `n` columns laid side by side with `gap` between
+/// them so that the row stays inside `width` (a whole point less, for
+/// rounding): a wider row would widen the settings window, and the next
+/// frame's row with it.
+fn column(width: f32, n: usize, gap: f32) -> f32 {
+    let n = n.max(1) as f32;
+    ((width - gap * (n - 1.) - 1.) / n).floor().max(80.)
+}
+
 /// The size (points) an image of `size` pixels is drawn at in a grid tile
 /// whose image box is `tile` (as `Viewer::grid` draws it).
 pub fn drawn_size(size: [u32; 2], tile: Vec2) -> Vec2 {
@@ -130,6 +166,65 @@ pub fn drawn_size(size: [u32; 2], tile: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_of_samples_never_widens_the_window_it_is_in() {
+        let ctx = egui::Context::default();
+        let sample = |side: u32, size: [u32; 2]| Sample {
+            side,
+            bytes: 12_345,
+            size,
+            texture: ctx.load_texture(
+                "sample",
+                egui::ColorImage::new([4, 4], Color32::WHITE),
+                Default::default(),
+            ),
+        };
+        let samples = [sample(256, [256, 171]), sample(512, [512, 341])];
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
+        // One sample, two, one again (as when the size is changed), each for
+        // a few frames, with large tiles (cut to the room) and small ones.
+        for tile in [Vec2::splat(400.), Vec2::splat(120.)] {
+            let mut widths = Vec::new();
+            for n in [1, 2, 2, 1, 2] {
+                for _ in 0..4 {
+                    let shown: Vec<&Sample> = samples.iter().take(n).collect();
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let shown_in = egui::Window::new("Settings")
+                                .default_width(750.)
+                                .resizable(true)
+                                .show(ctx, |ui| {
+                                    // Settings pages fill the window's width.
+                                    ui.separator();
+                                    row(ui, &shown, tile, |s| {
+                                        egui::RichText::new(format!(
+                                            "{} px (the largest) · this image 12.1 KiB",
+                                            s.side
+                                        ))
+                                    })
+                                })
+                                .unwrap();
+                            widths.push(shown_in.response.rect.width());
+                        },
+                    );
+                }
+            }
+            // The first frame lays the window out; after that it keeps its width.
+            let settled = widths[1];
+            assert!(
+                widths[1..].iter().all(|w| (w - settled).abs() < 0.5),
+                "{tile:?}: {widths:?}"
+            );
+        }
+        assert_eq!(column(749., 2, 16.), 366.);
+        assert_eq!(column(749., 1, 16.), 748.);
+        assert_eq!(column(100., 2, 16.), 80.);
+    }
 
     #[test]
     fn samples_are_stored_at_each_size_and_drawn_as_a_grid_tile() {
