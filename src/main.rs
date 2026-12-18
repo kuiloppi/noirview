@@ -32,6 +32,7 @@ mod metadata;
 mod model;
 mod move_history;
 mod operations;
+mod pointer;
 mod pregen;
 mod repaint;
 mod resize;

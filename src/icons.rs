@@ -47,6 +47,21 @@ pub enum Icon {
     FloatingMove,
     /// Keep the original file names: a name label with text lines.
     KeepNames,
+    /// Browsing in order: dots along an arrow.
+    InOrder,
+    /// Random browsing: a die.
+    Random,
+    /// Random both ways (no history): a die over a two-way arrow.
+    RandomBothWays,
+    /// Shuffle both ways (no history): crossing arrows over a two-way arrow.
+    ShuffleBothWays,
+}
+/// A two-way arrow along the bottom of an order icon: both directions are
+/// random (no history).
+fn both_ways(path: &impl Fn(&[(f32, f32)], bool)) {
+    path(&[(-9., 7.), (9., 7.)], false);
+    path(&[(-6., 4.5), (-9., 7.), (-6., 9.5)], false);
+    path(&[(6., 4.5), (9., 7.), (6., 9.5)], false);
 }
 pub fn paint(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32) {
     let s = Stroke::new(1.7_f32, color);
@@ -363,6 +378,43 @@ pub fn paint(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32) {
             path(&[(-9., 5.), (-4., 5.), (4., -5.), (9., -5.)], false);
             path(&[(6., -8.), (9., -5.), (6., -2.)], false);
             path(&[(6., 2.), (9., 5.), (6., 8.)], false);
+        }
+        Icon::InOrder => {
+            line((-9., 0.), (8., 0.));
+            path(&[(4., -4.), (8.5, 0.), (4., 4.)], false);
+            for x in [-8., -3.] {
+                p.circle_filled(pt(x, 0.), 2.2, color);
+            }
+        }
+        Icon::Random => {
+            p.rect_stroke(
+                Rect::from_center_size(center, Vec2::splat(15.)),
+                3.,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            for (x, y) in [(-3.5, -3.5), (0., 0.), (3.5, 3.5)] {
+                p.circle_filled(pt(x, y), 1.5, color);
+            }
+        }
+        Icon::RandomBothWays => {
+            p.rect_stroke(
+                Rect::from_center_size(pt(0., -3.), Vec2::splat(11.)),
+                2.5,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            for (x, y) in [(-2.5, -5.5), (0., -3.), (2.5, -0.5)] {
+                p.circle_filled(pt(x, y), 1.2, color);
+            }
+            both_ways(&path);
+        }
+        Icon::ShuffleBothWays => {
+            path(&[(-9., -7.), (-4., -7.), (4., 0.), (9., 0.)], false);
+            path(&[(-9., 0.), (-4., 0.), (4., -7.), (9., -7.)], false);
+            path(&[(6.5, -9.5), (9., -7.), (6.5, -4.5)], false);
+            path(&[(6.5, -2.5), (9., 0.), (6.5, 2.5)], false);
+            both_ways(&path);
         }
         Icon::FloatingTrash => {
             p.circle_stroke(center, 10., s);

@@ -75,6 +75,15 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "fast_browse_ahead",
         "keep_previous_image",
         "fullscreen_image_only",
+        "fullscreen_hide_pointer",
+        "pointer_hide_ms",
+        "pointer_show_px",
+        "pointer_dot",
+        "pointer_dot_ring",
+        "pointer_dot_color",
+        "pointer_dot_size",
+        "pointer_dot_opacity",
+        "pointer_dot_soft_px",
         "image_title_folder",
         "path_forward_slashes",
         "path_tail_settings",
@@ -182,6 +191,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
     &[
         "bar_width",
         "tags_max_width",
+        "tag_symbols",
         "bar_height",
         "bar_bottom",
         "bar_bottom_grid",
@@ -220,6 +230,10 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "delete_undo_size",
         "delete_lock_size",
         "delete_lock_icon",
+        "delete_marking_default",
+        "delete_small_show",
+        "delete_small_fade_in",
+        "delete_small_fade_out",
         "delete_counter",
         "delete_counter_size",
         "delete_counter_gap",
@@ -239,6 +253,10 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "move_restore_size",
         "move_lock_size",
         "move_lock_icon",
+        "move_marking_default",
+        "move_small_show",
+        "move_small_fade_in",
+        "move_small_fade_out",
         "move_marked_color",
         "move_counter",
         "move_counter_size",
@@ -364,6 +382,8 @@ const SETTINGS_PROFILES: usize = 9;
 const NO_PROFILE: &str = "None";
 const TAG_YELLOW: Color32 = Color32::from_rgb(245, 202, 83);
 const MUTED: Color32 = Color32::from_rgb(130, 142, 156);
+/// The caching ring's track: light grey.
+const CACHE_RING_TRACK: Color32 = Color32::from_gray(150);
 /// One keyword save: its images and the words, added or (from the keyword
 /// editor) replacing the image's own.
 #[derive(Serialize, Deserialize)]
@@ -581,6 +601,8 @@ enum Event {
     ExtraBackup(PathBuf),
     ThumbnailCacheDir(PathBuf),
     FirstViewFolder(PathBuf),
+    /// The folder moves are meant to go to.
+    MoveExpected(PathBuf),
     /// A folder chosen for the favorite folders (new, or replacing one).
     FavoriteFolder(PathBuf),
     /// Where a kind of file dialog was when it closed.
@@ -759,6 +781,8 @@ enum Dialog {
     /// Set this Settings page back to the defaults?
     ResetSettingsPage(usize),
     Move(MovePlan),
+    /// The move goes to another folder than the one set: move anyway?
+    MoveElsewhere(MovePlan),
     Conflict(Vec<MoveItem>),
     Restore(PathBuf),
     Recover(PathBuf),
@@ -953,6 +977,24 @@ impl Hover {
         self.found(ui, r.rect, &text);
         self.watch(r, danger).clicked()
     }
+    /// A button with its hover text.
+    fn button_tip(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        active: bool,
+        enabled: bool,
+        danger: bool,
+        tip: Option<String>,
+    ) -> bool {
+        let r = ui.add_enabled(enabled, egui::Button::new(label).selected(active));
+        self.found(ui, r.rect, label);
+        let r = match tip {
+            Some(tip) => r.on_hover_text(tip),
+            None => r,
+        };
+        self.watch(r, danger).clicked()
+    }
     fn icon(
         &mut self,
         ui: &mut egui::Ui,
@@ -1109,6 +1151,16 @@ impl Hover {
         self.found(ui, r.rect, label);
         self.watch(r, false);
     }
+    /// An opacity down to nearly none (finer near none).
+    fn opacity(&mut self, ui: &mut egui::Ui, value: &mut f32, label: &str) {
+        let r = ui.add(
+            egui::Slider::new(value, 0.001..=1.0)
+                .logarithmic(true)
+                .text(label),
+        );
+        self.found(ui, r.rect, label);
+        self.watch(r, false);
+    }
     /// A number typed or dragged, without an upper limit to speak of.
     fn number(&mut self, ui: &mut egui::Ui, value: &mut usize, suffix: &str, label: &str) {
         let r = ui
@@ -1216,6 +1268,7 @@ enum TagAction {
     Favorites,
     Additional,
     Lock,
+    Clear,
     Remove,
     Save,
 }
@@ -1224,6 +1277,8 @@ struct TagControls {
     additional: bool,
     locked: bool,
     enabled: bool,
+    /// Additional, Lock and Clear as symbols.
+    symbols: bool,
 }
 struct TagView {
     width: f32,
@@ -1272,6 +1327,61 @@ struct WatchState {
 /// Opacity of the hover-preview circle at `gap` px outside it (negative =
 /// inside): full inside; within `reveal` px outside it fainter, fading in
 /// as the pointer approaches when `fade` is on; hidden farther away.
+/// An arc of a circle from the top, clockwise, over `fraction` of it.
+fn paint_arc(painter: &egui::Painter, center: Pos2, radius: f32, fraction: f32, stroke: Stroke) {
+    let fraction = fraction.clamp(0., 1.);
+    if fraction <= 0. {
+        return;
+    }
+    let steps = ((96. * fraction).ceil() as usize).max(2);
+    let points: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2
+                + std::f32::consts::TAU * fraction * i as f32 / steps as f32;
+            center + Vec2::new(a.cos(), a.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, stroke));
+}
+/// The background caching ring of the grid bar: a light grey track and the
+/// part done in white, always the same size (the bar keeps its width).
+fn cache_ring(ui: &mut egui::Ui, fraction: f32) -> egui::Response {
+    let side = (ui.spacing().interact_size.y * 0.72).round();
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let width = (side / 8.).clamp(1.5, 3.);
+        let radius = side / 2. - width / 2.;
+        painter.circle_stroke(rect.center(), radius, Stroke::new(width, CACHE_RING_TRACK));
+        paint_arc(
+            painter,
+            rect.center(),
+            radius,
+            fraction,
+            Stroke::new(width, Color32::WHITE),
+        );
+    }
+    response
+}
+/// The caching ring's hover text.
+fn cache_ring_text(p: &crate::pregen::Progress, what: &str, paused: bool) -> String {
+    let percent = p.done * 100 / p.total.max(1);
+    if p.full {
+        format!(
+            "Thumbnail cache full: {} / {} images cached ({percent}%).\nIncrease Settings > Performance > Thumbnail disk cache to cache the whole folder.",
+            p.done, p.total
+        )
+    } else if p.done >= p.total {
+        format!("Folder cached: {what} of all {} images ready.", p.total)
+    } else {
+        format!(
+            "Caching {what}: {} / {} ({percent}%){}.\nAggressive image loading: background pass over the open folder. Pauses while you use NoirView, while the window is not active and during keyword indexing.",
+            p.done,
+            p.total,
+            if paused { ", paused" } else { "" }
+        )
+    }
+}
 fn ring_alpha(gap: f32, reveal: f32, fade: bool, opacity: f32) -> Option<u8> {
     let full = opacity.clamp(0.004, 1.) * 255.;
     if gap <= 0. {
@@ -1357,6 +1467,17 @@ fn order_choice_label(order: crate::model::Order, no_history: bool) -> String {
     match (order, no_history) {
         (crate::model::Order::Sequential, _) | (_, false) => order.label().to_owned(),
         (_, true) => format!("{} (no hist.)", order.label()),
+    }
+}
+/// The browsing order button's symbol: each choice its own.
+fn order_icon(order: crate::model::Order, no_history: bool) -> Icon {
+    use crate::model::Order;
+    match (order, no_history) {
+        (Order::Sequential, _) => Icon::InOrder,
+        (Order::Random, false) => Icon::Random,
+        (Order::Shuffle, false) => Icon::Order,
+        (Order::Random, true) => Icon::RandomBothWays,
+        (Order::Shuffle, true) => Icon::ShuffleBothWays,
     }
 }
 /// The order choices: In order, Random, Shuffle and both without history.
@@ -1597,7 +1718,7 @@ fn spoken_duration(d: Duration) -> String {
 /// The GUID under which Windows keeps a file dialog's position, size and
 /// last folder: one per kind of dialog, the same in every NoirView version.
 fn dialog_guid(kind: &str) -> u128 {
-    const KINDS: [&str; 13] = [
+    const KINDS: [&str; 14] = [
         "open",
         "file",
         "destination",
@@ -1612,6 +1733,7 @@ fn dialog_guid(kind: &str) -> u128 {
         "other",
         // New kinds after "other": the earlier ones keep their GUIDs.
         "first_view_folder",
+        "move_expected",
     ];
     let index = KINDS.iter().position(|k| *k == kind).unwrap_or(11); // "other"
     0x6e6f_6972_7669_4577_9d4c_3a51_7e20_0000 + index as u128
@@ -1860,6 +1982,7 @@ const TOOL_BUTTONS: &[(&str, &str, Icon, Place)] = &[
     ("favorites", "Favorites", Icon::Heart, Place::Bar),
     ("filter", "Filter", Icon::Filter, Place::Bar),
     ("order", "Browsing order", Icon::Order, Place::Bar),
+    ("sort", "Sort images", Icon::Sort, Place::Bar),
     ("slideshow", "Slideshow", Icon::Slideshow, Place::Bar),
     ("grid", "Thumbnail grid", Icon::Grid, Place::Bar),
     ("music", "Music", Icon::Music, Place::Bar),
@@ -2415,6 +2538,72 @@ fn paint_place_above(
 }
 /// A small round button beside a floating button (×, restore, lock),
 /// dark, with `opacity` and a border unless `border` is none.
+/// How much of a floating button's small button shows (0–1): always, or
+/// while the pointer is over the button (`over_button`, its small buttons
+/// included) or over the small button itself, fading in and out over the
+/// milliseconds set.
+fn rim_reveal(
+    ctx: &egui::Context,
+    id: Id,
+    show: &str,
+    fade: (f32, f32),
+    over_button: bool,
+    over_itself: bool,
+) -> f32 {
+    let target = match show {
+        "button" => over_button || over_itself,
+        "itself" => over_itself,
+        _ => return 1.,
+    };
+    let ms = if target { fade.0 } else { fade.1 };
+    let k = ctx.animate_value_with_time(id, if target { 1. } else { 0. }, (ms / 1000.).max(0.));
+    if k > 0. && k < 1. {
+        ctx.request_repaint();
+    }
+    k
+}
+/// The pointer over a small button (a little round it, so it is found
+/// before it shows).
+fn over_small(ctx: &egui::Context, at: Pos2, size: f32) -> bool {
+    ctx.pointer_hover_pos()
+        .is_some_and(|p| p.distance(at) <= size / 2. + 3.)
+}
+/// The rim buttons' choices in Settings: when they show and their fades.
+fn rim_controls(
+    ui: &mut egui::Ui,
+    h: &mut Hover,
+    what: &str,
+    show: &mut String,
+    fade_in: &mut f32,
+    fade_out: &mut f32,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("{what}'s small buttons (×, restore, lock) show"));
+        for (value, name) in [
+            ("always", "Always"),
+            ("button", "Over the button"),
+            ("itself", "Over each one"),
+        ] {
+            if h.button(ui, name, show == value, true, false) {
+                *show = value.to_owned();
+            }
+        }
+    });
+    if show != "always" {
+        h.slider(
+            ui,
+            fade_in,
+            0.0..=2000.0,
+            &format!("{what}'s small buttons: fade in (ms)"),
+        );
+        h.slider(
+            ui,
+            fade_out,
+            0.0..=4000.0,
+            &format!("{what}'s small buttons: fade out (ms)"),
+        );
+    }
+}
 fn float_small_button(
     ui: &mut egui::Ui,
     at: Pos2,
@@ -2517,6 +2706,9 @@ fn tag_picker_ui(
     let row_height = (ui.text_style_height(&egui::TextStyle::Button) + padding.y * 2.)
         .ceil()
         .max(ui.spacing().interact_size.y);
+    let labels = controls.as_ref().map_or_else(Vec::new, |c| {
+        crate::tags::control_labels(c.symbols, picker.additional_count(), c.locked)
+    });
     let style = crate::tags::RowStyle {
         font: font.clone(),
         padding,
@@ -2528,7 +2720,7 @@ fn tag_picker_ui(
             + ui.spacing().scroll.bar_inner_margin
             + ui.spacing().scroll.bar_outer_margin,
         pixels_per_point: ui.ctx().pixels_per_point(),
-        controls: controls.is_some(),
+        controls: labels.clone(),
     };
     if picker.arrange(width, style, |name| {
         ui.painter()
@@ -2538,11 +2730,7 @@ fn tag_picker_ui(
     }) {
         ui.ctx().request_repaint();
     }
-    let control_count = if controls.is_some() {
-        crate::tags::CONTROLS.len()
-    } else {
-        0
-    };
+    let control_count = labels.len();
     let fixed = picker.rows.fixed;
     let row_count = picker.rows.ranges.len();
     let fixed_height = fixed as f32 * (row_height + ui.spacing().item_spacing.y);
@@ -2559,8 +2747,26 @@ fn tag_picker_ui(
                         1 => (false, c.enabled && c.favorites, false),
                         2 => (c.additional, true, false),
                         3 => (c.locked, true, false),
-                        4 => (false, c.enabled && !selected.is_empty(), true),
+                        4 => (false, !selected.is_empty(), false),
+                        5 => (false, c.enabled && !selected.is_empty(), true),
                         _ => (false, c.enabled && !selected.is_empty(), false),
+                    };
+                    let tip = match item {
+                        2 => Some(format!(
+                            "{} Additional keywords ({}): keywords found in images, not made here",
+                            if c.additional { "Hide" } else { "Show" },
+                            picker.additional_count()
+                        )),
+                        3 => Some(
+                            if c.locked {
+                                "Unlock: the palette closes as usual"
+                            } else {
+                                "Lock: the palette stays open"
+                            }
+                            .to_owned(),
+                        ),
+                        4 => Some("Clear the selected tags".to_owned()),
+                        _ => None,
                     };
                     if item == 1 {
                         // Top centre of the Favorite button: its chooser opens above.
@@ -2568,13 +2774,14 @@ fn tag_picker_ui(
                         ui.ctx()
                             .data_mut(|d| d.insert_temp(Id::new("tag_favorite_top"), top));
                     }
-                    if hover.button(ui, crate::tags::CONTROLS[item], active, allow, danger) {
+                    if hover.button_tip(ui, labels[item].as_str(), active, allow, danger, tip) {
                         actions.push(
                             [
                                 TagAction::Create,
                                 TagAction::Favorites,
                                 TagAction::Additional,
                                 TagAction::Lock,
+                                TagAction::Clear,
                                 TagAction::Remove,
                                 TagAction::Save,
                             ][item],
@@ -2832,6 +3039,10 @@ pub struct Viewer {
     panel_bottom: Option<f32>,
     /// The toolbar's Order choice, above its icon.
     order_menu: Option<Rect>,
+    /// The toolbar's Sort choice, above its icon.
+    sort_menu: Option<Rect>,
+    /// Fullscreen: hides the resting pointer.
+    pointer_hider: crate::pointer::Hider,
     /// The Prompt and seed window, opened for this image.
     prompt_window: Option<PathBuf>,
     /// The window follows the shown image (opened from the big image's
@@ -3225,6 +3436,8 @@ impl Viewer {
             grid_menu: None,
             panel_bottom: None,
             order_menu: None,
+            sort_menu: None,
+            pointer_hider: Default::default(),
             prompt_window: None,
             prompt_follows: false,
             move_mode: false,
@@ -3570,6 +3783,10 @@ impl Viewer {
                     .set_title("Folder for first views")
                     .pick_folder()
                     .map(Event::FirstViewFolder),
+                "move_expected" => dialog
+                    .set_title("Folder moves are meant to go to")
+                    .pick_folder()
+                    .map(Event::MoveExpected),
                 "restore" => dialog
                     .add_filter("NoirView backup", &["json"])
                     .pick_file()
@@ -4105,18 +4322,13 @@ impl Viewer {
                     radius,
                     Stroke::new(ring, color(s.back_ring_color, 0.25)),
                 );
-                let steps = ((96. * fraction).ceil() as usize).max(2);
-                let points: Vec<Pos2> = (0..=steps)
-                    .map(|i| {
-                        let a = -std::f32::consts::FRAC_PI_2
-                            + std::f32::consts::TAU * fraction * i as f32 / steps as f32;
-                        center + Vec2::new(a.cos(), a.sin()) * radius
-                    })
-                    .collect();
-                painter.add(egui::Shape::line(
-                    points,
+                paint_arc(
+                    painter,
+                    center,
+                    radius,
+                    fraction,
                     Stroke::new(ring, color(s.back_ring_color, 1.)),
-                ));
+                );
                 let font = s.back_text_size.clamp(8., 48.);
                 let white = Color32::from_white_alpha((255. * opacity) as u8);
                 // A left-pointing triangle over the word.
@@ -4788,6 +5000,10 @@ impl Viewer {
                     Err(error) => self.notify(format!("Cannot clear thumbnail cache: {error}")),
                 },
                 Event::Open(p) => self.open(p),
+                Event::MoveExpected(p) => {
+                    self.lib.settings.move_expected = p;
+                    self.changed();
+                }
                 Event::Destination(p) => {
                     self.lib.settings.destination = p;
                     if let Some(Dialog::Move(plan)) = &mut self.dialog {
@@ -4994,7 +5210,11 @@ impl Viewer {
                         // marks left (if any).
                         self.exit_move_grid();
                     }
-                    if self.delete_marking && self.delete_selection.is_empty() && !self.grid {
+                    if self.delete_marking
+                        && self.delete_selection.is_empty()
+                        && !self.grid
+                        && !self.lib.settings.delete_marking_default
+                    {
                         self.delete_marking = false;
                     }
                     self.notify(format!("Moved {} image(s) to Recycle Bin", done.len()));
@@ -6573,6 +6793,54 @@ impl Viewer {
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+    }
+    /// Fullscreen pointer, after everything else this frame: hidden while
+    /// it rests (until moved far enough), drawn as a dot or a ring if chosen.
+    fn fullscreen_pointer(&mut self, ctx: &egui::Context) {
+        let s = &self.lib.settings;
+        let pos = ctx
+            .input(|i| i.pointer.hover_pos())
+            .filter(|_| self.fullscreen);
+        // The magnifier hides it already: the lens shows where it is.
+        let lens = ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+        let hidden = if s.fullscreen_hide_pointer {
+            // Over the bar, a menu or a window, and while a button is held,
+            // it stays.
+            let over_controls = pos.is_some_and(|p| {
+                ctx.layer_id_at(p)
+                    .is_some_and(|l| l.order != egui::Order::Background)
+            });
+            let may_hide = !over_controls
+                && !ctx.input(|i| i.pointer.any_down())
+                && !ctx.memory(|m| m.any_popup_open());
+            let (hidden, again) = self.pointer_hider.update(
+                pos,
+                Instant::now(),
+                Duration::from_millis(s.pointer_hide_ms),
+                s.pointer_show_px,
+                may_hide,
+            );
+            if let Some(again) = again {
+                ctx.request_repaint_after(again);
+            }
+            hidden
+        } else {
+            self.pointer_hider = Default::default();
+            false
+        };
+        let Some(pos) = pos else {
+            return;
+        };
+        if hidden {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else if s.pointer_dot && !lens {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Debug,
+                Id::new("fullscreen_pointer"),
+            ));
+            painter.add(crate::pointer::mesh(pos, &pointer_look(s)));
+        }
     }
     fn toggle_slideshow(&mut self) {
         if self.visible.is_empty() {
@@ -10358,46 +10626,34 @@ impl Viewer {
             }
         }
         if let Some(p) = self.images.pregen_progress() {
-            if p.full {
-                ui.label(RichText::new("· thumbnail cache full").color(MUTED))
-                    .on_hover_text("Increase Settings > Performance > Thumbnail disk cache to cache the whole folder");
-            } else if p.done < p.total {
+            let what = if self
+                .visible
+                .first()
+                .is_some_and(|path| self.lib.settings.first_views_for(&path))
+            {
+                "first views"
+            } else {
+                "thumbnails"
+            };
+            let paused = if p.done < p.total && !p.full {
                 // Progress advances in the background; refresh it gently.
                 ui.ctx().request_repaint_after(Duration::from_millis(500));
                 let now = Instant::now();
                 if !crate::pregen::quiet() {
                     self.pregen_paused_at = Some(now);
                 }
-                let paused = if paused_shown(self.pregen_paused_at, now) {
+                let paused = paused_shown(self.pregen_paused_at, now);
+                if paused {
                     ui.ctx().request_repaint_after(PAUSED_HELD);
-                    " (paused)"
-                } else {
-                    ""
-                };
-                let what = if self
-                    .visible
-                    .first()
-                    .is_some_and(|path| self.lib.settings.first_views_for(&path))
-                {
-                    "first views"
-                } else {
-                    "thumbnails"
-                };
-                let (text, widest) = if compact {
-                    (
-                        format!("· cache {}%{paused}", p.done * 100 / p.total.max(1)),
-                        "· cache 100% (paused)".to_owned(),
-                    )
-                } else {
-                    (
-                        format!("· caching {what} {} / {}{paused}", p.done, p.total),
-                        format!("· caching {what} {} / {} (paused)", p.total, p.total),
-                    )
-                };
-                // The bar keeps its width when *(paused)* comes and goes.
-                fixed_label(ui, text, widest, true)
-                    .on_hover_text("Aggressive image loading: background pass over the open folder. Pauses while you use NoirView, while the window is not active and during keyword indexing.");
-            }
+                }
+                paused
+            } else {
+                false
+            };
+            ui.label(RichText::new("·").color(MUTED));
+            // Shown also when done, so the bar keeps its width.
+            cache_ring(ui, p.done as f32 / p.total.max(1) as f32)
+                .on_hover_text(cache_ring_text(&p, what, paused));
         }
         if !compact {
             let hint = if self.grid_normal {
@@ -10589,6 +10845,30 @@ impl Viewer {
         });
         if done || elsewhere {
             self.order_menu = None;
+        }
+    }
+    /// The toolbar's sort choice, above its icon. It stays open (a second
+    /// click on the chosen key turns the direction) until a click elsewhere.
+    fn sort_chooser(&mut self, ctx: &egui::Context) {
+        let Some(button) = self.sort_menu.filter(|_| self.toolbar_shown()) else {
+            self.sort_menu = None;
+            return;
+        };
+        let mut chosen = None;
+        let rect = above(ctx, Id::new("sort_chooser"), button.center_top(), |ui| {
+            chosen = self.sort_choices(ui);
+        });
+        if let Some((key, desc)) = chosen {
+            self.set_sort(key, desc);
+        }
+        let elsewhere = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !rect.contains(p) && !button.contains(p))
+        });
+        if elsewhere {
+            self.sort_menu = None;
         }
     }
     fn set_page_order(&mut self, order: crate::model::Order) {
@@ -11250,10 +11530,11 @@ impl Viewer {
             }
             "order" => {
                 let order = self.lib.settings.order;
+                let both = self.lib.settings.random_wheel_both;
                 let response = self.hover.icon_response(
                     ui,
-                    Icon::Order,
-                    &format!("Browsing order: {}", order.label()),
+                    order_icon(order, both),
+                    &format!("Browsing order: {}", order_choice_label(order, both)),
                     self.order_menu.is_some(),
                     true,
                     None,
@@ -11261,6 +11542,27 @@ impl Viewer {
                 );
                 if response.clicked() {
                     self.order_menu = match self.order_menu {
+                        Some(_) => None,
+                        None => Some(response.rect),
+                    };
+                }
+            }
+            "sort" => {
+                let (key, desc) = (
+                    self.lib.settings.sort_key,
+                    self.lib.settings.sort_descending,
+                );
+                let response = self.hover.icon_response(
+                    ui,
+                    Icon::Sort,
+                    &format!("Sort images: {}", sort_label(key, desc)),
+                    self.sort_menu.is_some(),
+                    true,
+                    None,
+                    false,
+                );
+                if response.clicked() {
+                    self.sort_menu = match self.sort_menu {
                         Some(_) => None,
                         None => Some(response.rect),
                     };
@@ -11725,6 +12027,7 @@ impl Viewer {
             additional: self.tag_picker.show_additional,
             locked: self.tag_locked,
             enabled,
+            symbols: self.lib.settings.tag_symbols,
         };
         let actions = ui
             .push_id("tag_palette", |ui| {
@@ -11764,6 +12067,7 @@ impl Viewer {
                         .restrict_selection(&self.lib, &mut self.selected_tags);
                 }
                 TagAction::Lock => self.tag_locked = !self.tag_locked,
+                TagAction::Clear => self.selected_tags.clear(),
                 TagAction::Remove => {
                     if !self.selected_tags.is_empty() {
                         self.dialog = Some(Dialog::RemoveTags(self.selected_tags.clone()));
@@ -11816,8 +12120,16 @@ impl Viewer {
             if self.marking {
                 self.enter_move_grid();
             } else {
-                self.move_float = !self.move_float;
+                self.toggle_move_float();
             }
+        }
+    }
+    /// The bar's Move button clicked while not marking: the floating Move
+    /// button shows or goes; shown, it marks from the start (option).
+    fn toggle_move_float(&mut self) {
+        self.move_float = !self.move_float;
+        if self.move_float && self.lib.settings.move_marking_default {
+            self.marking = true;
         }
     }
     fn stop_marking(&mut self) {
@@ -12043,7 +12355,7 @@ impl Viewer {
         let allowed = usable && self.dialog.is_none() && !self.settings && focused && !escape;
         let (step, warp) = self.float_lock.step(button, zone, pointer, clicks, allowed);
         let c = s.float_lock_color;
-        let alpha = (c[3] as f32 * s.float_lock_opacity.clamp(0.02, 1.)) as u8;
+        let alpha = (c[3] as f32 * s.float_lock_opacity.clamp(0., 1.)) as u8;
         let p = ui.painter();
         p.circle_filled(
             zone.0,
@@ -12215,12 +12527,27 @@ impl Viewer {
                 }
                 let small = s.move_close_size;
                 let close = small_center(center, radius, small, small, s.move_close_angle, 0.);
+                // The small buttons show always, or over the button or
+                // themselves (option), fading.
+                let over_button = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
+                let reveal = |name: &str, at: Pos2, size: f32| {
+                    rim_reveal(
+                        ctx,
+                        Id::new(("move_rim", name)),
+                        &s.move_small_show,
+                        (s.move_small_fade_in, s.move_small_fade_out),
+                        over_button,
+                        over_small(ctx, at, size),
+                    )
+                };
+                let close_k = reveal("close", close, small);
+                let close_opacity = s.move_close_opacity * close_k;
                 let r = float_small_button(
                     ui,
                     close,
                     small,
                     Id::new("move_close"),
-                    s.move_close_opacity,
+                    close_opacity,
                     border,
                 )
                 .on_hover_text("Hide the floating Move button");
@@ -12230,7 +12557,7 @@ impl Viewer {
                     egui::Align2::CENTER_CENTER,
                     "×",
                     egui::FontId::proportional(small * 0.7),
-                    Color32::from_white_alpha((255. * s.move_close_opacity) as u8),
+                    Color32::from_white_alpha((255. * close_opacity) as u8),
                 );
                 let at = small_center(
                     center,
@@ -12245,7 +12572,7 @@ impl Viewer {
                     at,
                     s.move_lock_size,
                     Id::new("move_lock"),
-                    s.move_lock_opacity,
+                    s.move_lock_opacity * reveal("lock", at, s.move_lock_size),
                     border,
                     s.move_pos_locked,
                     s.move_lock_icon,
@@ -12267,12 +12594,14 @@ impl Viewer {
                         s.move_close_angle,
                         1.,
                     );
+                    let restore_opacity =
+                        s.move_restore_opacity * reveal("restore", at, s.move_restore_size);
                     let r = float_small_button(
                         ui,
                         at,
                         s.move_restore_size,
                         Id::new("move_restore"),
-                        s.move_restore_opacity,
+                        restore_opacity,
                         border,
                     )
                     .on_hover_text(format!(
@@ -12284,7 +12613,7 @@ impl Viewer {
                         ui.painter(),
                         at,
                         Icon::Restore,
-                        Color32::from_white_alpha((255. * s.move_restore_opacity) as u8),
+                        Color32::from_white_alpha((255. * restore_opacity) as u8),
                     );
                     if r.clicked() {
                         self.dialog = Some(Dialog::RestoreMarks);
@@ -12359,6 +12688,10 @@ impl Viewer {
             self.delete_float_grid = on;
         } else {
             self.delete_float_single = on;
+            // Marking from the start (option).
+            if on && self.lib.settings.delete_marking_default {
+                self.delete_marking = true;
+            }
         }
     }
     fn floating_delete(&mut self, ctx: &egui::Context) {
@@ -12535,12 +12868,26 @@ impl Viewer {
                 });
                 let small = s.close_size;
                 let close = small_center(center, radius, small, small, s.close_angle, 0.);
+                // The small buttons show always, or over the button or
+                // themselves (option), fading.
+                let over_button = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
+                let reveal = |name: &str, at: Pos2, size: f32| {
+                    rim_reveal(
+                        ctx,
+                        Id::new(("trash_rim", name)),
+                        &s.delete_small_show,
+                        (s.delete_small_fade_in, s.delete_small_fade_out),
+                        over_button,
+                        over_small(ctx, at, size),
+                    )
+                };
+                let close_opacity = s.delete_close_opacity * reveal("close", close, small);
                 let r = float_small_button(
                     ui,
                     close,
                     small,
                     Id::new("trash_close"),
-                    s.delete_close_opacity,
+                    close_opacity,
                     border,
                 )
                 .on_hover_text("Hide the floating trash button");
@@ -12550,7 +12897,7 @@ impl Viewer {
                     egui::Align2::CENTER_CENTER,
                     "×",
                     egui::FontId::proportional(small * 0.7),
-                    Color32::from_white_alpha((255. * s.delete_close_opacity) as u8),
+                    Color32::from_white_alpha((255. * close_opacity) as u8),
                 );
                 let at = small_center(
                     center,
@@ -12565,7 +12912,7 @@ impl Viewer {
                     at,
                     s.delete_lock_size,
                     Id::new("trash_lock"),
-                    s.delete_lock_opacity,
+                    s.delete_lock_opacity * reveal("lock", at, s.delete_lock_size),
                     border,
                     s.delete_pos_locked,
                     s.delete_lock_icon,
@@ -12581,12 +12928,13 @@ impl Viewer {
                 let undo = small_center(center, radius, small, undo_size, s.close_angle, 1.);
                 let restorable = self.restorable();
                 let can = restorable > 0 && !self.busy && !self.view_pending;
+                let undo_opacity = s.delete_undo_opacity * reveal("undo", undo, undo_size);
                 let r = float_small_button(
                     ui,
                     undo,
                     undo_size,
                     Id::new("trash_undo"),
-                    s.delete_undo_opacity,
+                    undo_opacity,
                     border,
                 )
                 .on_hover_text(if can {
@@ -12602,7 +12950,7 @@ impl Viewer {
                     egui::Align2::CENTER_CENTER,
                     "↶",
                     egui::FontId::monospace(undo_size * 0.8),
-                    Color32::from_white_alpha((255. * s.delete_undo_opacity * fade) as u8),
+                    Color32::from_white_alpha((255. * undo_opacity * fade) as u8),
                 );
                 if r.clicked() && can {
                     self.request_restore();
@@ -13133,6 +13481,63 @@ impl Viewer {
                         &mut s.fullscreen_image_only,
                         "Fullscreen shows only the image (no top bar, image number or notices)",
                     );
+                }
+                if h.section(ui, "Fullscreen pointer") {
+                    h.check(
+                        ui,
+                        &mut s.fullscreen_hide_pointer,
+                        "Hide the pointer while it rests",
+                    );
+                    if s.fullscreen_hide_pointer {
+                        h.slider(
+                            ui,
+                            &mut s.pointer_hide_ms,
+                            200..=10_000,
+                            "Hide after resting (ms)",
+                        );
+                        h.slider(
+                            ui,
+                            &mut s.pointer_show_px,
+                            1.0..=200.0,
+                            "Show again once moved (px)",
+                        );
+                        h.note(ui, "Small moves keep it hidden: it shows once it is this far from where it hid. Over the bar, a menu or a window, and while a mouse button is held, it stays.");
+                    }
+                    h.check(ui, &mut s.pointer_dot, "Pointer as a dot or a ring");
+                    if s.pointer_dot {
+                        ui.horizontal(|ui| {
+                            for (ring, label) in [(false, "Dot"), (true, "Ring")] {
+                                if h.button(ui, label, s.pointer_dot_ring == ring, true, false) {
+                                    s.pointer_dot_ring = ring;
+                                }
+                            }
+                        });
+                        color_controls(ui, h, &mut s.pointer_dot_color, "Pointer color");
+                        h.slider(
+                            ui,
+                            &mut s.pointer_dot_size,
+                            2.0..=120.0,
+                            "Pointer size (px)",
+                        );
+                        h.opacity(ui, &mut s.pointer_dot_opacity, "Pointer opacity");
+                        h.slider(
+                            ui,
+                            &mut s.pointer_dot_soft_px,
+                            0.0..=60.0,
+                            "Soft edges (px, 0 = sharp)",
+                        );
+                        // A preview on a dark and a light background.
+                        let look = pointer_look(s);
+                        let side = (look.size + look.soft + 16.).max(40.);
+                        ui.horizontal(|ui| {
+                            for back in [Color32::from_gray(20), Color32::from_gray(200)] {
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+                                ui.painter().rect_filled(rect, 4., back);
+                                ui.painter().add(crate::pointer::mesh(rect.center(), &look));
+                            }
+                        });
+                    }
                 }
                 if h.section(ui, "Title") {
                     h.check(
@@ -13810,6 +14215,11 @@ impl Viewer {
                         340.0..=1600.0,
                         "Tags maximum width (px)",
                     );
+                    h.check(
+                        ui,
+                        &mut s.tag_symbols,
+                        "Tags: Additional, Lock and Clear as symbols (•••(number of Additional keywords), 🔒, ×)",
+                    );
                     h.slider(
                         ui,
                         &mut s.bar_height,
@@ -13945,10 +14355,9 @@ impl Viewer {
                     &mut s.exclusive_marks,
                     "Keep the marks apart: an image marked for the Recycle Bin cannot be marked to move, nor the other way round",
                 );
-                    h.slider(
+                    h.opacity(
                         ui,
                         &mut s.delete_opacity,
-                        0.02..=1.0,
                         "Button opacity (with its border)",
                     );
                     h.check(ui, &mut s.delete_border, "Show border");
@@ -13966,22 +14375,16 @@ impl Viewer {
                         "Close button angle (degrees)",
                     );
                     h.slider(ui, &mut s.close_size, 16.0..=64.0, "× (hide) diameter (px)");
-                    h.slider(
-                        ui,
-                        &mut s.delete_close_opacity,
-                        0.02..=1.0,
-                        "× (hide) opacity",
-                    );
+                    h.opacity(ui, &mut s.delete_close_opacity, "× (hide) opacity");
                     h.slider(
                         ui,
                         &mut s.delete_undo_size,
                         12.0..=64.0,
                         "Restore deleted button diameter (px)",
                     );
-                    h.slider(
+                    h.opacity(
                         ui,
                         &mut s.delete_undo_opacity,
-                        0.02..=1.0,
                         "Restore deleted button opacity",
                     );
                     h.slider(
@@ -13990,17 +14393,25 @@ impl Viewer {
                         12.0..=64.0,
                         "Lock button diameter (px)",
                     );
-                    h.slider(
-                        ui,
-                        &mut s.delete_lock_opacity,
-                        0.02..=1.0,
-                        "Lock button opacity",
-                    );
+                    h.opacity(ui, &mut s.delete_lock_opacity, "Lock button opacity");
                     h.slider(
                         ui,
                         &mut s.delete_lock_icon,
                         0.2..=1.0,
                         "Lock picture size (share of its button)",
+                    );
+                    rim_controls(
+                        ui,
+                        h,
+                        "Trash button",
+                        &mut s.delete_small_show,
+                        &mut s.delete_small_fade_in,
+                        &mut s.delete_small_fade_out,
+                    );
+                    h.check(
+                        ui,
+                        &mut s.delete_marking_default,
+                        "Trash button marks from the start (single image view): shown, it marks images for the Recycle Bin (holding it stops marking until it is shown again)",
                     );
                     h.check(
                     ui,
@@ -14065,7 +14476,7 @@ impl Viewer {
                         1.0..=16.0,
                         "Back button countdown ring width (px)",
                     );
-                    h.slider(ui, &mut s.back_opacity, 0.05..=1.0, "Back button opacity");
+                    h.opacity(ui, &mut s.back_opacity, "Back button opacity");
                     h.slider(
                         ui,
                         &mut s.back_text_size,
@@ -14086,10 +14497,9 @@ impl Viewer {
                         "Move button diameter (px)",
                     );
                     color_controls(ui, h, &mut s.move_color, "Move button color");
-                    h.slider(
+                    h.opacity(
                         ui,
                         &mut s.move_opacity,
-                        0.02..=1.0,
                         "Move button opacity (with its border)",
                     );
                     h.check(ui, &mut s.move_border, "Move button border");
@@ -14112,22 +14522,16 @@ impl Viewer {
                         16.0..=64.0,
                         "Move button's × diameter (px)",
                     );
-                    h.slider(
-                        ui,
-                        &mut s.move_close_opacity,
-                        0.02..=1.0,
-                        "Move button's × opacity",
-                    );
+                    h.opacity(ui, &mut s.move_close_opacity, "Move button's × opacity");
                     h.slider(
                         ui,
                         &mut s.move_restore_size,
                         12.0..=64.0,
                         "Restore marks button diameter (px)",
                     );
-                    h.slider(
+                    h.opacity(
                         ui,
                         &mut s.move_restore_opacity,
-                        0.02..=1.0,
                         "Restore marks button opacity",
                     );
                     h.slider(
@@ -14136,17 +14540,25 @@ impl Viewer {
                         12.0..=64.0,
                         "Move button's lock diameter (px)",
                     );
-                    h.slider(
-                        ui,
-                        &mut s.move_lock_opacity,
-                        0.02..=1.0,
-                        "Move button's lock opacity",
-                    );
+                    h.opacity(ui, &mut s.move_lock_opacity, "Move button's lock opacity");
                     h.slider(
                         ui,
                         &mut s.move_lock_icon,
                         0.2..=1.0,
                         "Move button's lock picture size (share of its button)",
+                    );
+                    rim_controls(
+                        ui,
+                        h,
+                        "Move button",
+                        &mut s.move_small_show,
+                        &mut s.move_small_fade_in,
+                        &mut s.move_small_fade_out,
+                    );
+                    h.check(
+                        ui,
+                        &mut s.move_marking_default,
+                        "Move button marks from the start: shown, it marks images to move (holding the bar's Move button stops marking until it is shown again)",
                     );
                     h.check(ui, &mut s.move_pos_locked, "Move button locked in place");
                     if h.button(ui, "Reset Move button position", false, true, false) {
@@ -14214,7 +14626,7 @@ impl Viewer {
                             "Zone place down (button radii from its centre)",
                         );
                         color_controls(ui, h, &mut s.float_lock_color, "Zone color");
-                        h.slider(ui, &mut s.float_lock_opacity, 0.02..=1.0, "Zone opacity");
+                        h.opacity(ui, &mut s.float_lock_opacity, "Zone opacity");
                     }
                 }
             }
@@ -14257,6 +14669,49 @@ impl Viewer {
                     ) {
                         actions.push("destination");
                     }
+                    h.note(
+                        ui,
+                        "Folder moves are meant to go to: a move elsewhere asks first",
+                    );
+                    if s.move_expected.as_os_str().is_empty() {
+                        h.note(
+                            ui,
+                            RichText::new("(none: moves go without asking)").color(MUTED),
+                        );
+                    } else {
+                        h.path_note(
+                            ui,
+                            "",
+                            &s.move_expected,
+                            false,
+                            &s.path_tail_settings,
+                            None,
+                            false,
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if h.button(ui, "Choose the folder moves go to", false, true, false) {
+                            actions.push("move_expected");
+                        }
+                        if h.button(
+                            ui,
+                            "Use the destination",
+                            false,
+                            !s.destination.as_os_str().is_empty(),
+                            false,
+                        ) {
+                            s.move_expected = s.destination.clone();
+                        }
+                        if h.button(
+                            ui,
+                            "None",
+                            false,
+                            !s.move_expected.as_os_str().is_empty(),
+                            false,
+                        ) {
+                            s.move_expected = PathBuf::new();
+                        }
+                    });
                     h.check(
                         ui,
                         &mut s.verified_move,
@@ -16305,33 +16760,34 @@ if self.hover.button(ui,"OK",false,true,false){close=true;}},
                     let ready = plan.items.as_ref().is_ok_and(|i| !i.is_empty());
                     let label = if plan.one { "Move image" } else { "Move images" };
                     if self.hover.button(ui, label, false, ready && !self.busy && !self.view_pending, true) {
-                        if let Ok(items) = plan.items.clone() {
-                            // The move starts before the view changes: a view
-                            // being built holds moves back.
-                            if operations::conflicts(&items) {
-                                self.dialog = Some(Dialog::Conflict(items));
-                            } else {
-                                self.start_move(items, Conflict::Cancel);
-                                close = true;
-                            }
-                            if plan.marked {
-                                // The moved images leave the marks; the rest
-                                // stay marked if only some were moved.
-                                let moved: HashSet<&PathBuf> = plan.sources.iter().collect();
-                                self.marked.retain(|p| !moved.contains(p));
-                                if self.marked.is_empty() {
-                                    self.stop_marking();
-                                }
-                                self.exit_move_grid();
-                            } else if plan.selected && !plan.one {
-                                self.move_mode = false;
-                                self.move_selection.clear();
-                                self.marks_changed(false);
-                            }
+                        if self.move_goes_elsewhere() {
+                            // Another folder than the one set: asked first.
+                            self.dialog = Some(Dialog::MoveElsewhere(plan.clone()));
+                        } else {
+                            close |= self.run_move_plan(&plan);
                         }
                     }
                     if self.hover.button(ui, "Cancel", false, true, false) {
                         close = true;
+                    }
+                });
+            }
+            Dialog::MoveElsewhere(plan)=>{
+                let s = &self.lib.settings;
+                let tail = s.path_tail_other;
+                let (expected, dest) = (s.move_expected.clone(), s.destination.clone());
+                ui.heading("The destination is not the folder set");
+                ui.label(path_label(ui, "Set: ", &expected, false, &tail, None));
+                ui.label(path_label(ui, "Destination: ", &dest, false, &tail, None));
+                ui.label("Move the images there anyway?");
+                ui.horizontal(|ui| {
+                    if self.hover.button(ui, "OK", false, !self.busy && !self.view_pending, true) {
+                        close = self.run_move_plan(&plan);
+                    }
+                    // Back to the Move dialog: another destination can be
+                    // chosen there.
+                    if self.hover.button(ui, "Cancel", false, true, false) {
+                        self.dialog = Some(Dialog::Move(plan.clone()));
                     }
                 });
             }
@@ -16566,6 +17022,45 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             });
             self.keyword_editor = if close { None } else { Some((path, text)) };
         }
+    }
+    /// A folder is set for moves, and the destination is another.
+    fn move_goes_elsewhere(&self) -> bool {
+        let s = &self.lib.settings;
+        let same =
+            |a: &Path, b: &Path| crate::model::path_under(a, b) && crate::model::path_under(b, a);
+        !s.move_expected.as_os_str().is_empty() && !same(&s.destination, &s.move_expected)
+    }
+    /// The Move dialog's Move: starts the move (or asks about name
+    /// conflicts) and settles the marks or selection it came from. True:
+    /// the dialog closes.
+    fn run_move_plan(&mut self, plan: &MovePlan) -> bool {
+        let Ok(items) = plan.items.clone() else {
+            return false;
+        };
+        let mut close = false;
+        // The move starts before the view changes: a view being built holds
+        // moves back.
+        if operations::conflicts(&items) {
+            self.dialog = Some(Dialog::Conflict(items));
+        } else {
+            self.start_move(items, Conflict::Cancel);
+            close = true;
+        }
+        if plan.marked {
+            // The moved images leave the marks; the rest stay marked if only
+            // some were moved.
+            let moved: HashSet<&PathBuf> = plan.sources.iter().collect();
+            self.marked.retain(|p| !moved.contains(p));
+            if self.marked.is_empty() {
+                self.stop_marking();
+            }
+            self.exit_move_grid();
+        } else if plan.selected && !plan.one {
+            self.move_mode = false;
+            self.move_selection.clear();
+            self.marks_changed(false);
+        }
+        close
     }
     fn start_move(&mut self, items: Vec<MoveItem>, policy: Conflict) {
         if self.view_pending || self.keywords_pending(items.iter().map(|i| i.source.as_path())) {
@@ -18038,6 +18533,17 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
         }
     }
 }
+/// The fullscreen dot or ring pointer as set.
+fn pointer_look(s: &Settings) -> crate::pointer::Look {
+    let [r, g, b, a] = s.pointer_dot_color;
+    let alpha = f32::from(a) * s.pointer_dot_opacity.clamp(0., 1.);
+    crate::pointer::Look {
+        ring: s.pointer_dot_ring,
+        size: s.pointer_dot_size.clamp(2., 120.),
+        soft: s.pointer_dot_soft_px.clamp(0., 60.),
+        color: Color32::from_rgba_unmultiplied(r, g, b, alpha.round() as u8),
+    }
+}
 fn color_controls(ui: &mut egui::Ui, h: &mut Hover, value: &mut [u8; 4], label: &str) {
     ui.push_id(label, |ui| {
         let id = ui.make_persistent_id("expanded");
@@ -18212,6 +18718,7 @@ impl eframe::App for Viewer {
         self.gesture_frame(ctx);
         self.toolbar(ctx);
         self.order_chooser(ctx);
+        self.sort_chooser(ctx);
         self.button_popups(ctx, false);
         self.prompt_window(ctx);
         self.grid_icon_bar(ctx);
@@ -18321,6 +18828,7 @@ impl eframe::App for Viewer {
                 });
         }
         self.hover.finish(ctx);
+        self.fullscreen_pointer(ctx);
         if self.image_seen != self.current {
             self.image_seen = self.current.clone();
             self.image_changed = Instant::now();
@@ -20005,6 +20513,94 @@ mod tests {
         v.select_all_shown();
         assert!(!v.delete_selection.contains(&f[2]));
         assert_eq!(v.delete_selection.len(), 5);
+    }
+    #[test]
+    fn a_move_to_another_folder_than_the_one_set_asks_first() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 3);
+        v.lib.settings.destination = "/dest/a".into();
+        // None set: moves go without asking.
+        assert!(!v.move_goes_elsewhere());
+        v.lib.settings.move_expected = "/dest/a/".into();
+        assert!(!v.move_goes_elsewhere());
+        v.lib.settings.move_expected = "/dest/b".into();
+        assert!(v.move_goes_elsewhere());
+        // A folder above is not the folder set.
+        v.lib.settings.move_expected = "/dest".into();
+        assert!(v.move_goes_elsewhere());
+        // Cancel there goes back to the Move dialog with the same images.
+        let plan = MovePlan::new(
+            v.files[..2].to_vec(),
+            true,
+            true,
+            &v.lib.settings.destination.clone(),
+            (3, false),
+        );
+        v.dialog = Some(Dialog::MoveElsewhere(plan));
+        assert!(matches!(&v.dialog, Some(Dialog::MoveElsewhere(p)) if p.sources.len() == 2));
+    }
+    #[test]
+    fn sorting_from_the_single_view_keeps_the_image_and_goes_on_in_the_new_order() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 4);
+        assert!(TOOL_BUTTONS
+            .iter()
+            .any(|(k, _, _, place)| *k == "sort" && *place == Place::Bar));
+        v.navigate(true);
+        let shown = v.current.clone().unwrap();
+        assert_eq!(shown, PathBuf::from("/p/01.jpg"));
+        v.set_sort(crate::sorting::SortKey::Name, true);
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.files[0], PathBuf::from("/p/03.jpg"));
+        assert_eq!(v.current.as_ref(), Some(&shown));
+        v.navigate(true);
+        assert_eq!(v.current, Some(PathBuf::from("/p/00.jpg")));
+    }
+    #[test]
+    fn floating_buttons_mark_from_the_start_when_chosen() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 4);
+        // Off (the default): shown, they act at once.
+        v.set_delete_float(true);
+        v.toggle_move_float();
+        assert!(!v.delete_marking && !v.marking);
+        v.set_delete_float(false);
+        v.toggle_move_float();
+        v.lib.settings.delete_marking_default = true;
+        v.lib.settings.move_marking_default = true;
+        v.set_delete_float(true);
+        v.toggle_move_float();
+        assert!(v.delete_marking && v.delete_float_single);
+        assert!(v.marking && v.move_float);
+        // Holding stops marking until the button is shown again.
+        v.toggle_delete_marking();
+        v.stop_marking();
+        assert!(!v.delete_marking && !v.marking);
+        v.set_delete_float(false);
+        v.set_delete_float(true);
+        v.move_float = false;
+        v.toggle_move_float();
+        assert!(v.delete_marking && v.marking);
+    }
+    #[test]
+    fn small_buttons_show_always_over_the_button_or_over_themselves() {
+        let ctx = egui::Context::default();
+        let k = |show: &str, button: bool, itself: bool| {
+            rim_reveal(
+                &ctx,
+                Id::new(("test_rim", show, button, itself)),
+                show,
+                (0., 0.),
+                button,
+                itself,
+            )
+        };
+        assert_eq!(k("always", false, false), 1.);
+        assert_eq!(k("button", false, false), 0.);
+        assert_eq!(k("button", true, false), 1.);
+        assert_eq!(k("button", false, true), 1.);
+        assert_eq!(k("itself", true, false), 0.);
+        assert_eq!(k("itself", false, true), 1.);
     }
     #[test]
     fn images_marked_with_the_floating_trash_button_are_deleted_together() {
@@ -22061,6 +22657,7 @@ mod tests {
         let all = serde_json::to_value(Settings::default()).unwrap();
         let keep = [
             "destination",
+            "move_expected",
             "favorite_folders",
             "watched_folders",
             "music",

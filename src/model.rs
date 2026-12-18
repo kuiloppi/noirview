@@ -471,6 +471,8 @@ pub struct Settings {
     pub bar_width: f32,
     #[serde(default)]
     pub tags_max_width: Option<f32>,
+    /// The tag palette's Additional, Lock and Clear as symbols.
+    pub tag_symbols: bool,
     pub bar_height: f32,
     pub bar_bottom: f32,
     /// The toolbar's distance from the bottom in the grid; `None` in settings
@@ -801,6 +803,19 @@ pub struct Settings {
     /// In fullscreen the image view shows only the image: no top bar, image
     /// number or notices (the toolbar still opens at the bottom edge).
     pub fullscreen_image_only: bool,
+    /// In fullscreen the pointer hides after resting `pointer_hide_ms`, and
+    /// shows again once it has moved `pointer_show_px` from there.
+    pub fullscreen_hide_pointer: bool,
+    pub pointer_hide_ms: u64,
+    pub pointer_show_px: f32,
+    /// In fullscreen the pointer is drawn as a dot (or a ring).
+    pub pointer_dot: bool,
+    pub pointer_dot_ring: bool,
+    pub pointer_dot_color: [u8; 4],
+    pub pointer_dot_size: f32,
+    pub pointer_dot_opacity: f32,
+    /// The soft edge's width (0: sharp).
+    pub pointer_dot_soft_px: f32,
     /// Keep thumbnails and keywords of the watched folders up to date.
     pub watch_folders: bool,
     pub watched_folders: Vec<WatchedFolder>,
@@ -894,6 +909,14 @@ pub struct Settings {
     pub delete_undo_size: f32,
     pub delete_lock_size: f32,
     pub delete_lock_icon: f32,
+    /// The trash button starts marking when it is shown (single image view).
+    pub delete_marking_default: bool,
+    /// When the trash button's small buttons (×, restore, lock) show:
+    /// "always", "button" (the pointer over the button) or "itself" (over
+    /// that small button), fading in and out over these milliseconds.
+    pub delete_small_show: String,
+    pub delete_small_fade_in: f32,
+    pub delete_small_fade_out: f32,
     /// The image's place (`23 / 41`) above the trash button (single image
     /// view): text size, gap to the button and opacity.
     pub delete_counter: bool,
@@ -917,6 +940,12 @@ pub struct Settings {
     pub move_restore_size: f32,
     pub move_lock_size: f32,
     pub move_lock_icon: f32,
+    /// The Move button starts marking when it is shown; its small buttons
+    /// show as the trash button's (`delete_small_show`).
+    pub move_marking_default: bool,
+    pub move_small_show: String,
+    pub move_small_fade_in: f32,
+    pub move_small_fade_out: f32,
     /// The colour of `move_marked_grey` (the Move button on a marked image).
     pub move_marked_color: [u8; 4],
     /// The trash grid's tiles show the "✖ TRASH" mark.
@@ -942,6 +971,9 @@ pub struct Settings {
     pub save_note_pos: Option<[f32; 2]>,
     pub close_note_pos: Option<[f32; 2]>,
     pub destination: PathBuf,
+    /// The folder moves are meant to go to (empty: none): a move elsewhere
+    /// asks first.
+    pub move_expected: PathBuf,
     pub verified_move: bool,
     /// Move history: the newest moves of at most this many images (0: none).
     pub move_history_keep: usize,
@@ -990,6 +1022,7 @@ impl Default for Settings {
             bar_delay_ms: 350,
             bar_width: 680.,
             tags_max_width: Some(680.),
+            tag_symbols: false,
             bar_height: 56.,
             bar_bottom: 28.,
             bar_bottom_grid: None,
@@ -1123,6 +1156,15 @@ impl Default for Settings {
             grid_caption_folder: false,
             grid_caption_count: false,
             fullscreen_image_only: false,
+            fullscreen_hide_pointer: false,
+            pointer_hide_ms: 1500,
+            pointer_show_px: 12.,
+            pointer_dot: false,
+            pointer_dot_ring: false,
+            pointer_dot_color: [255, 255, 255, 255],
+            pointer_dot_size: 12.,
+            pointer_dot_opacity: 0.85,
+            pointer_dot_soft_px: 3.,
             grid_show_marks: true,
             grid_keep_tag_mode: false,
             pregenerate_thumbnails: false,
@@ -1221,6 +1263,10 @@ impl Default for Settings {
             delete_undo_size: 26.,
             delete_lock_size: 22.,
             delete_lock_icon: 0.55,
+            delete_marking_default: false,
+            delete_small_show: "always".into(),
+            delete_small_fade_in: 120.,
+            delete_small_fade_out: 400.,
             delete_counter: false,
             delete_counter_size: 16.,
             delete_counter_gap: 6.,
@@ -1239,6 +1285,10 @@ impl Default for Settings {
             move_restore_size: 26.,
             move_lock_size: 22.,
             move_lock_icon: 0.55,
+            move_marking_default: false,
+            move_small_show: "always".into(),
+            move_small_fade_in: 120.,
+            move_small_fade_out: 400.,
             move_marked_color: [96, 98, 104, 255],
             trash_grid_marks: true,
             move_pos_locked: false,
@@ -1263,6 +1313,7 @@ impl Default for Settings {
             float_lock_opacity: 0.3,
             delete_pos: None,
             destination: PathBuf::new(),
+            move_expected: PathBuf::new(),
             verified_move: true,
             move_history_keep: 500,
             music: vec![],
@@ -1760,6 +1811,7 @@ pub const PROFILE_EXCLUDED: &[&str] = &[
     "prefetch_behind",
     "history_limit",
     "destination",
+    "move_expected",
     "verified_move",
     "music",
     "model_path",

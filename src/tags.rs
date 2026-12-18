@@ -60,14 +60,29 @@ impl Library {
     }
 }
 
-pub const CONTROLS: [&str; 6] = [
-    "+",
-    "Fav./Elite",
-    "Additional",
-    "Lock",
-    "Remove tags",
-    "Save keywords",
-];
+/// The palette's controls before the tags: +, Fav./Elite, Additional, Lock,
+/// Clear, Remove tags and Save keywords; Additional, Lock and Clear as
+/// symbols if chosen (Additional as •••(the number of Additional keywords)).
+pub fn control_labels(symbols: bool, additional: usize, locked: bool) -> Vec<String> {
+    let (more, lock, clear) = if symbols {
+        (
+            format!("•••({additional})"),
+            if locked { "🔒" } else { "🔓" }.to_owned(),
+            "×".to_owned(),
+        )
+    } else {
+        ("Additional".into(), "Lock".into(), "Clear".into())
+    };
+    vec![
+        "+".into(),
+        "Fav./Elite".into(),
+        more,
+        lock,
+        clear,
+        "Remove tags".into(),
+        "Save keywords".into(),
+    ]
+}
 #[derive(Clone, Debug)]
 pub struct Choice {
     pub name: String,
@@ -83,7 +98,8 @@ pub struct RowStyle {
     pub height: f32,
     pub scrollbar: f32,
     pub pixels_per_point: f32,
-    pub controls: bool,
+    /// The controls' labels before the tags (none: no controls).
+    pub controls: Vec<String>,
 }
 #[derive(Default)]
 pub struct Rows {
@@ -126,6 +142,8 @@ fn wrap(widths: &[f32], limit: f32, gap: f32) -> (Vec<std::ops::Range<usize>>, f
 pub struct TagPicker {
     pub show_additional: bool,
     choices: Vec<Choice>,
+    /// Additional keywords in the palette, shown or not.
+    additional: usize,
     revision: Option<u64>,
     cached_additional: bool,
     pub rows: Rows,
@@ -143,6 +161,11 @@ impl TagPicker {
         {
             return false;
         }
+        self.additional = library
+            .tags
+            .iter()
+            .filter(|tag| !library.is_manual_tag(tag))
+            .count();
         self.choices = library
             .tags
             .iter()
@@ -176,10 +199,10 @@ impl TagPicker {
             return false;
         }
         if remeasure {
-            self.rows.widths = CONTROLS
+            self.rows.widths = style
+                .controls
                 .iter()
-                .take(if style.controls { CONTROLS.len() } else { 0 })
-                .copied()
+                .map(String::as_str)
                 .chain(self.choices.iter().map(|c| c.name.as_str()))
                 .map(|s| {
                     (measure(s) + style.padding.x * 2.)
@@ -198,13 +221,13 @@ impl TagPicker {
         if self.rows.wrap_width != width {
             (ranges, used_width) = wrap(&self.rows.widths, self.rows.wrap_width, style.gap);
         }
-        self.rows.fixed = if style.controls {
+        self.rows.fixed = if style.controls.is_empty() {
+            0
+        } else {
             ranges
                 .iter()
-                .take_while(|r| r.start < CONTROLS.len())
+                .take_while(|r| r.start < style.controls.len())
                 .count()
-        } else {
-            0
         };
         self.rows.ranges = ranges;
         self.rows.used_width = used_width;
@@ -214,6 +237,9 @@ impl TagPicker {
     }
     pub fn len(&self) -> usize {
         self.choices.len()
+    }
+    pub fn additional_count(&self) -> usize {
+        self.additional
     }
     pub fn choices(&self) -> &[Choice] {
         &self.choices
@@ -336,6 +362,51 @@ mod tests {
         assert_eq!(wrap(&[50., 50., 50.], 108., 8.).0, vec![0..2, 2..3]);
     }
     #[test]
+    fn the_controls_read_as_words_or_symbols_with_the_additional_count() {
+        let mut lib = Library::default();
+        lib.learn_tags(&BTreeSet::from(["found a".into(), "found b".into()]));
+        lib.create_manual_tag("mine".into());
+        let mut picker = TagPicker::default();
+        picker.refresh(&lib);
+        assert_eq!(picker.additional_count(), 2);
+        assert_eq!(
+            control_labels(false, 2, false),
+            [
+                "+",
+                "Fav./Elite",
+                "Additional",
+                "Lock",
+                "Clear",
+                "Remove tags",
+                "Save keywords"
+            ]
+        );
+        let symbols = control_labels(true, picker.additional_count(), true);
+        assert_eq!(symbols[2..5], ["•••(2)", "🔒", "×"]);
+        assert_eq!(control_labels(true, 0, false)[3], "🔓");
+        // Changed labels are measured again.
+        let style = |controls: Vec<String>| RowStyle {
+            font: eframe::egui::FontId::proportional(13.),
+            padding: eframe::egui::vec2(12., 8.),
+            minimum: eframe::egui::vec2(40., 32.),
+            gap: 8.,
+            gap_y: 8.,
+            height: 400.,
+            scrollbar: 16.,
+            pixels_per_point: 1.,
+            controls,
+        };
+        picker.arrange(600., style(control_labels(false, 2, false)), |s| {
+            s.len() as f32
+        });
+        let mut again = vec![];
+        picker.arrange(600., style(symbols.clone()), |s| {
+            again.push(s.to_owned());
+            s.len() as f32
+        });
+        assert!(again.contains(&"•••(2)".to_owned()));
+    }
+    #[test]
     fn changing_row_width_reuses_measurements_and_keeps_controls_in_fixed_bottom_rows() {
         use eframe::egui::{vec2, FontId};
         let mut lib = Library::default();
@@ -351,16 +422,17 @@ mod tests {
             height: 400.,
             scrollbar: 16.,
             pixels_per_point: 1.,
-            controls: true,
+            controls: control_labels(false, picker.additional_count(), false),
         };
+        let controls = style.controls.len();
         let mut measured = 0;
         picker.arrange(652., style.clone(), |s| {
             measured += 1;
             s.len() as f32 * 7.
         });
-        assert_eq!(measured, 5000 + CONTROLS.len());
+        assert_eq!(measured, 5000 + controls);
         assert!(picker.rows.fixed > 0);
-        assert!(picker.rows.ranges[picker.rows.fixed - 1].contains(&(CONTROLS.len() - 1)));
+        assert!(picker.rows.ranges[picker.rows.fixed - 1].contains(&(controls - 1)));
         picker.arrange(312., style.clone(), |_| {
             panic!("width changes must not remeasure all labels")
         });
