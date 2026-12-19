@@ -917,6 +917,9 @@ pub struct Settings {
     pub delete_small_show: String,
     pub delete_small_fade_in: f32,
     pub delete_small_fade_out: f32,
+    /// How near (px) the pointer brings them: to the button ("button") or
+    /// to each small button ("itself"); 0 is on it.
+    pub delete_small_reveal_px: f32,
     /// The image's place (`23 / 41`) above the trash button (single image
     /// view): text size, gap to the button and opacity.
     pub delete_counter: bool,
@@ -946,6 +949,7 @@ pub struct Settings {
     pub move_small_show: String,
     pub move_small_fade_in: f32,
     pub move_small_fade_out: f32,
+    pub move_small_reveal_px: f32,
     /// The colour of `move_marked_grey` (the Move button on a marked image).
     pub move_marked_color: [u8; 4],
     /// The trash grid's tiles show the "✖ TRASH" mark.
@@ -1267,6 +1271,7 @@ impl Default for Settings {
             delete_small_show: "always".into(),
             delete_small_fade_in: 120.,
             delete_small_fade_out: 400.,
+            delete_small_reveal_px: 0.,
             delete_counter: false,
             delete_counter_size: 16.,
             delete_counter_gap: 6.,
@@ -1289,6 +1294,7 @@ impl Default for Settings {
             move_small_show: "always".into(),
             move_small_fade_in: 120.,
             move_small_fade_out: 400.,
+            move_small_reveal_px: 0.,
             move_marked_color: [96, 98, 104, 255],
             trash_grid_marks: true,
             move_pos_locked: false,

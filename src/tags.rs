@@ -64,24 +64,27 @@ impl Library {
 /// Clear, Remove tags and Save keywords; Additional, Lock and Clear as
 /// symbols if chosen (Additional as •••(the number of Additional keywords)).
 pub fn control_labels(symbols: bool, additional: usize, locked: bool) -> Vec<String> {
-    let (more, lock, clear) = if symbols {
-        (
+    if symbols {
+        vec![
+            "+".into(),
+            "♥/★".into(),
             format!("•••({additional})"),
-            if locked { "🔒" } else { "🔓" }.to_owned(),
-            "×".to_owned(),
-        )
+            if locked { "🔒" } else { "🔓" }.into(),
+            "×".into(),
+            "🗑".into(),
+            "💾".into(),
+        ]
     } else {
-        ("Additional".into(), "Lock".into(), "Clear".into())
-    };
-    vec![
-        "+".into(),
-        "Fav./Elite".into(),
-        more,
-        lock,
-        clear,
-        "Remove tags".into(),
-        "Save keywords".into(),
-    ]
+        vec![
+            "+".into(),
+            "Fav./Elite".into(),
+            "Additional".into(),
+            "Lock".into(),
+            "Clear".into(),
+            "Remove tags".into(),
+            "Save keywords".into(),
+        ]
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Choice {
@@ -382,7 +385,7 @@ mod tests {
             ]
         );
         let symbols = control_labels(true, picker.additional_count(), true);
-        assert_eq!(symbols[2..5], ["•••(2)", "🔒", "×"]);
+        assert_eq!(symbols, ["+", "♥/★", "•••(2)", "🔒", "×", "🗑", "💾"]);
         assert_eq!(control_labels(true, 0, false)[3], "🔓");
         // Changed labels are measured again.
         let style = |controls: Vec<String>| RowStyle {

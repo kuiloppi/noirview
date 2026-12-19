@@ -234,6 +234,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "delete_small_show",
         "delete_small_fade_in",
         "delete_small_fade_out",
+        "delete_small_reveal_px",
         "delete_counter",
         "delete_counter_size",
         "delete_counter_gap",
@@ -257,6 +258,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "move_small_show",
         "move_small_fade_in",
         "move_small_fade_out",
+        "move_small_reveal_px",
         "move_marked_color",
         "move_counter",
         "move_counter_size",
@@ -1151,6 +1153,22 @@ impl Hover {
         self.found(ui, r.rect, label);
         self.watch(r, false);
     }
+    /// A slider finer at its low end (a wide range).
+    fn slider_log<T: egui::emath::Numeric>(
+        &mut self,
+        ui: &mut egui::Ui,
+        value: &mut T,
+        range: std::ops::RangeInclusive<T>,
+        label: &str,
+    ) {
+        let r = ui.add(
+            egui::Slider::new(value, range)
+                .logarithmic(true)
+                .text(label),
+        );
+        self.found(ui, r.rect, label);
+        self.watch(r, false);
+    }
     /// An opacity down to nearly none (finer near none).
     fn opacity(&mut self, ui: &mut egui::Ui, value: &mut f32, label: &str) {
         let r = ui.add(
@@ -1495,13 +1513,6 @@ enum GridMenu {
 }
 fn sort_label(key: crate::sorting::SortKey, descending: bool) -> String {
     format!("{} {}", key.label(), if descending { "⏷" } else { "⏶" })
-}
-fn page_order_label(order: crate::model::Order) -> &'static str {
-    match order {
-        crate::model::Order::Sequential => "In order",
-        crate::model::Order::Random => "Random",
-        crate::model::Order::Shuffle => "Shuffle",
-    }
 }
 /// The number of marked images on an icon's corner.
 /// NOIRVIEW, "/" and the title on one baseline: each glyph's baseline is
@@ -2562,11 +2573,32 @@ fn rim_reveal(
     }
     k
 }
-/// The pointer over a small button (a little round it, so it is found
-/// before it shows).
-fn over_small(ctx: &egui::Context, at: Pos2, size: f32) -> bool {
+/// `p` within `px` of a round (a floating button) or of one of its small
+/// buttons (`smalls`: centre and size): the same distance all round,
+/// whichever way the pointer comes.
+fn near_round(p: Pos2, center: Pos2, radius: f32, smalls: &[(Pos2, f32)], px: f32) -> bool {
+    let px = px.max(0.);
+    p.distance(center) <= radius + px
+        || smalls
+            .iter()
+            .any(|&(at, size)| p.distance(at) <= size / 2. + px)
+}
+/// The pointer within `px` of a floating button (its small buttons
+/// included).
+fn near_float_button(
+    ctx: &egui::Context,
+    center: Pos2,
+    radius: f32,
+    smalls: &[(Pos2, f32)],
+    px: f32,
+) -> bool {
     ctx.pointer_hover_pos()
-        .is_some_and(|p| p.distance(at) <= size / 2. + 3.)
+        .is_some_and(|p| near_round(p, center, radius, smalls, px))
+}
+/// The pointer within `px` of a small button.
+fn over_small(ctx: &egui::Context, at: Pos2, size: f32, px: f32) -> bool {
+    ctx.pointer_hover_pos()
+        .is_some_and(|p| near_round(p, at, size / 2., &[], px))
 }
 /// The rim buttons' choices in Settings: when they show and their fades.
 fn rim_controls(
@@ -2576,6 +2608,7 @@ fn rim_controls(
     show: &mut String,
     fade_in: &mut f32,
     fade_out: &mut f32,
+    reveal_px: &mut f32,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("{what}'s small buttons (×, restore, lock) show"));
@@ -2601,6 +2634,17 @@ fn rim_controls(
             fade_out,
             0.0..=4000.0,
             &format!("{what}'s small buttons: fade out (ms)"),
+        );
+        let near = if show == "button" {
+            "the button or one of its small buttons"
+        } else {
+            "each small button"
+        };
+        h.slider(
+            ui,
+            reveal_px,
+            0.0..=300.0,
+            &format!("{what}'s small buttons show within (px of {near}; 0 = on it)"),
         );
     }
 }
@@ -2752,6 +2796,7 @@ fn tag_picker_ui(
                         _ => (false, c.enabled && !selected.is_empty(), false),
                     };
                     let tip = match item {
+                        1 => Some("Favorite (♥) or Elite (★) for the image (the selected images while tagging in the grid)".to_owned()),
                         2 => Some(format!(
                             "{} Additional keywords ({}): keywords found in images, not made here",
                             if c.additional { "Hide" } else { "Show" },
@@ -2766,6 +2811,11 @@ fn tag_picker_ui(
                             .to_owned(),
                         ),
                         4 => Some("Clear the selected tags".to_owned()),
+                        5 => Some("Remove the selected tags from the palette".to_owned()),
+                        6 => Some(
+                            "Save keywords: the selected tags into the image's keywords (the selected images while tagging in the grid)"
+                                .to_owned(),
+                        ),
                         _ => None,
                     };
                     if item == 1 {
@@ -6816,7 +6866,8 @@ impl Viewer {
             let (hidden, again) = self.pointer_hider.update(
                 pos,
                 Instant::now(),
-                Duration::from_millis(s.pointer_hide_ms),
+                // A moment's rest at least: moving, it never hides.
+                Duration::from_millis(s.pointer_hide_ms.max(50)),
                 s.pointer_show_px,
                 may_hide,
             );
@@ -10055,7 +10106,8 @@ impl Viewer {
                         "Pages: {}",
                         order_choice_label(s.grid_page_order, s.grid_random_both)
                     );
-                    (GridMenu::Pages, "pages", Icon::Pages, text)
+                    let icon = order_icon(s.grid_page_order, s.grid_random_both);
+                    (GridMenu::Pages, "pages", icon, text)
                 };
                 let open = self.grid_menu.is_some_and(|(m, _)| m == menu);
                 let enabled = item == Pages || !self.busy;
@@ -10557,14 +10609,8 @@ impl Viewer {
     fn grid_status(&mut self, ui: &mut egui::Ui, count: usize, compact: bool, fixed: bool) {
         let ordered = self.sequential_pages();
         let pages = self.visible.len().div_ceil(count).max(1);
-        let suffix = if ordered {
-            String::new()
-        } else {
-            format!(
-                " ({})",
-                page_order_label(self.lib.settings.grid_page_order).to_lowercase()
-            )
-        };
+        // The page order shows on its own button's icon: no words after
+        // the number, so the bar keeps its width.
         // After a deletion a page may start between multiples of the size.
         let n = if ordered {
             (self.grid_start.div_ceil(count) + 1).min(pages)
@@ -10597,12 +10643,12 @@ impl Viewer {
         // As wide as the last page's number needs.
         let page = fixed_label(
             ui,
-            format!("Page {n:0digits$} / {pages:0digits$}{suffix}"),
+            format!("Page {n:0digits$} / {pages:0digits$}"),
             // The most pages there can be (one image per page).
             {
                 let most = self.visible.len().max(1);
                 let digits = most.to_string().len().max(2);
-                format!("Page {most:0digits$} / {most:0digits$}{suffix}")
+                format!("Page {most:0digits$} / {most:0digits$}")
             },
             false,
         );
@@ -12527,9 +12573,31 @@ impl Viewer {
                 }
                 let small = s.move_close_size;
                 let close = small_center(center, radius, small, small, s.move_close_angle, 0.);
-                // The small buttons show always, or over the button or
-                // themselves (option), fading.
-                let over_button = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
+                let lock_at = small_center(
+                    center,
+                    radius,
+                    small,
+                    s.move_lock_size,
+                    s.move_close_angle,
+                    -1.,
+                );
+                let restore_shown = self.marking && !self.previous_marks.is_empty();
+                let restore_at = small_center(
+                    center,
+                    radius,
+                    small,
+                    s.move_restore_size,
+                    s.move_close_angle,
+                    1.,
+                );
+                // The small buttons show always, or near the button or
+                // themselves (option, by distance from their rounds), fading.
+                let px = s.move_small_reveal_px;
+                let mut smalls = vec![(close, small), (lock_at, s.move_lock_size)];
+                if restore_shown {
+                    smalls.push((restore_at, s.move_restore_size));
+                }
+                let over_button = near_float_button(ctx, center, radius, &smalls, px);
                 let reveal = |name: &str, at: Pos2, size: f32| {
                     rim_reveal(
                         ctx,
@@ -12537,7 +12605,7 @@ impl Viewer {
                         &s.move_small_show,
                         (s.move_small_fade_in, s.move_small_fade_out),
                         over_button,
-                        over_small(ctx, at, size),
+                        over_small(ctx, at, size, px),
                     )
                 };
                 let close_k = reveal("close", close, small);
@@ -12559,14 +12627,7 @@ impl Viewer {
                     egui::FontId::proportional(small * 0.7),
                     Color32::from_white_alpha((255. * close_opacity) as u8),
                 );
-                let at = small_center(
-                    center,
-                    radius,
-                    small,
-                    s.move_lock_size,
-                    s.move_close_angle,
-                    -1.,
-                );
+                let at = lock_at;
                 lock_clicked = float_lock_button(
                     ui,
                     at,
@@ -12584,16 +12645,9 @@ impl Viewer {
                     self.stop_marking();
                 }
                 // While marking: the marks cleared last can come back.
-                if self.marking && !self.previous_marks.is_empty() {
+                if restore_shown {
                     // Beside the × on its right, as the trash button's restore.
-                    let at = small_center(
-                        center,
-                        radius,
-                        small,
-                        s.move_restore_size,
-                        s.move_close_angle,
-                        1.,
-                    );
+                    let at = restore_at;
                     let restore_opacity =
                         s.move_restore_opacity * reveal("restore", at, s.move_restore_size);
                     let r = float_small_button(
@@ -12868,9 +12922,25 @@ impl Viewer {
                 });
                 let small = s.close_size;
                 let close = small_center(center, radius, small, small, s.close_angle, 0.);
-                // The small buttons show always, or over the button or
-                // themselves (option), fading.
-                let over_button = ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p));
+                let lock_at = small_center(
+                    center,
+                    radius,
+                    small,
+                    s.delete_lock_size,
+                    s.close_angle,
+                    -1.,
+                );
+                let undo_size = s.delete_undo_size;
+                let undo = small_center(center, radius, small, undo_size, s.close_angle, 1.);
+                // The small buttons show always, or near the button or
+                // themselves (option, by distance from their rounds), fading.
+                let px = s.delete_small_reveal_px;
+                let smalls = [
+                    (close, small),
+                    (lock_at, s.delete_lock_size),
+                    (undo, undo_size),
+                ];
+                let over_button = near_float_button(ctx, center, radius, &smalls, px);
                 let reveal = |name: &str, at: Pos2, size: f32| {
                     rim_reveal(
                         ctx,
@@ -12878,7 +12948,7 @@ impl Viewer {
                         &s.delete_small_show,
                         (s.delete_small_fade_in, s.delete_small_fade_out),
                         over_button,
-                        over_small(ctx, at, size),
+                        over_small(ctx, at, size, px),
                     )
                 };
                 let close_opacity = s.delete_close_opacity * reveal("close", close, small);
@@ -12899,14 +12969,7 @@ impl Viewer {
                     egui::FontId::proportional(small * 0.7),
                     Color32::from_white_alpha((255. * close_opacity) as u8),
                 );
-                let at = small_center(
-                    center,
-                    radius,
-                    small,
-                    s.delete_lock_size,
-                    s.close_angle,
-                    -1.,
-                );
+                let at = lock_at;
                 lock_clicked = float_lock_button(
                     ui,
                     at,
@@ -12924,8 +12987,6 @@ impl Viewer {
                     }
                 }
                 // Restore deleted beside the ×, one button further round.
-                let undo_size = s.delete_undo_size;
-                let undo = small_center(center, radius, small, undo_size, s.close_angle, 1.);
                 let restorable = self.restorable();
                 let can = restorable > 0 && !self.busy && !self.view_pending;
                 let undo_opacity = s.delete_undo_opacity * reveal("undo", undo, undo_size);
@@ -13489,16 +13550,16 @@ impl Viewer {
                         "Hide the pointer while it rests",
                     );
                     if s.fullscreen_hide_pointer {
-                        h.slider(
+                        h.slider_log(
                             ui,
                             &mut s.pointer_hide_ms,
-                            200..=10_000,
+                            50..=10_000,
                             "Hide after resting (ms)",
                         );
-                        h.slider(
+                        h.slider_log(
                             ui,
                             &mut s.pointer_show_px,
-                            1.0..=200.0,
+                            1.0..=2000.0,
                             "Show again once moved (px)",
                         );
                         h.note(ui, "Small moves keep it hidden: it shows once it is this far from where it hid. Over the bar, a menu or a window, and while a mouse button is held, it stays.");
@@ -14218,7 +14279,7 @@ impl Viewer {
                     h.check(
                         ui,
                         &mut s.tag_symbols,
-                        "Tags: Additional, Lock and Clear as symbols (•••(number of Additional keywords), 🔒, ×)",
+                        "Tags: the buttons as symbols (♥/★ Favorite/Elite, •••(number of Additional keywords), 🔒 Lock, × Clear, 🗑 Remove tags, 💾 Save keywords)",
                     );
                     h.slider(
                         ui,
@@ -14407,6 +14468,7 @@ impl Viewer {
                         &mut s.delete_small_show,
                         &mut s.delete_small_fade_in,
                         &mut s.delete_small_fade_out,
+                        &mut s.delete_small_reveal_px,
                     );
                     h.check(
                         ui,
@@ -14554,6 +14616,7 @@ impl Viewer {
                         &mut s.move_small_show,
                         &mut s.move_small_fade_in,
                         &mut s.move_small_fade_out,
+                        &mut s.move_small_reveal_px,
                     );
                     h.check(
                         ui,
@@ -20581,6 +20644,35 @@ mod tests {
         v.move_float = false;
         v.toggle_move_float();
         assert!(v.delete_marking && v.marking);
+    }
+    #[test]
+    fn small_buttons_come_at_the_same_distance_from_every_side() {
+        let center = Pos2::new(500., 400.);
+        let radius = 60.;
+        // A small button on the rim at the top right.
+        let small = (center + Vec2::new(42., -42.), 24.);
+        for px in [0., 25.] {
+            for step in 0..32 {
+                let angle = step as f32 / 32. * std::f32::consts::TAU;
+                let dir = Vec2::new(angle.cos(), angle.sin());
+                // Just inside and just outside the distance set, away from
+                // the small button.
+                let inside = center + dir * (radius + px - 0.5);
+                assert!(near_round(inside, center, radius, &[small], px));
+                let outside = center + dir * (radius + px + 0.5);
+                if outside.distance(small.0) > small.1 / 2. + px {
+                    assert!(
+                        !near_round(outside, center, radius, &[small], px),
+                        "{px} px, angle {angle}"
+                    );
+                }
+            }
+        }
+        // Past the round, the small button still counts while near it.
+        let beyond = small.0 + Vec2::new(10., -3.);
+        assert!(beyond.distance(center) > radius);
+        assert!(near_round(beyond, center, radius, &[small], 0.));
+        assert!(!near_round(beyond, center, radius, &[], 0.));
     }
     #[test]
     fn small_buttons_show_always_over_the_button_or_over_themselves() {
