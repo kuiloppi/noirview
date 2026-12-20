@@ -78,6 +78,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "fullscreen_hide_pointer",
         "pointer_hide_ms",
         "pointer_show_px",
+        "pointer_show_ms",
         "pointer_dot",
         "pointer_dot_ring",
         "pointer_dot_color",
@@ -6868,7 +6869,10 @@ impl Viewer {
                 Instant::now(),
                 // A moment's rest at least: moving, it never hides.
                 Duration::from_millis(s.pointer_hide_ms.max(50)),
-                s.pointer_show_px,
+                (
+                    s.pointer_show_px,
+                    Duration::from_millis(s.pointer_show_ms.clamp(50, 10_000)),
+                ),
                 may_hide,
             );
             if let Some(again) = again {
@@ -7008,18 +7012,26 @@ impl Viewer {
             Panel::None
         };
     }
+    /// The Favorite / Elite choice (tag palette, Favorites panel): Elite
+    /// is also a Favorite; Favorite makes an Elite image only a Favorite.
     fn mark_favorite(&mut self, elite: bool) {
         let targets = self.favorite_targets();
-        self.mark_paths(&targets, elite);
+        self.mark_paths(&targets, elite, true);
     }
-    fn mark_paths(&mut self, targets: &[PathBuf], elite: bool) {
+    /// Favorite (and Elite) for `targets`. `exact`: Favorite takes Elite
+    /// off (a choice of one); otherwise Elite stays (Add to Favorites).
+    fn mark_paths(&mut self, targets: &[PathBuf], elite: bool, exact: bool) {
         if targets.is_empty() {
             return;
         }
+        let mut no_longer_elite = 0;
         for path in targets {
             let m = self.lib.photos.entry(path.clone()).or_default();
             m.favorite = true;
-            m.elite |= elite;
+            if exact && !elite && m.elite {
+                no_longer_elite += 1;
+            }
+            m.elite = elite || (m.elite && !exact);
         }
         self.changed();
         let what = if elite {
@@ -7027,11 +7039,19 @@ impl Viewer {
         } else {
             "Favorites"
         };
-        self.notify(if targets.len() == 1 {
+        let mut text = if targets.len() == 1 {
             format!("Added to {what}")
         } else {
             format!("Added {} images to {what}", targets.len())
-        });
+        };
+        if no_longer_elite > 0 {
+            text += &if targets.len() == 1 {
+                " (no longer Elite)".to_owned()
+            } else {
+                format!(" ({no_longer_elite} no longer Elite)")
+            };
+        }
+        self.notify(text);
     }
     fn switch_panel(&mut self, panel: Panel) {
         self.tag_favorite_popup = None;
@@ -9159,14 +9179,14 @@ impl Viewer {
                 idle,
                 false,
             ) {
-                self.mark_paths(&targets, false);
+                self.mark_paths(&targets, false, false);
                 ui.close_menu();
             }
             if self
                 .hover
                 .button(ui, format!("★ Add to Elite{suffix}"), false, idle, false)
             {
-                self.mark_paths(&targets, true);
+                self.mark_paths(&targets, true, false);
                 ui.close_menu();
             }
             self.shared_menu_items(ui, path);
@@ -13562,7 +13582,8 @@ impl Viewer {
                             1.0..=2000.0,
                             "Show again once moved (px)",
                         );
-                        h.note(ui, "Small moves keep it hidden: it shows once it is this far from where it hid. Over the bar, a menu or a window, and while a mouse button is held, it stays.");
+                        h.slider_log(ui, &mut s.pointer_show_ms, 50..=10_000, "… within (ms)");
+                        h.note(ui, "It shows again only for a purposeful move: this far within this time. Nudges with pauses between them, slow drifting and shaking back and forth do not add up. Over the bar, a menu or a window, and while a mouse button is held, it stays.");
                     }
                     h.check(ui, &mut s.pointer_dot, "Pointer as a dot or a ring");
                     if s.pointer_dot {
@@ -20644,6 +20665,25 @@ mod tests {
         v.move_float = false;
         v.toggle_move_float();
         assert!(v.delete_marking && v.marking);
+    }
+    #[test]
+    fn choosing_favorite_makes_an_elite_image_only_a_favorite() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 3);
+        let path = v.current.clone().unwrap();
+        let marks = |v: &Viewer| {
+            let m = v.lib.photos.get(&path).cloned().unwrap_or_default();
+            (m.favorite, m.elite)
+        };
+        v.mark_favorite(true);
+        assert_eq!(marks(&v), (true, true));
+        // The choice of Favorite: only a Favorite now.
+        v.mark_favorite(false);
+        assert_eq!(marks(&v), (true, false));
+        v.mark_favorite(true);
+        // The menu's Add to Favorites adds, Elite stays.
+        v.mark_paths(std::slice::from_ref(&path), false, false);
+        assert_eq!(marks(&v), (true, true));
     }
     #[test]
     fn small_buttons_come_at_the_same_distance_from_every_side() {

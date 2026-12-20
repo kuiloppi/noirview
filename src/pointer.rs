@@ -1,39 +1,49 @@
-//! The fullscreen pointer: hidden while it rests (shown again once it has
-//! moved far enough), and optionally drawn as a dot or a ring.
+//! The fullscreen pointer: hidden while it rests (shown again by a
+//! purposeful move), and optionally drawn as a dot or a ring.
 
 use eframe::egui::{self, Color32, Pos2};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Hides the pointer once it has rested, until it moves far enough.
+/// Hides the pointer once it has rested, until it moves on purpose: far
+/// enough within a short time.
 #[derive(Default)]
 pub struct Hider {
-    /// Where it was hidden; `None` while shown.
-    hidden_at: Option<Pos2>,
+    hidden: bool,
     /// Where it last moved to, and when.
     still: Option<(Pos2, Instant)>,
+    /// While hidden: where it was over the last moments, oldest first.
+    trail: VecDeque<(Pos2, Instant)>,
 }
+
+/// The most places kept while hidden (a few seconds of frames).
+const TRAIL: usize = 1024;
 
 impl Hider {
     /// One frame. `may_hide` is false over controls and while a button is
-    /// held: the pointer shows then and its rest starts again. Returns
-    /// whether the pointer is hidden, and when to look again.
+    /// held: the pointer shows then and its rest starts again. Hidden, it
+    /// shows once it has moved `show.0` points within `show.1`: a quick,
+    /// purposeful move. Slow drifting, nudges with pauses between them and
+    /// shaking back and forth do not add up. Returns whether the pointer
+    /// is hidden, and when to look again.
     pub fn update(
         &mut self,
         pos: Option<Pos2>,
         now: Instant,
         rest: Duration,
-        show_px: f32,
+        show: (f32, Duration),
         may_hide: bool,
     ) -> (bool, Option<Duration>) {
         let Some(pos) = pos else {
             *self = Self::default();
             return (false, None);
         };
-        if let Some(at) = self.hidden_at {
-            if may_hide && at.distance(pos) < show_px.max(0.) {
+        if self.hidden {
+            if may_hide && !self.moved_on_purpose(pos, now, show) {
                 return (true, None);
             }
-            self.hidden_at = None;
+            self.hidden = false;
+            self.trail.clear();
             self.still = Some((pos, now));
         }
         if !may_hide || self.still.is_none_or(|(p, _)| p != pos) {
@@ -46,11 +56,39 @@ impl Hider {
             .still
             .map_or(Duration::ZERO, |(_, t)| now.saturating_duration_since(t));
         if rested >= rest {
-            self.hidden_at = Some(pos);
+            self.hidden = true;
+            self.trail = VecDeque::from([(pos, now)]);
             (true, None)
         } else {
             (false, Some(rest - rested))
         }
+    }
+
+    /// Whether the pointer, now at `pos`, has been `show.0` points away
+    /// within the last `show.1`.
+    fn moved_on_purpose(&mut self, pos: Pos2, now: Instant, show: (f32, Duration)) -> bool {
+        let (px, within) = (show.0.max(0.), show.1);
+        if let Some(&(last, at)) = self.trail.back() {
+            if last != pos {
+                // After a pause, the move starts from where it rested.
+                if now.saturating_duration_since(at) > within {
+                    self.trail.push_back((last, now));
+                }
+                self.trail.push_back((pos, now));
+            }
+        } else {
+            self.trail.push_back((pos, now));
+        }
+        while self.trail.len() > TRAIL
+            || (self.trail.len() > 1
+                && self
+                    .trail
+                    .front()
+                    .is_some_and(|&(_, t)| now.saturating_duration_since(t) > within))
+        {
+            self.trail.pop_front();
+        }
+        self.trail.iter().any(|&(p, _)| p.distance(pos) >= px)
     }
 }
 
@@ -130,6 +168,12 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// 10 points within half a second.
+    const SHOW: (f32, Duration) = (10., Duration::from_millis(500));
 
     #[test]
     fn the_pointer_hides_after_resting_and_shows_once_moved_far_enough() {
@@ -137,25 +181,73 @@ mod tests {
         let t = Instant::now();
         let rest = 1000 * MS;
         let at = Pos2::new(100., 100.);
-        assert_eq!(h.update(Some(at), t, rest, 10., true), (false, Some(rest)));
-        let (hidden, again) = h.update(Some(at), t + 400 * MS, rest, 10., true);
+        assert_eq!(h.update(Some(at), t, rest, SHOW, true), (false, Some(rest)));
+        let (hidden, again) = h.update(Some(at), t + 400 * MS, rest, SHOW, true);
         assert!(!hidden && again == Some(600 * MS));
         // Moving starts the rest again.
         let moved = Pos2::new(101., 100.);
-        assert!(!h.update(Some(moved), t + 900 * MS, rest, 10., true).0);
-        assert!(!h.update(Some(moved), t + 1800 * MS, rest, 10., true).0);
-        assert!(h.update(Some(moved), t + 1900 * MS, rest, 10., true).0);
-        // Small moves keep it hidden; far enough from where it hid shows it.
-        assert!(
-            h.update(Some(Pos2::new(108., 100.)), t + 2000 * MS, rest, 10., true)
-                .0
-        );
-        assert!(
-            h.update(Some(Pos2::new(95., 104.)), t + 2100 * MS, rest, 10., true)
-                .0
-        );
-        let (hidden, again) = h.update(Some(Pos2::new(112., 100.)), t + 2200 * MS, rest, 10., true);
+        assert!(!h.update(Some(moved), t + 900 * MS, rest, SHOW, true).0);
+        assert!(!h.update(Some(moved), t + 1800 * MS, rest, SHOW, true).0);
+        assert!(h.update(Some(moved), t + 1900 * MS, rest, SHOW, true).0);
+        // Small moves keep it hidden; far enough soon enough shows it.
+        let mut go =
+            |x: f32, m: u64| h.update(Some(Pos2::new(x, 100.)), t + ms(m), rest, SHOW, true);
+        assert!(go(106., 2000).0);
+        assert!(go(108., 2100).0);
+        let (hidden, again) = go(112., 2200);
         assert!(!hidden && again == Some(rest));
+    }
+
+    #[test]
+    fn only_a_purposeful_move_shows_it() {
+        // 100 points within half a second.
+        let show = (100., 500 * MS);
+        let rest = 300 * MS;
+        let t = Instant::now();
+        let hidden_at = |h: &mut Hider| {
+            h.update(Some(Pos2::new(500., 500.)), t, rest, show, true);
+            assert!(
+                h.update(Some(Pos2::new(500., 500.)), t + rest, rest, show, true)
+                    .0
+            );
+        };
+        let at = |x: f32, y: f32| Some(Pos2::new(x, y));
+        // Nudges of 40 points with pauses between them do not add up, though
+        // they end 160 points from where it hid.
+        let mut h = Hider::default();
+        hidden_at(&mut h);
+        for (i, x) in [540., 580., 620., 660.].into_iter().enumerate() {
+            let m = 1000 + i as u64 * 1000;
+            assert!(h.update(at(x - 20., 500.), t + ms(m), rest, show, true).0);
+            assert!(h.update(at(x, 500.), t + ms(m + 50), rest, show, true).0);
+        }
+        // Shaking back and forth (60 points) for long does not either.
+        for i in 0..40u64 {
+            let x = if i % 2 == 0 { 630. } else { 690. };
+            assert!(
+                h.update(at(x, 500.), t + ms(5000 + i * 40), rest, show, true)
+                    .0
+            );
+        }
+        // A slow drift (10 points every 100 ms, 50 within half a second).
+        for i in 0..30u64 {
+            let x = 700. + i as f32 * 10.;
+            assert!(
+                h.update(at(x, 500.), t + ms(8000 + i * 100), rest, show, true)
+                    .0
+            );
+        }
+        // A quick move of 120 points shows it, also from a standstill.
+        let (x0, m) = (990., 20_000);
+        assert!(h.update(at(x0 + 40., 500.), t + ms(m), rest, show, true).0);
+        assert!(
+            h.update(at(x0 + 80., 520.), t + ms(m + 60), rest, show, true)
+                .0
+        );
+        assert!(
+            !h.update(at(x0 + 110., 540.), t + ms(m + 120), rest, show, true)
+                .0
+        );
     }
 
     #[test]
@@ -164,26 +256,26 @@ mod tests {
         let t = Instant::now();
         let rest = 500 * MS;
         let at = Pos2::new(5., 5.);
-        h.update(Some(at), t, rest, 10., true);
-        assert!(h.update(Some(at), t + rest, rest, 10., true).0);
+        h.update(Some(at), t, rest, SHOW, true);
+        assert!(h.update(Some(at), t + rest, rest, SHOW, true).0);
         // A popup under the resting pointer shows it again.
         assert_eq!(
-            h.update(Some(at), t + 600 * MS, rest, 10., false),
+            h.update(Some(at), t + 600 * MS, rest, SHOW, false),
             (false, None)
         );
         assert_eq!(
-            h.update(Some(at), t + 5000 * MS, rest, 10., false),
+            h.update(Some(at), t + 5000 * MS, rest, SHOW, false),
             (false, None)
         );
         // Back over the image, the rest counts from the last moment there.
         assert_eq!(
-            h.update(Some(at), t + 5100 * MS, rest, 10., true),
+            h.update(Some(at), t + 5100 * MS, rest, SHOW, true),
             (false, Some(400 * MS))
         );
         // Leaving the window forgets it all.
-        h.update(None, t + 9000 * MS, rest, 10., true);
+        h.update(None, t + 9000 * MS, rest, SHOW, true);
         assert_eq!(
-            h.update(Some(at), t + 9100 * MS, rest, 10., true),
+            h.update(Some(at), t + 9100 * MS, rest, SHOW, true),
             (false, Some(rest))
         );
     }

@@ -804,10 +804,11 @@ pub struct Settings {
     /// number or notices (the toolbar still opens at the bottom edge).
     pub fullscreen_image_only: bool,
     /// In fullscreen the pointer hides after resting `pointer_hide_ms`, and
-    /// shows again once it has moved `pointer_show_px` from there.
+    /// shows again once it moves `pointer_show_px` within `pointer_show_ms`.
     pub fullscreen_hide_pointer: bool,
     pub pointer_hide_ms: u64,
     pub pointer_show_px: f32,
+    pub pointer_show_ms: u64,
     /// In fullscreen the pointer is drawn as a dot (or a ring).
     pub pointer_dot: bool,
     pub pointer_dot_ring: bool,
@@ -1163,6 +1164,7 @@ impl Default for Settings {
             fullscreen_hide_pointer: false,
             pointer_hide_ms: 1500,
             pointer_show_px: 12.,
+            pointer_show_ms: 500,
             pointer_dot: false,
             pointer_dot_ring: false,
             pointer_dot_color: [255, 255, 255, 255],
