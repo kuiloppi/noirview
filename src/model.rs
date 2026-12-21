@@ -1949,7 +1949,77 @@ pub struct Deletion {
     /// The images, with what NoirView knew of them (keywords, marks).
     pub items: Vec<(PathBuf, Option<PhotoMeta>)>,
 }
+/// Whether NoirView can write the path down (text in the library): a name
+/// that is not valid Unicode, as some unpacking tools make, cannot be.
+pub fn savable(path: &Path) -> bool {
+    path.to_str().is_some()
+}
 impl Library {
+    /// Without the paths that cannot be written down (`savable`), so that
+    /// everything else can be saved.
+    pub fn without_unsavable_paths(mut self) -> Self {
+        let blank = |path: &mut PathBuf| {
+            if !savable(path) {
+                *path = PathBuf::new();
+            }
+        };
+        let kept = |path: &mut Option<PathBuf>| {
+            if path.as_deref().is_some_and(|p| !savable(p)) {
+                *path = None;
+            }
+        };
+        kept(&mut self.last_folder);
+        kept(&mut self.last_image);
+        self.last_library.retain(|p| savable(p));
+        if let Some(deletion) = &mut self.last_deletion {
+            deletion.items.retain(|(p, _)| savable(p));
+        }
+        self.last_round = self.last_round.take().filter(|r| savable(&r.folder));
+        if let Some(round) = &mut self.last_round {
+            round.seen.retain(|p| savable(p));
+        }
+        let s = &mut self.settings;
+        for path in [
+            &mut s.thumbnail_cache_dir,
+            &mut s.destination,
+            &mut s.move_expected,
+            &mut s.model_path,
+            &mut s.ort_library,
+            &mut s.backup_extra,
+        ] {
+            blank(path);
+        }
+        s.first_view_folders.retain(|p| savable(p));
+        s.music.retain(|p| savable(p));
+        s.watched_folders.retain(|f| savable(&f.path));
+        s.favorite_folders.retain(|f| savable(&f.path));
+        for places in s.favorite_places.values_mut() {
+            places.retain(|folder, _| savable(folder));
+            for place in places.values_mut() {
+                blank(&mut place.image);
+                place.seen.retain(|p| savable(p));
+            }
+        }
+        let gone: Vec<PathBuf> = self
+            .photos
+            .keys()
+            .filter(|p| !savable(p))
+            .cloned()
+            .collect();
+        for path in gone {
+            self.photos.remove(&path);
+        }
+        let gone: Vec<String> = self
+            .tracked_marks
+            .iter()
+            .filter(|(_, m)| !savable(&m.path))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.tracked_marks.set(id, None);
+        }
+        self
+    }
     /// Small application state; per-image records are persisted as deltas.
     pub fn header(&self) -> Self {
         Self {

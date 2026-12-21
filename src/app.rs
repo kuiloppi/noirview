@@ -574,6 +574,25 @@ impl TagControl {
 /// saves paused, cut off or left when NoirView closed go on at the next start.
 const TAG_QUEUE_FILE: &str = "keyword-queue.jsonl";
 const TAG_QUEUE_DONE: &str = "keyword-queue.done";
+/// Held by the window whose keyword saves the queue's files are.
+const TAG_QUEUE_LOCK: &str = "keyword-queue.lock";
+/// A queue written to the end, kept (with the time in its name) until the
+/// marks of its images are saved for their new files.
+const TAG_QUEUE_WRITTEN: &str = "keyword-queue-written-";
+/// Why an image's keywords were not saved.
+struct TagError {
+    message: String,
+    /// The image file was replaced all the same (`metadata::ImageReplaced`).
+    replaced: bool,
+}
+/// The images of the saves in a queue file. A line cut off by a crash is
+/// passed over: its save had not begun.
+fn queued_saves(file: &Path) -> std::io::Result<Vec<TagJob>> {
+    Ok(std::fs::read(file)?
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect())
+}
 #[derive(Clone)]
 struct EventSender {
     tx: Sender<Event>,
@@ -618,7 +637,9 @@ enum Event {
     /// The background watcher handed over (or another window keeps it).
     WatchOwner(Option<std::fs::File>),
     RestoreChoice(PathBuf),
-    Tagged(Vec<(PathBuf, Result<BTreeSet<String>, String>)>),
+    /// Keywords written (or not), as the save goes on; `true`: the last of
+    /// this save's images.
+    Tagged(Vec<(PathBuf, Result<BTreeSet<String>, TagError>)>, bool),
     /// Images of a cancelled save, left as they were.
     TagSkipped(Vec<PathBuf>),
     /// More keywords written (the count is in `TagControl`).
@@ -793,6 +814,14 @@ enum Dialog {
     Rescan,
     Reindex,
     Error(String),
+    /// Closing: the library, or (`backup`) only the backup made on closing,
+    /// could not be saved. Close anyway?
+    CloseFailed {
+        message: String,
+        backup: bool,
+    },
+    /// Marks of images whose file was replaced since: back to them?
+    MarksAside(Vec<crate::identity::Aside>),
     /// A report to read (title, text).
     Report(&'static str, String),
     /// Images that could not be read (`failures`), newest first.
@@ -3039,6 +3068,17 @@ pub struct Viewer {
     tag_queue_base: usize,
     /// The data folder's queue files (none: not kept).
     tag_queue_dir: Option<PathBuf>,
+    /// The queue's files are this window's (`TAG_QUEUE_LOCK`).
+    tag_queue_lock: Option<std::fs::File>,
+    /// The saves under way are in the queue's files.
+    tag_queue_kept: bool,
+    /// The save under way so far: images written, and what went wrong.
+    tag_report: (usize, Vec<String>),
+    /// Another NoirView window has the library; said once.
+    other_window: bool,
+    /// The settings as the library was opened: closing a window that cannot
+    /// save asks only if something would be lost.
+    settings_saved: Vec<u8>,
     /// The count last written to the queue's done file, and when.
     tag_queue_saved: (usize, Instant),
     /// When background caching was last seen paused (the note stays a while,
@@ -3455,6 +3495,11 @@ impl Viewer {
             tag_queue_start: 0,
             tag_queue_base: 0,
             tag_queue_dir: None,
+            tag_queue_lock: None,
+            tag_queue_kept: false,
+            tag_report: (0, vec![]),
+            other_window: false,
+            settings_saved: vec![],
             tag_queue_saved: (0, Instant::now()),
             pregen_paused_at: None,
             last_index: None,
@@ -3645,12 +3690,7 @@ impl Viewer {
                 // The first save opens the library for writing (and cleans
                 // up keyword copies an earlier version stored, after a backup).
                 self.dirty = true;
-                // Keyword saves left unwritten last time go on.
-                self.tag_queue_dir = self
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.path.parent())
-                    .map(Path::to_path_buf);
+                self.use_data_folder();
             }
             Err(error) => {
                 self.persist_allowed = false;
@@ -3674,6 +3714,7 @@ impl Viewer {
                 });
             }
         }
+        self.settings_saved = serde_json::to_vec(&self.lib.settings).unwrap_or_default();
         self.grid = self.lib.last_grid;
         self.grid_normal = self.initial_grid_normal();
         self.writer = self.store.clone().map(|store| {
@@ -3691,6 +3732,26 @@ impl Viewer {
             ),
             self.lib.settings.thumbnail_cache_mb,
         );
+        // Keyword saves left unwritten last time go on (with the thumbnail
+        // caches now open, so their entries stay current).
+        self.resume_tag_queue();
+        if let Some(path) = self.initial_cli.take() {
+            self.open(path);
+        } else {
+            self.reopen_last();
+        }
+    }
+    /// Keyword saves and the move history are kept in the data folder.
+    fn use_data_folder(&mut self) {
+        self.tag_queue_dir = self
+            .store
+            .as_ref()
+            .and_then(|s| s.path.parent())
+            .map(Path::to_path_buf);
+    }
+    /// Opens what the library had open last: the watched folders as one list,
+    /// the folder at its image, or the image. False: nothing.
+    fn reopen_last(&mut self) -> bool {
         // The last folder, at its last image: that image may be in a
         // subfolder, which opening the image alone would open instead.
         let last = match (&self.lib.last_folder, &self.lib.last_image) {
@@ -3701,13 +3762,8 @@ impl Viewer {
             }
             _ => None,
         };
-        // Keyword saves left unwritten last time go on (with the thumbnail
-        // caches now open, so their entries stay current).
-        self.resume_tag_queue();
         let library = self.library_to_reopen();
-        if let Some(path) = self.initial_cli.take() {
-            self.open(path);
-        } else if !library.is_empty() {
+        if !library.is_empty() {
             self.open_library(library, self.lib.last_image.clone(), false);
         } else if let Some((folder, image)) = last {
             self.open_in(folder, image);
@@ -3719,6 +3775,23 @@ impl Viewer {
             .or_else(|| self.lib.last_folder.clone())
         {
             self.open(path);
+        } else {
+            return false;
+        }
+        true
+    }
+    /// The open list's folders listed again (their listing was stopped).
+    fn relist(&mut self) {
+        let database = self
+            .store
+            .as_ref()
+            .and_then(|s| s.path.parent())
+            .map(|p| p.join("keyword-index.sqlite3"));
+        if let Some(roots) = self.library.clone() {
+            self.folders.start_library(roots, database, false);
+        } else if let Some(folder) = self.folder.clone() {
+            self.folders
+                .start(folder, self.lib.settings.recursive, database, false);
         }
     }
     fn startup_frame(&mut self, ctx: &egui::Context) -> bool {
@@ -4998,6 +5071,7 @@ impl Viewer {
                     match result {
                         Ok(plan) if plan.snapshot.serial == self.folders.identity_serial() => {
                             let changed = !plan.photos.is_empty() || !plan.marks.is_empty();
+                            let replaced = plan.replaced;
                             match plan.apply(&mut self.lib) {
                                 Ok(count) => {
                                     if changed {
@@ -5007,6 +5081,10 @@ impl Viewer {
                                     if count > 0 {
                                         self.notify(format!(
                                             "Preserved marks for {count} relocated image(s)"
+                                        ));
+                                    } else if replaced > 0 {
+                                        self.notify(format!(
+                                            "{replaced} marked image(s) replaced by another file: their marks are kept aside (Settings > Profiles & backup > Put marks back)"
                                         ));
                                     }
                                 }
@@ -5209,10 +5287,8 @@ impl Viewer {
                         "Keyword saving cancelled: {n} image(s) left as they were"
                     ));
                 }
-                Event::Tagged(results) => {
+                Event::Tagged(results, last) => {
                     self.tag_job_done(results.len());
-                    let mut count = 0;
-                    let mut errors = vec![];
                     for (p, r) in results {
                         self.release_tag_path(&p);
                         match r {
@@ -5220,12 +5296,21 @@ impl Viewer {
                                 self.lib.learn_tags(&tags);
                                 self.lib.rebind_file(&p);
                                 self.lib.photos.set_keywords(p, tags.into());
-                                count += 1;
+                                self.tag_report.0 += 1;
                             }
-                            Err(e) => errors.push(e),
+                            Err(e) => {
+                                if e.replaced {
+                                    self.lib.rebind_file(&p);
+                                }
+                                self.tag_report.1.push(e.message);
+                            }
                         }
                     }
                     self.changed();
+                    if !last {
+                        continue;
+                    }
+                    let (count, errors) = std::mem::take(&mut self.tag_report);
                     if errors.is_empty() {
                         self.notify(format!("Keywords saved to {count} image(s)"));
                     } else {
@@ -5330,39 +5415,82 @@ impl Viewer {
                     }
                 }
                 Event::State(Notice::Saved(result, flushing)) => match result {
-                    Ok(()) if flushing && self.closing => {
-                        self.finish_close(ctx);
+                    Ok(()) => {
+                        self.other_window = false;
+                        if flushing && self.closing {
+                            self.finish_close(ctx);
+                        }
                     }
-                    Ok(()) => {}
                     Err(e) => {
                         self.dirty = true;
                         if flushing {
-                            self.closing = false;
-                            self.dialog =
-                                Some(Dialog::Error(format!("Cannot save before closing: {e}")));
+                            self.close_failed(e, false);
                         } else {
                             self.notify(format!("Cannot save settings: {e}"));
                         }
                     }
                 },
+                Event::State(Notice::OtherWindow { flush, marks }) => {
+                    self.dirty = true;
+                    // Else nothing of the user's waits (only what is open).
+                    let changed = marks
+                        || serde_json::to_vec(&self.lib.settings).unwrap_or_default()
+                            != self.settings_saved;
+                    if flush {
+                        if !changed {
+                            self.finish_close(ctx);
+                        } else {
+                            let what = if marks {
+                                "marks and settings"
+                            } else {
+                                "settings"
+                            };
+                            self.close_failed(
+                                format!(
+                                    "Another NoirView window has the library open. The {what} changed in this window can be saved once that window is closed."
+                                ),
+                                false,
+                            );
+                        }
+                    } else if changed && !std::mem::replace(&mut self.other_window, true) {
+                        self.notify("Another NoirView window is open: marks and settings changed here are saved once it closes");
+                    }
+                }
                 Event::State(Notice::BackedUp(result, slot)) => {
                     self.backup_busy = false;
                     match result {
-                        Ok(p) => {
+                        Ok(written) => {
+                            // The backup exists: a scheduled one is done even
+                            // if its copy elsewhere could not be written.
                             if let Some(slot) = slot {
                                 self.lib.last_backup_slot = Some(slot);
                                 self.changed();
                             }
-                            self.notify(format!("Backup saved · {}", p.display()));
-                            if self.closing {
-                                self.flush_before_close(ctx);
+                            let saved = format!("Backup saved · {}", written.path.display());
+                            match written.problem {
+                                None => {
+                                    self.notify(saved);
+                                    if self.closing {
+                                        self.flush_before_close(ctx);
+                                    }
+                                }
+                                Some(problem) if self.closing => {
+                                    self.close_failed(format!("{saved}\n\n{problem}"), true)
+                                }
+                                Some(problem) => {
+                                    self.dialog =
+                                        Some(Dialog::Error(format!("{saved}\n\n{problem}")))
+                                }
                             }
                         }
                         Err(e) => {
-                            self.closing = false;
-                            self.next_backup_attempt = Instant::now() + Duration::from_secs(300);
+                            self.next_backup_attempt = Instant::now() + Duration::from_secs(1800);
                             self.dirty = true;
-                            self.dialog = Some(Dialog::Error(e));
+                            if self.closing {
+                                self.close_failed(e, true);
+                            } else {
+                                self.dialog = Some(Dialog::Error(e));
+                            }
                         }
                     }
                 }
@@ -5377,37 +5505,29 @@ impl Viewer {
                             self.lib = *lib;
                             self.lib.settings.initialize_after_load();
                             self.lib.photos.plain_keys();
+                            // Backed up with the Move grid (or its settings)
+                            // open: the grid's settings back.
+                            self.lib.settings.leave_move_grid_settings();
+                            // Settings' Cancel goes back to the restored
+                            // settings, not to those before.
+                            self.settings_snapshot = None;
+                            self.settings_move_target = false;
+                            self.sync_history_limit();
+                            self.use_data_folder();
                             self.tag_picker = crate::tags::TagPicker::default();
                             self.filter_picker = crate::tags::TagPicker::all();
                             self.selected_tags.clear();
                             self.persist_allowed = true;
                             self.images.invalidate();
-                            let library = self.library_to_reopen();
-                            if !library.is_empty() {
-                                self.open_library(library, self.lib.last_image.clone(), false);
-                            } else if let Some(folder) = self.lib.last_folder.clone() {
-                                self.open(folder);
+                            if !self.reopen_last() {
+                                self.relist();
                             }
                             self.notify("Backup restored");
                             self.changed();
                         }
                         Err(e) => {
                             self.dirty = self.persist_allowed;
-                            let database = self
-                                .store
-                                .as_ref()
-                                .and_then(|s| s.path.parent())
-                                .map(|p| p.join("keyword-index.sqlite3"));
-                            if let Some(roots) = self.library.clone() {
-                                self.folders.start_library(roots, database, false);
-                            } else if let Some(folder) = self.folder.clone() {
-                                self.folders.start(
-                                    folder,
-                                    self.lib.settings.recursive,
-                                    database,
-                                    false,
-                                );
-                            }
+                            self.relist();
                             self.dialog = Some(Dialog::Error(e));
                         }
                     }
@@ -5527,8 +5647,13 @@ impl Viewer {
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_allowed {
             if self.tag_saving.is_some() && self.tag_control.idle() {
-                // Exactly where the paused saves go on next time.
-                self.keep_tag_progress(true);
+                if self.tag_queue_kept || self.tag_queue_dir.is_none() {
+                    // Exactly where the paused saves go on next time.
+                    self.keep_tag_progress(true);
+                } else {
+                    // Not on disk (another window's saves are): written now.
+                    self.tag_control.paused.store(false, Ordering::SeqCst);
+                }
             }
             if self.busy || self.backup_busy || self.closing {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -5564,6 +5689,8 @@ impl Viewer {
             std::thread::spawn(move || {
                 for job in rx {
                     let mut reported = Instant::now();
+                    let mut sent = Instant::now();
+                    let mut started = false;
                     let (mut results, mut skipped) = (vec![], vec![]);
                     let cancelled = || control.cancel.load(Ordering::SeqCst) > job.epoch;
                     for (p, tags) in job.entries {
@@ -5573,6 +5700,11 @@ impl Viewer {
                             control.writing.store(true, Ordering::SeqCst);
                             if cancelled() || !control.paused.load(Ordering::SeqCst) {
                                 break;
+                            }
+                            // What is written is known before any wait.
+                            if !results.is_empty() {
+                                let _ = tx.send(Event::Tagged(std::mem::take(&mut results), false));
+                                sent = Instant::now();
                             }
                             control.writing.store(false, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_millis(50));
@@ -5601,17 +5733,27 @@ impl Viewer {
                             }
                             Ok(tags)
                         })()
-                        .map_err(|e| format!("{}: {e:#}", p.display()));
+                        .map_err(|e| TagError {
+                            message: format!("{}: {e:#}", p.display()),
+                            replaced: e.downcast_ref::<metadata::ImageReplaced>().is_some(),
+                        });
                         control.processed.fetch_add(1, Ordering::SeqCst);
                         control.writing.store(false, Ordering::SeqCst);
                         results.push((p, r));
+                        started = true;
+                        // The marks follow the new files as the save goes on,
+                        // not only once it has ended.
+                        if sent.elapsed() >= Duration::from_secs(1) {
+                            let _ = tx.send(Event::Tagged(std::mem::take(&mut results), false));
+                            sent = Instant::now();
+                        }
                         if reported.elapsed() >= Duration::from_millis(100) {
                             reported = Instant::now();
                             let _ = tx.send(Event::TagProgress);
                         }
                     }
-                    if !results.is_empty() {
-                        let _ = tx.send(Event::Tagged(results));
+                    if started {
+                        let _ = tx.send(Event::Tagged(results, true));
                     }
                     if !skipped.is_empty() {
                         let _ = tx.send(Event::TagSkipped(skipped));
@@ -5641,7 +5783,7 @@ impl Viewer {
                 self.tag_completed = 0;
                 self.tag_control.paused.store(false, Ordering::SeqCst);
                 self.close_notice_hidden = false;
-                self.clear_tag_queue();
+                self.finish_tag_queue();
                 None
             }
         };
@@ -5670,6 +5812,11 @@ impl Viewer {
                 self.tag_completed = 0;
                 self.tag_queue_base = 0;
                 self.tag_queue_start = self.tag_enqueued;
+                // Saves another window left on disk wait for the next start.
+                self.tag_queue_kept = keep
+                    && self
+                        .own_tag_queue()
+                        .is_some_and(|dir| !dir.join(TAG_QUEUE_FILE).exists());
                 (0, entries.len())
             }
         });
@@ -5690,20 +5837,60 @@ impl Viewer {
             self.notify("Keywords could not be saved: the keyword writer stopped");
         }
     }
+    /// The data folder, if the queue's files in it are this window's: another
+    /// window's saves are neither gone on with nor counted here.
+    fn own_tag_queue(&mut self) -> Option<PathBuf> {
+        let dir = self.tag_queue_dir.clone()?;
+        if self.tag_queue_lock.is_none() {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(dir.join(TAG_QUEUE_LOCK))
+                .ok()?;
+            fs2::FileExt::try_lock_exclusive(&file).ok()?;
+            self.tag_queue_lock = Some(file);
+        }
+        Some(dir)
+    }
     fn append_tag_queue(&mut self, job: &TagJob) {
-        let Some(dir) = &self.tag_queue_dir else {
+        let Some(dir) = self.tag_queue_dir.as_ref().filter(|_| self.tag_queue_kept) else {
             return;
         };
-        let Ok(mut line) = serde_json::to_string(job) else {
-            return;
+        let line = match serde_json::to_string(job) {
+            Ok(line) => line,
+            Err(e) => {
+                self.log_line(&format!("Keyword queue not kept on disk: {e}"));
+                return;
+            }
         };
-        line.push('\n');
-        use std::io::Write as _;
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(TAG_QUEUE_FILE))
-            .and_then(|mut f| f.write_all(line.as_bytes()));
+        let written = (|| -> std::io::Result<()> {
+            use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(dir.join(TAG_QUEUE_FILE))?;
+            let mut text = line.into_bytes();
+            text.push(b'\n');
+            if file.metadata()?.len() == 0 {
+                // A count left from an earlier queue is not this one's.
+                match std::fs::remove_file(dir.join(TAG_QUEUE_DONE)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            } else {
+                // After a line cut off by a crash: a line of its own.
+                let mut last = [0];
+                file.seek(SeekFrom::End(-1))?;
+                file.read_exact(&mut last)?;
+                if last != *b"\n" {
+                    text.insert(0, b'\n');
+                }
+            }
+            file.write_all(&text)
+        })();
         if let Err(e) = written {
             self.log_line(&format!("Keyword queue not kept on disk: {e}"));
         }
@@ -5711,7 +5898,7 @@ impl Viewer {
     /// Writes how far the queued saves are (`now`: at once, else at most once
     /// a second), so a restart skips what was already written.
     fn keep_tag_progress(&mut self, now: bool) {
-        let Some(dir) = &self.tag_queue_dir else {
+        let Some(dir) = self.tag_queue_dir.as_ref().filter(|_| self.tag_queue_kept) else {
             return;
         };
         if self.tag_saving.is_none() {
@@ -5726,43 +5913,84 @@ impl Viewer {
         let _ = std::fs::write(dir.join(TAG_QUEUE_DONE), done.to_string());
         self.tag_queue_saved = (done, Instant::now());
     }
-    fn clear_tag_queue(&mut self) {
+    /// Everything queued is written: the queue's files go, but the list of
+    /// the images only once their marks are saved for the new files.
+    fn finish_tag_queue(&mut self) {
         self.tag_queue_saved = (0, Instant::now());
-        if let Some(dir) = &self.tag_queue_dir {
-            let _ = std::fs::remove_file(dir.join(TAG_QUEUE_FILE));
-            let _ = std::fs::remove_file(dir.join(TAG_QUEUE_DONE));
+        let kept = std::mem::take(&mut self.tag_queue_kept);
+        let Some(dir) = self.tag_queue_dir.clone().filter(|_| kept) else {
+            return;
+        };
+        // The count first: without it the queue would be written again, with
+        // a count of its own a later queue would be cut short.
+        let _ = std::fs::remove_file(dir.join(TAG_QUEUE_DONE));
+        let queue = dir.join(TAG_QUEUE_FILE);
+        if let Some(writer) = self.writer.as_mut().filter(|_| self.persist_allowed) {
+            let written = dir.join(format!(
+                "{TAG_QUEUE_WRITTEN}{}.jsonl",
+                chrono::Utc::now().timestamp_micros()
+            ));
+            if std::fs::rename(&queue, &written).is_ok() {
+                writer.remove_after_save(written);
+                self.dirty = true;
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(queue);
+    }
+    /// Queues written to the end whose images' marks may not have been saved
+    /// before NoirView stopped.
+    fn keep_marks_of_written(&mut self, dir: &Path) {
+        let Ok(files) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for file in files.filter_map(|e| Some(e.ok()?.path())) {
+            let name = file.file_name().and_then(|n| n.to_str());
+            if !name.is_some_and(|n| n.starts_with(TAG_QUEUE_WRITTEN)) {
+                continue;
+            }
+            for job in queued_saves(&file).unwrap_or_default() {
+                for (path, _) in &job.entries {
+                    self.lib.keep_marks_by_path(path);
+                }
+            }
+            if let Some(writer) = &mut self.writer {
+                writer.remove_after_save(file);
+                self.dirty = true;
+            }
         }
     }
     /// Saves left unwritten when NoirView last closed (paused, or cut off)
     /// go on.
     fn resume_tag_queue(&mut self) {
-        let Some(dir) = self.tag_queue_dir.clone() else {
+        let Some(dir) = self.own_tag_queue() else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(dir.join(TAG_QUEUE_FILE)) else {
+        self.keep_marks_of_written(&dir);
+        let Ok(mut queued) = queued_saves(&dir.join(TAG_QUEUE_FILE)) else {
             return;
         };
+        // Which of these files were replaced just before NoirView stopped is
+        // not known for sure: the marks stay with their paths.
+        for (path, _) in queued.iter().flat_map(|job| &job.entries) {
+            self.lib.keep_marks_by_path(path);
+        }
+        self.tag_queue_kept = true;
         let done: usize = std::fs::read_to_string(dir.join(TAG_QUEUE_DONE))
             .ok()
             .and_then(|t| t.trim().parse().ok())
             .unwrap_or(0);
         let mut skip = done;
-        let mut jobs = vec![];
-        // A line cut off by a power failure ends the list.
-        for line in text.lines() {
-            let Ok(mut job) = serde_json::from_str::<TagJob>(line) else {
-                break;
-            };
+        for job in &mut queued {
             let gone = skip.min(job.entries.len());
             job.entries.drain(..gone);
             skip -= gone;
-            if !job.entries.is_empty() {
-                jobs.push(job);
-            }
         }
+        queued.retain(|job| !job.entries.is_empty());
+        let jobs = queued;
         let n: usize = jobs.iter().map(|j| j.entries.len()).sum();
         if n == 0 {
-            self.clear_tag_queue();
+            self.finish_tag_queue();
             return;
         }
         // The files stay as they are: the count goes on from where it was.
@@ -5770,6 +5998,7 @@ impl Viewer {
         for job in jobs {
             self.queue_tag_job(job.entries, job.replacing, false);
         }
+        self.tag_queue_kept = true;
         self.tag_queue_base = written;
         self.tag_completed = written;
         self.tag_saving = Some((written, written + n));
@@ -5997,6 +6226,8 @@ impl Viewer {
     }
     fn save_tags(&mut self, replace: Option<(PathBuf, BTreeSet<String>)>) {
         if self.busy || self.view_pending {
+            // Said: the palette stays open and nothing is saved.
+            self.notify("Wait a moment: keywords can be saved once the view is ready");
             return;
         }
         let replacing = replace.is_some();
@@ -6811,11 +7042,13 @@ impl Viewer {
                 self.closing = true;
                 self.dirty = false;
             }
-            Err(e) => {
-                self.closing = false;
-                self.dialog = Some(Dialog::Error(format!("Cannot save before closing: {e:#}")));
-            }
+            Err(e) => self.close_failed(format!("{e:#}"), false),
         }
+    }
+    /// Closing stops here: the user tries again, closes anyway or stays.
+    fn close_failed(&mut self, message: String, backup: bool) {
+        self.closing = false;
+        self.dialog = Some(Dialog::CloseFailed { message, backup });
     }
     /// Fullscreen with Settings → Display → Fullscreen shows only the image.
     /// The Shuffle round goes on after a restart: the images already shown
@@ -7051,7 +7284,28 @@ impl Viewer {
                 format!(" ({no_longer_elite} no longer Elite)")
             };
         }
+        let unsavable = targets.iter().filter(|p| !crate::model::savable(p)).count();
+        if unsavable > 0 {
+            text += &format!(
+                " · {unsavable} image(s) have a name NoirView cannot save: their marks last until it closes (rename the files)"
+            );
+        }
         self.notify(text);
+    }
+    /// Marks whose image was replaced by another file: asked, then put back.
+    fn ask_marks_aside(&mut self) {
+        let asides = self.lib.marks_aside(self.files.iter());
+        if asides.is_empty() {
+            self.notify("No marks are kept aside for the images of the open list");
+        } else {
+            self.dialog = Some(Dialog::MarksAside(asides));
+        }
+    }
+    fn put_marks_back(&mut self, asides: &[crate::identity::Aside]) {
+        self.lib.put_marks_back(asides);
+        self.changed();
+        self.refresh_index_filter();
+        self.notify(format!("Marks put back to {} image(s)", asides.len()));
     }
     fn switch_panel(&mut self, panel: Panel) {
         self.tag_favorite_popup = None;
@@ -13144,6 +13398,7 @@ impl Viewer {
                     self.dialog = Some(Dialog::Recover(self.lib.settings.destination.clone()))
                 }
                 "backup_now" => self.backup(None),
+                "marks_aside" => self.ask_marks_aside(),
                 other => self.pick(other),
             }
         }
@@ -16215,6 +16470,16 @@ impl Viewer {
                             actions.push("restore");
                         }
                     });
+                    h.note(ui, "Favorite and Elite marks belong to the image file: a file that takes its place (saved by another program, copied to a new disk) starts without them. The marks are kept aside and can be put back for the images of the open list.");
+                    if h.button(
+                        ui,
+                        "Put marks back…",
+                        false,
+                        !self.busy && !self.view_pending,
+                        false,
+                    ) {
+                        actions.push("marks_aside");
+                    }
                     ui.separator();
                     h.note(ui, "Additional backup location");
                     h.path_note(
@@ -17001,6 +17266,62 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         self.failure_counts = [0; 4];
                     }
                     if self.hover.button(ui, "Close", false, true, false) {
+                        close = true;
+                    }
+                });
+            }
+            Dialog::CloseFailed { message, backup } => {
+                ui.heading(if backup { "The backup on closing is not complete" } else { "NoirView could not save before closing" });
+                egui::ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                    ui.colored_label(RED, &message);
+                });
+                if !backup {
+                    ui.label("Closing without saving loses the marks and settings changed since the last save. Image files are not affected.");
+                }
+                ui.horizontal(|ui| {
+                    if self.hover.button(ui, "Try again", false, true, false) {
+                        close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    let anyway = if backup { "Close anyway" } else { "Close without saving" };
+                    if self.hover.button(ui, anyway, false, true, true) {
+                        self.dialog = None;
+                        if backup {
+                            self.flush_before_close(ctx);
+                        } else {
+                            self.finish_close(ctx);
+                        }
+                        // Kept if the save failed in its turn.
+                        close = !matches!(self.dialog, Some(Dialog::CloseFailed { .. }));
+                    }
+                    if self.hover.button(ui, "Stay open", false, true, false) {
+                        close = true;
+                    }
+                });
+            }
+            Dialog::MarksAside(asides) => {
+                let elite = asides.iter().filter(|a| a.elite).count();
+                ui.heading("Put the marks back?");
+                ui.label(format!(
+                    "{} image(s) of the open list had marks ({} Favorite, {elite} Elite) before another file took their place: saved again by another program, copied to a new disk, or a new image with the same name.",
+                    asides.len(),
+                    asides.len() - elite
+                ));
+                ui.label("Put them back if these are still the same images.");
+                egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                    for aside in asides.iter().take(200) {
+                        ui.label(path_label(ui, if aside.elite { "★ " } else { "♥ " }, &aside.path, true, &self.lib.settings.path_tail_other, None));
+                    }
+                    if asides.len() > 200 {
+                        ui.label(format!("…and {} more", asides.len() - 200));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if self.hover.button(ui, "Put back", false, !self.busy, false) {
+                        self.put_marks_back(&asides);
+                        close = true;
+                    }
+                    if self.hover.button(ui, "Cancel", false, true, false) {
                         close = true;
                     }
                 });
@@ -19979,7 +20300,7 @@ mod tests {
                 .map(|i| (PathBuf::from(format!("{i}.jpg")), Ok(BTreeSet::new())))
                 .collect::<Vec<_>>()
         };
-        v.tx.send(Event::Tagged(done(600))).unwrap();
+        v.tx.send(Event::Tagged(done(600), true)).unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, Some((600, 1000)));
         v.tag_control.processed.store(700, Ordering::SeqCst);
@@ -19991,7 +20312,7 @@ mod tests {
             v.save_note_text().as_deref(),
             Some("Keyword saving paused 700 / 1000")
         );
-        v.tx.send(Event::Tagged(done(400))).unwrap();
+        v.tx.send(Event::Tagged(done(400), true)).unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, None);
         assert_eq!(v.tag_completed, 0);
@@ -20318,8 +20639,11 @@ mod tests {
         finish_view(&mut v, &ctx);
         v.grid_start = 30;
         let history = v.nav.history_len();
-        v.tx.send(Event::Tagged(vec![(shown.clone(), Ok(BTreeSet::new()))]))
-            .unwrap();
+        v.tx.send(Event::Tagged(
+            vec![(shown.clone(), Ok(BTreeSet::new()))],
+            true,
+        ))
+        .unwrap();
         v.poll(&ctx);
         finish_view(&mut v, &ctx);
         assert_eq!(v.grid_start, 30);
@@ -20371,7 +20695,24 @@ mod tests {
         assert!(data.path().join(TAG_QUEUE_FILE).exists());
         // The first image had been written before the pause.
         std::fs::write(data.path().join(TAG_QUEUE_DONE), "1").unwrap();
+        // Another window meanwhile leaves the queue alone, and its own saves
+        // are not mixed with it.
+        let mut w = viewer(&ctx);
+        w.tag_queue_dir = Some(data.path().to_path_buf());
+        w.resume_tag_queue();
+        assert_eq!(w.tag_saving, None);
+        let before = std::fs::read(data.path().join(TAG_QUEUE_FILE)).unwrap();
+        let (_other, others) = tagged_images(1);
+        w.queue_tag_job(vec![(others[0].clone(), word.clone())], false, true);
+        assert!(!w.tag_queue_kept);
+        finish_saving(&mut w, &ctx);
+        assert_eq!(metadata::read(&others[0]).unwrap(), word);
+        assert_eq!(
+            std::fs::read(data.path().join(TAG_QUEUE_FILE)).unwrap(),
+            before
+        );
         // The next start: the rest is saved, and the queue's files go.
+        v.tag_queue_lock = None;
         let mut w = viewer(&ctx);
         w.tag_queue_dir = Some(data.path().to_path_buf());
         w.resume_tag_queue();
@@ -20393,6 +20734,365 @@ mod tests {
         v.cancel_tag_saving();
         finish_saving(&mut v, &ctx);
         assert!(metadata::read(&images[0]).unwrap().is_empty());
+    }
+    /// A real window on `store`, as NoirView starts.
+    fn started(ctx: &egui::Context, store: &Store) -> Viewer {
+        let mut v = viewer(ctx);
+        v.install_library(
+            Loaded {
+                library: store.load().map_err(|e| format!("{e:#}")),
+                store: Some(store.clone()),
+            },
+            ctx,
+        );
+        v
+    }
+    /// Saves, waits for it and lets go of the library (and its lock).
+    fn stopped(mut v: Viewer) {
+        let writer = v.writer.as_mut().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while writer.flush(&mut v.lib).is_err() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        v.writer.take().unwrap().shutdown();
+        v.folders.cancel();
+    }
+    fn data_store(dir: &Path) -> Store {
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        Store {
+            path: dir.join("data/library.json"),
+            exe_dir: dir.into(),
+        }
+    }
+    /// The plan NoirView makes when `path`'s folder is opened.
+    fn seen(lib: &mut Library, path: &Path) {
+        let snapshot = crate::identity::Snapshot {
+            serial: 0,
+            paths: [(
+                path.to_path_buf(),
+                crate::identity::Observation {
+                    identity: crate::identity::capture(path),
+                },
+            )]
+            .into(),
+        };
+        crate::identity::plan(lib, Arc::new(snapshot))
+            .apply(lib)
+            .unwrap();
+        lib.sync_marks(None);
+    }
+    #[test]
+    fn marks_stay_when_a_keyword_save_is_cut_off_at_any_point() {
+        let ctx = egui::Context::default();
+        let word = BTreeSet::from(["sky".to_string()]);
+        // Cut off: paused after two of three images; all written but the
+        // marks not saved yet.
+        for all in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_images, images) = tagged_images(3);
+            let store = data_store(dir.path());
+            let mut lib = Library {
+                schema: 1,
+                ..Default::default()
+            };
+            for p in &images {
+                let m = lib.photos.entry(p.clone()).or_default();
+                m.favorite = true;
+                m.elite = true;
+            }
+            store.save(&lib).unwrap();
+            let line = serde_json::to_string(&TagJob {
+                entries: images.iter().map(|p| (p.clone(), word.clone())).collect(),
+                replacing: false,
+                epoch: 0,
+                caches: vec![],
+            })
+            .unwrap();
+            let data = dir.path().join("data");
+            if all {
+                let name = format!("{TAG_QUEUE_WRITTEN}1.jsonl");
+                std::fs::write(data.join(name), line + "\n").unwrap();
+            } else {
+                std::fs::write(data.join(TAG_QUEUE_FILE), line + "\n").unwrap();
+                // Counted at most once a second: the second is not in it.
+                std::fs::write(data.join(TAG_QUEUE_DONE), "1").unwrap();
+            }
+            for p in &images[..if all { 3 } else { 2 }] {
+                metadata::write(p, &word).unwrap();
+            }
+            let mut v = started(&ctx, &store);
+            if !all {
+                assert!(v.tag_saving.is_some());
+                finish_saving(&mut v, &ctx);
+            }
+            stopped(v);
+            let left: Vec<_> = std::fs::read_dir(&data)
+                .unwrap()
+                .filter_map(|e| e.unwrap().file_name().into_string().ok())
+                .filter(|n| n.starts_with("keyword-queue") && n != TAG_QUEUE_LOCK)
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+            let mut lib = store.load().unwrap();
+            for p in &images {
+                seen(&mut lib, p);
+                assert_eq!(metadata::read(p).unwrap(), word);
+                assert!(
+                    lib.photos[p].favorite && lib.photos[p].elite,
+                    "all {all} {p:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn a_paused_save_reports_what_it_wrote_and_a_failure_after_the_image_keeps_marks() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (_dir, images) = tagged_images(2);
+        for p in &images {
+            v.lib.photos.entry(p.clone()).or_default().identity = Some("old".into());
+            v.lib.photos.entry(p.clone()).or_default().favorite = true;
+        }
+        let word = BTreeSet::from(["sky".to_string()]);
+        let entries: Vec<_> = images.iter().map(|p| (p.clone(), word.clone())).collect();
+        // Paused as the first image is done: its result comes at once.
+        v.tag_control.paused.store(true, Ordering::SeqCst);
+        v.queue_tag_job(entries, false, false);
+        v.tag_control.paused.store(false, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.tag_control.processed.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < end);
+            std::hint::spin_loop();
+        }
+        v.tag_control.paused.store(true, Ordering::SeqCst);
+        while !v.lib.photos[&images[0]].rebound_from.is_some() {
+            v.poll(&ctx);
+            assert!(Instant::now() < end, "nothing told while paused");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        v.tag_control.paused.store(false, Ordering::SeqCst);
+        finish_saving(&mut v, &ctx);
+        assert!(v
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t == "Keywords saved to 2 image(s)"));
+        // The image replaced, its sidecar not: an error, but a new file.
+        let p = images[0].clone();
+        let m = v.lib.photos.entry(p.clone()).or_default();
+        m.identity = Some("before".into());
+        m.rebound_from = None;
+        v.tag_saving = Some((0, 1));
+        let error = TagError {
+            message: "locked".into(),
+            replaced: true,
+        };
+        v.tx.send(Event::Tagged(vec![(p.clone(), Err(error))], true))
+            .unwrap();
+        v.poll(&ctx);
+        assert_eq!(v.lib.photos[&p].rebound_from.as_deref(), Some("before"));
+        assert!(matches!(&v.dialog, Some(Dialog::Error(e)) if e == "locked"));
+    }
+    #[test]
+    fn a_save_queued_after_a_line_cut_off_by_a_crash_goes_on_at_the_next_start() {
+        let ctx = egui::Context::default();
+        let data = tempfile::tempdir().unwrap();
+        let (_dir, images) = tagged_images(3);
+        let word = BTreeSet::from(["sky".to_string()]);
+        let line = |p: &Path| {
+            serde_json::to_string(&TagJob {
+                entries: vec![(p.to_path_buf(), word.clone())],
+                replacing: false,
+                epoch: 0,
+                caches: vec![],
+            })
+            .unwrap()
+        };
+        let cut = line(&images[1]);
+        std::fs::write(
+            data.path().join(TAG_QUEUE_FILE),
+            format!("{}\n{}", line(&images[0]), &cut[..cut.len() / 2]),
+        )
+        .unwrap();
+        let mut v = viewer(&ctx);
+        v.tag_queue_dir = Some(data.path().to_path_buf());
+        v.pause_tag_saving(true);
+        v.resume_tag_queue();
+        v.queue_tag_job(vec![(images[2].clone(), word.clone())], false, true);
+        v.tag_queue_lock = None;
+        let mut w = viewer(&ctx);
+        w.tag_queue_dir = Some(data.path().to_path_buf());
+        w.resume_tag_queue();
+        assert_eq!(w.tag_saving, Some((0, 2)));
+        finish_saving(&mut w, &ctx);
+        assert_eq!(metadata::read(&images[0]).unwrap(), word);
+        assert_eq!(metadata::read(&images[2]).unwrap(), word);
+        assert!(!data.path().join(TAG_QUEUE_FILE).exists());
+        v.cancel_tag_saving();
+        finish_saving(&mut v, &ctx);
+    }
+    #[test]
+    fn a_window_that_cannot_save_closes_and_asks_only_when_something_is_lost() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = data_store(dir.path());
+        let mut a = started(&ctx, &store);
+        a.writer.as_mut().unwrap().save(&mut a.lib).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !crate::state::database_path(&store).exists() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut b = started(&ctx, &store);
+        let settle = |b: &mut Viewer| {
+            b.flush_before_close(&ctx);
+            let end = Instant::now() + Duration::from_secs(20);
+            while b.dialog.is_none() && !b.close_allowed {
+                b.poll(&ctx);
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Nothing changed in it: nothing to tell.
+        let save = |b: &mut Viewer| {
+            b.writer.as_mut().unwrap().save(&mut b.lib).unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            b.dirty = false;
+            while !b.dirty {
+                b.poll(&ctx);
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        save(&mut b);
+        assert!(!b.other_window && b.toast.is_none());
+        // Its settings changed: told once, and asked on closing.
+        b.lib.settings.slideshow_secs += 1.;
+        save(&mut b);
+        assert!(b.other_window && b.toast.is_some());
+        settle(&mut b);
+        assert!(!b.closing && !b.close_allowed);
+        assert!(
+            matches!(&b.dialog, Some(Dialog::CloseFailed { message, backup: false }) if message.contains("Another NoirView window"))
+        );
+        // Unchanged: closes at once.
+        b.dialog = None;
+        b.lib.settings.slideshow_secs -= 1.;
+        settle(&mut b);
+        assert!(b.close_allowed && b.dialog.is_none());
+        stopped(a);
+    }
+    #[test]
+    fn a_missing_additional_backup_location_neither_repeats_nor_blocks() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = data_store(dir.path());
+        std::fs::write(dir.path().join("usb"), b"not a folder").unwrap();
+        let mut v = started(&ctx, &store);
+        v.lib.settings.backup_extra = dir.path().join("usb/backups");
+        let backup = |v: &mut Viewer, closing: bool| {
+            v.dialog = None;
+            v.closing = closing;
+            v.backup(Some("2026-11-07T20:00".into()));
+            let end = Instant::now() + Duration::from_secs(10);
+            while v.dialog.is_none() {
+                v.poll(&ctx);
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        backup(&mut v, false);
+        assert_eq!(v.lib.last_backup_slot.as_deref(), Some("2026-11-07T20:00"));
+        assert!(
+            matches!(&v.dialog, Some(Dialog::Error(e)) if e.starts_with("Backup saved") && e.contains("additional location"))
+        );
+        backup(&mut v, true);
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::CloseFailed { backup: true, .. })
+        ));
+        assert!(!v.closing);
+        stopped(v);
+    }
+    #[test]
+    fn a_restore_brings_back_the_settings_and_marks_as_they_were_backed_up() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = data_store(dir.path());
+        let (_images, images) = tagged_images(2);
+        let mut lib = Library {
+            schema: 1,
+            ..Default::default()
+        };
+        lib.settings.prefetch_ahead = 17;
+        // Backed up while the Move grid's settings were in use.
+        lib.settings.enter_move_grid_settings();
+        for p in &images {
+            lib.photos.entry(p.clone()).or_default().favorite = true;
+        }
+        lib.last_folder = images[0].parent().map(Path::to_path_buf);
+        lib.last_image = Some(images[1].clone());
+        store.save(&lib).unwrap();
+        let backup = store.backup(&store.load().unwrap()).unwrap();
+        // Since then keywords were saved to the image, and settings changed.
+        metadata::write(&images[0], &BTreeSet::from(["sky".to_string()])).unwrap();
+        store.save(&Library::default()).unwrap();
+        let mut v = started(&ctx, &store);
+        v.lib.settings.prefetch_ahead = 3;
+        v.settings_snapshot = Some(Box::new(v.lib.settings.clone()));
+        v.restore_backup(backup);
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.restoring {
+            v.poll(&ctx);
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            v.lib.settings.grid_own_saved.is_none(),
+            "the grid's settings"
+        );
+        assert!(v.settings_snapshot.is_none());
+        v.cancel_settings();
+        assert_eq!(v.lib.settings.prefetch_ahead, 17);
+        assert_eq!(v.lib.last_image.as_ref(), Some(&images[1]));
+        for p in &images {
+            seen(&mut v.lib, p);
+            assert!(v.lib.photos[p].favorite, "{p:?}");
+        }
+        stopped(v);
+    }
+    #[test]
+    fn marks_kept_aside_are_put_back_for_the_open_list() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (_dir, images) = tagged_images(2);
+        v.files = images.clone().into();
+        v.ask_marks_aside();
+        assert!(v.dialog.is_none());
+        for p in &images {
+            let m = v.lib.photos.entry(p.clone()).or_default();
+            m.favorite = true;
+            m.elite = *p == images[0];
+            seen(&mut v.lib, p);
+        }
+        // Another program saves the first image as a new file.
+        let bytes = std::fs::read(&images[0]).unwrap();
+        let temp = images[0].with_extension("tmp");
+        std::fs::write(&temp, bytes).unwrap();
+        std::fs::rename(&temp, &images[0]).unwrap();
+        seen(&mut v.lib, &images[0]);
+        assert!(!v.lib.photos[&images[0]].favorite);
+        v.ask_marks_aside();
+        let Some(Dialog::MarksAside(asides)) = v.dialog.take() else {
+            panic!("not asked");
+        };
+        assert_eq!(asides.len(), 1);
+        v.put_marks_back(&asides);
+        assert!(v.lib.photos[&images[0]].favorite && v.lib.photos[&images[0]].elite);
+        // Theirs for good, and nothing is left aside.
+        seen(&mut v.lib, &images[0]);
+        assert!(v.lib.photos[&images[0]].elite);
+        v.ask_marks_aside();
+        assert!(v.dialog.is_none());
     }
     #[test]
     fn the_saving_note_stays_where_it_was_put_after_a_small_first_frame() {
@@ -21326,7 +22026,7 @@ mod tests {
         v.lib.create_manual_tag("own".into());
         let path = PathBuf::from("edited.jpg");
         let tags = BTreeSet::from(["own".into(), "from image".into()]);
-        v.tx.send(Event::Tagged(vec![(path.clone(), Ok(tags.clone()))]))
+        v.tx.send(Event::Tagged(vec![(path.clone(), Ok(tags.clone()))], true))
             .unwrap();
         v.poll(&ctx);
         assert_eq!(v.lib.photos[&path].tags, tags);

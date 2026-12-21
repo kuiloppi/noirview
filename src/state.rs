@@ -103,6 +103,35 @@ pub fn load(store: &Store) -> Result<Library> {
     ensure!(v == 1, "Unsupported user database version");
     read_library(&connection)
 }
+/// The library in a new database in place of one that cannot be read. The
+/// new one is complete before the old one goes (its files were kept first,
+/// `preserve_unreadable`).
+pub fn rebuild(store: &Store, library: &Library) -> Result<()> {
+    let database = database_path(store);
+    let parent = database.parent().context("Missing state directory")?;
+    std::fs::create_dir_all(parent)?;
+    let dir = tempfile::Builder::new()
+        .prefix("restoring-")
+        .tempdir_in(parent)?;
+    let fresh = Store {
+        path: dir.path().join("library.json"),
+        exe_dir: store.exe_dir.clone(),
+    };
+    {
+        let mut connection = open_with_seed(&fresh, Some(library))?;
+        replace_connection(&mut connection, library)?;
+        connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    // The old write-ahead log must not be read into the new file.
+    for ext in ["sqlite3-wal", "sqlite3-shm"] {
+        match std::fs::remove_file(database.with_extension(ext)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    std::fs::rename(database_path(&fresh), &database)?;
+    Ok(())
+}
 /// The library as NoirView uses it: the header, the rows that are favorite,
 /// Elite or carry an identity, and the tracked marks. Keywords live in the
 /// images and the keyword index, not here.
@@ -275,12 +304,20 @@ fn write_header(connection: &Connection, library: &Library) -> Result<()> {
     connection.execute(
         "INSERT INTO app_state(id,header) VALUES(1,?1)
         ON CONFLICT(id) DO UPDATE SET header=excluded.header",
-        [serde_json::to_string(&library.header())?],
+        [match serde_json::to_string(&library.header()) {
+            Ok(header) => header,
+            // One path that cannot be written as text must not stop every
+            // other change from being saved.
+            Err(_) => serde_json::to_string(&library.header().without_unsavable_paths())?,
+        }],
     )?;
     Ok(())
 }
 fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -> Result<()> {
     let real_path = path;
+    if !crate::model::savable(path) {
+        return Ok(());
+    }
     // JSON path encoding retains the existing backup format's platform behavior.
     let path = serde_json::to_string(path)?;
     let previous=connection.query_row("SELECT fi.identity,i.favorite,i.elite FROM images i JOIN image_identity fi ON fi.image_id=i.id WHERE i.path=?1",[&path],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))).optional()?;
@@ -334,11 +371,12 @@ fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -
                 |r| r.get(0),
             )
             .optional()?;
-        let eligible = meta.rebound_from.is_some()
-            || owned
-                .map(|s| serde_json::from_str::<MarkRecord>(&s))
-                .transpose()?
-                .is_none_or(|m| m.path == real_path);
+        let owned = owned
+            .map(|s| serde_json::from_str::<MarkRecord>(&s))
+            .transpose()?;
+        let eligible =
+            meta.rebound_from.is_some() || owned.as_ref().is_none_or(|m| m.path == real_path);
+        let by_path = meta.rebound_from.is_none() && owned.is_some_and(|m| m.by_path);
         if eligible {
             if meta.favorite || meta.elite {
                 write_mark(
@@ -348,6 +386,7 @@ fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -
                         path: real_path.into(),
                         favorite: meta.favorite,
                         elite: meta.elite,
+                        by_path,
                     }),
                 )?;
             } else {
@@ -424,6 +463,9 @@ fn clean_up(store: &Store, connection: &mut Connection) -> Result<Option<Cleanup
     }))
 }
 fn write_mark(connection: &Connection, id: &str, record: Option<&MarkRecord>) -> Result<()> {
+    if record.is_some_and(|r| !crate::model::savable(&r.path)) {
+        return Ok(());
+    }
     if let Some(record) = record {
         connection.execute("INSERT INTO file_marks(identity,record) VALUES(?1,?2) ON CONFLICT(identity) DO UPDATE SET record=excluded.record",params![id,serde_json::to_string(record)?])?;
     } else {
@@ -495,6 +537,9 @@ struct Patch {
     header: Option<Library>,
     photos: BTreeMap<PathBuf, Option<PhotoMeta>>,
     marks: BTreeMap<String, Option<MarkRecord>>,
+    /// Files no longer needed once this is saved (the keyword queue whose
+    /// rewritten images' marks are in it).
+    remove: Vec<PathBuf>,
 }
 impl Patch {
     fn capture(&mut self, library: &mut Library) {
@@ -509,6 +554,7 @@ impl Patch {
         }
         self.merge_photos(newer.photos);
         self.marks.extend(newer.marks);
+        self.remove.extend(newer.remove);
     }
     fn merge_photos(&mut self, photos: BTreeMap<PathBuf, Option<PhotoMeta>>) {
         for (path, mut meta) in photos {
@@ -550,6 +596,9 @@ impl Patch {
             }
         }
         tx.commit()?;
+        for file in &self.remove {
+            let _ = std::fs::remove_file(file);
+        }
         Ok(())
     }
 }
@@ -567,7 +616,13 @@ struct Request {
 pub enum Notice {
     Identified(Result<identity::Plan, String>, u64),
     Saved(Result<(), String>, bool),
-    BackedUp(Result<PathBuf, String>, Option<String>),
+    /// Another NoirView window has the library: nothing was saved (`flush`:
+    /// before closing), and `marks` or identities changed here wait for it.
+    OtherWindow {
+        flush: bool,
+        marks: bool,
+    },
+    BackedUp(Result<crate::storage::Written, String>, Option<String>),
     Restored(Result<Box<Library>, String>),
     /// The library's keyword copies removed (once, after a backup), or why not.
     Cleaned(Result<Cleanup, String>),
@@ -582,6 +637,15 @@ impl std::fmt::Display for WriterBusy {
     }
 }
 impl std::error::Error for WriterBusy {}
+/// The library is another NoirView window's.
+#[derive(Debug)]
+struct OtherWindow;
+impl std::fmt::Display for OtherWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Another NoirView window is using this library")
+    }
+}
+impl std::error::Error for OtherWindow {}
 pub struct StateWriter {
     tx: Sender<Request>,
     pending: Patch,
@@ -606,15 +670,28 @@ impl StateWriter {
                             .read(true)
                             .write(true)
                             .open(path)?;
-                        fs2::FileExt::try_lock_exclusive(&file)
-                            .context("Another NoirView instance is using this library")?;
+                        if let Err(e) = fs2::FileExt::try_lock_exclusive(&file) {
+                            let held =
+                                e.raw_os_error() == fs2::lock_contended_error().raw_os_error();
+                            return Err(if held {
+                                OtherWindow.into()
+                            } else {
+                                anyhow::Error::new(e).context("The library could not be locked")
+                            });
+                        }
                         lock = Some(file);
                     }
                     Ok(())
                 })();
                 if let Err(e) = lock_result {
                     let error = format!("{e:#}");
+                    let other = e.is::<OtherWindow>();
+                    let marks = !pending.photos.is_empty() || !pending.marks.is_empty();
                     match request.action {
+                        Action::Save | Action::Flush if other => notify(Notice::OtherWindow {
+                            flush: matches!(request.action, Action::Flush),
+                            marks,
+                        }),
                         Action::Identify(_, token) => notify(Notice::Identified(Err(error), token)),
                         Action::Save => notify(Notice::Saved(Err(error), false)),
                         Action::Flush => notify(Notice::Saved(Err(error), true)),
@@ -626,9 +703,12 @@ impl StateWriter {
                 if let Action::Restore(path, true) = &request.action {
                     connection = None;
                     let result = (|| -> Result<Box<Library>> {
+                        // A backup that cannot be read changes nothing.
+                        let library = store.read_backup(path)?;
                         // Explicit repair preserves raw files before touching an unreadable state.
                         preserve_unreadable(&store)?;
-                        Ok(Box::new(store.restore(path, &Library::default())?))
+                        rebuild(&store, &library)?;
+                        Ok(Box::new(library))
                     })()
                     .map_err(|e| format!("{e:#}"));
                     if result.is_ok() {
@@ -667,12 +747,12 @@ impl StateWriter {
                     Action::Flush => notify(Notice::Saved(result, true)),
                     Action::Backup(slot) => {
                         let result = result.and_then(|()| {
-                            (|| -> Result<PathBuf> {
+                            (|| -> Result<crate::storage::Written> {
                                 let mut library = read_library(connection.as_ref().unwrap())?;
                                 if let Some(slot) = &slot {
                                     library.last_backup_slot = Some(slot.clone());
                                 }
-                                store.backup(&library)
+                                store.back_up(&library)
                             })()
                             .map_err(|e| format!("{e:#}"))
                         });
@@ -718,6 +798,10 @@ impl StateWriter {
     }
     pub fn save(&mut self, library: &mut Library) -> Result<()> {
         self.request(library, Action::Save)
+    }
+    /// `file` goes once the changes made until now are saved.
+    pub fn remove_after_save(&mut self, file: PathBuf) {
+        self.pending.remove.push(file);
     }
     pub fn identify(
         &mut self,
@@ -1022,7 +1106,13 @@ mod tests {
         let (mut writer, rx) = writer(&store);
         let mut lib = fixture();
         writer.save(&mut lib).unwrap();
-        assert!(saved(&rx, false).unwrap_err().contains("Another NoirView"));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Notice::OtherWindow {
+                flush: false,
+                marks: true
+            }
+        ));
         fs2::FileExt::unlock(&lock).unwrap();
         writer.flush(&mut lib).unwrap();
         saved(&rx, true).unwrap();
@@ -1172,7 +1262,12 @@ mod tests {
         };
         assert_eq!(restored.photos.len(), 2);
         assert!(restored.photos.values().all(|m| m.tags.is_empty()));
-        assert_eq!(kept(&connection), before);
+        // The same but for the marks staying with their paths until seen.
+        let mut expected = before.clone();
+        for (_, record) in &mut expected.1 {
+            *record = record.replace('}', ",\"by_path\":true}");
+        }
+        assert_eq!(kept(&connection), expected);
         assert_eq!(count(&connection, "image_keywords"), 0);
         later.shutdown();
     }
@@ -1201,7 +1296,7 @@ mod tests {
             .backup(&mut lib, Some("2026-11-07T20:00".into()))
             .unwrap();
         let backup = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
-            Notice::BackedUp(Ok(path), _) => path,
+            Notice::BackedUp(Ok(written), _) => written.path,
             _ => panic!("Backup failed"),
         };
         lib.photos.remove(Path::new("日本語 & night.png"));
@@ -1229,9 +1324,96 @@ mod tests {
                     .starts_with("before-restore-")
             })
             .unwrap();
-        let before: Library = serde_json::from_slice(&std::fs::read(safety).unwrap()).unwrap();
+        // Restored like any backup.
+        let before = store.read_backup(&safety).unwrap();
         assert!(before.photos.is_empty());
         assert!(!before.settings.hover);
+        writer.shutdown();
+    }
+    #[test]
+    fn repair_restore_replaces_a_database_that_cannot_be_read_and_keeps_its_files() {
+        let garbage =
+            |store: &Store| std::fs::write(database_path(store), b"not a database at all").unwrap();
+        let no_header = |store: &Store| {
+            let c = Connection::open(database_path(store)).unwrap();
+            c.execute("DELETE FROM app_state", []).unwrap();
+        };
+        for damage in [&garbage as &dyn Fn(&Store), &no_header] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            store.save(&fixture()).unwrap();
+            let backup = store.backup(&fixture()).unwrap();
+            damage(&store);
+            let damaged = std::fs::read(database_path(&store)).unwrap();
+            assert!(store.load().is_err());
+            let (mut writer, rx) = writer(&store);
+            let mut lib = Library::default();
+            let mut restore = |file: PathBuf| {
+                writer.restore(&mut lib, file, true).unwrap();
+                match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    Notice::Restored(result) => result,
+                    _ => panic!("not a restore"),
+                }
+            };
+            // Not a backup: nothing changes.
+            let bad = dir.path().join("bad.json");
+            std::fs::write(&bad, b"{}").unwrap();
+            assert!(restore(bad).is_err());
+            assert_eq!(std::fs::read(database_path(&store)).unwrap(), damaged);
+            restore(backup).unwrap();
+            assert_eq!(store.load().unwrap().photos.len(), 1);
+            // The changes after it are saved, and the damaged file is kept.
+            let mut lib = store.load().unwrap();
+            lib.photos.entry("new.jpg".into()).or_default().favorite = true;
+            writer.flush(&mut lib).unwrap();
+            saved(&rx, true).unwrap();
+            assert_eq!(store.load().unwrap().photos.len(), 2);
+            writer.shutdown();
+            let kept: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_dir() && p.file_name().unwrap() != "backups")
+                .collect();
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            assert_eq!(
+                std::fs::read(kept[0].join("library.sqlite3")).unwrap(),
+                damaged
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_text_does_not_stop_the_rest_from_being_saved() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/x/bad\xff.png".to_vec()));
+        let (mut writer, rx) = writer(&store);
+        let mut lib = fixture();
+        lib.photos.insert(
+            bad.clone(),
+            PhotoMeta {
+                favorite: true,
+                identity: Some("id".into()),
+                ..Default::default()
+            },
+        );
+        lib.last_image = Some(bad.clone());
+        lib.last_folder = Some("/x".into());
+        lib.settings.music = vec![bad.clone(), "/x/a.mp3".into()];
+        lib.last_deletion = Some(crate::model::Deletion {
+            at: 1,
+            items: vec![(bad, None)],
+        });
+        writer.flush(&mut lib).unwrap();
+        saved(&rx, true).unwrap();
+        let read = store.load().unwrap();
+        assert_eq!(read.photos.len(), 1);
+        assert_eq!(read.last_folder.as_deref(), Some(Path::new("/x")));
+        assert_eq!(read.last_image, None);
+        assert_eq!(read.settings.music.len(), 1);
+        let backup = store.backup(&lib).unwrap();
+        assert_eq!(store.read_backup(&backup).unwrap().photos.len(), 1);
         writer.shutdown();
     }
     #[test]

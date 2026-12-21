@@ -98,6 +98,19 @@ pub struct MarkRecord {
     pub path: PathBuf,
     pub favorite: bool,
     pub elite: bool,
+    /// Should the path hold another file than this one, the marks go to that
+    /// file: the library came from a backup (the image may have been written
+    /// again since), or a keyword save may have replaced the file just before
+    /// NoirView stopped. Until the image is seen once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_path: bool,
+}
+/// Marks whose file was replaced by another one at the same path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aside {
+    pub path: PathBuf,
+    pub favorite: bool,
+    pub elite: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -145,6 +158,82 @@ pub struct Snapshot {
     pub serial: u64,
 }
 impl Library {
+    /// `path`'s marks stay with the path even if it holds another file when
+    /// it is seen next (`MarkRecord::by_path`). Marks not tied to a file yet
+    /// follow their path anyway.
+    pub fn keep_marks_by_path(&mut self, path: &Path) {
+        let Some(meta) = self.photos.get(path).filter(|m| m.favorite || m.elite) else {
+            return;
+        };
+        let Some(id) = meta.identity.clone() else {
+            return;
+        };
+        let record = MarkRecord {
+            path: path.into(),
+            favorite: meta.favorite,
+            elite: meta.elite,
+            by_path: true,
+        };
+        match self.tracked_marks.get(&id) {
+            Some(known) if known.path != path || *known == record => {}
+            _ => self.tracked_marks.set(id, Some(record)),
+        }
+    }
+    /// Every mark of a library read from a backup (see `keep_marks_by_path`).
+    pub fn keep_all_marks_by_path(&mut self) {
+        let marked: Vec<PathBuf> = self
+            .photos
+            .iter()
+            .filter(|(_, m)| m.favorite || m.elite)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in marked {
+            self.keep_marks_by_path(&path);
+        }
+    }
+    /// The marks kept for files that `paths` no longer hold: another file is
+    /// there now, without marks of its own.
+    pub fn marks_aside<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> Vec<Aside> {
+        let mut kept: BTreeMap<&Path, (bool, bool)> = BTreeMap::new();
+        for (id, record) in self.tracked_marks.iter() {
+            let now = self.photos.get(&record.path);
+            if now.is_none_or(|m| !m.favorite && !m.elite && m.identity.as_ref() != Some(id)) {
+                let marks = kept.entry(&record.path).or_default();
+                marks.0 |= record.favorite;
+                marks.1 |= record.elite;
+            }
+        }
+        if kept.is_empty() {
+            return vec![];
+        }
+        paths
+            .filter_map(|path| {
+                kept.get(path.as_path()).map(|marks| Aside {
+                    path: path.clone(),
+                    favorite: marks.0,
+                    elite: marks.1,
+                })
+            })
+            .collect()
+    }
+    /// Gives marks kept aside to the files at their paths now.
+    pub fn put_marks_back(&mut self, asides: &[Aside]) {
+        let paths: BTreeMap<&Path, &Aside> = asides.iter().map(|a| (a.path.as_path(), a)).collect();
+        let old: Vec<String> = self
+            .tracked_marks
+            .iter()
+            .filter(|(_, m)| paths.contains_key(m.path.as_path()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in old {
+            self.tracked_marks.set(id, None);
+        }
+        for aside in asides {
+            let meta = self.photos.entry(aside.path.clone()).or_default();
+            meta.favorite |= aside.favorite;
+            meta.elite |= aside.elite;
+        }
+    }
     pub fn rebind_file(&mut self, path: &Path) {
         if let Some(old) = self.photos.get(path).and_then(|m| m.identity.clone()) {
             if self.tracked_marks.get(&old).is_some_and(|m| m.path == path) {
@@ -193,6 +282,7 @@ impl Library {
                 path: path.clone(),
                 favorite: meta.favorite,
                 elite: meta.elite,
+                by_path: self.tracked_marks.get(id).is_some_and(|m| m.by_path),
             });
             self.tracked_marks.set(id.clone(), record);
         }
@@ -206,6 +296,9 @@ pub struct Plan {
     pub marks: BTreeMap<String, (Option<MarkRecord>, Option<MarkRecord>)>,
     pub snapshot: Arc<Snapshot>,
     pub relocated: usize,
+    /// Marked images whose path holds another file now: their marks are kept
+    /// aside (`Library::marks_aside`).
+    pub replaced: usize,
 }
 
 // Called on the state worker after the latest UI delta has committed. Filesystem
@@ -247,10 +340,12 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
                 path: path.clone(),
                 favorite: meta.favorite,
                 elite: meta.elite,
+                by_path: false,
             }),
         );
     }
     let mut relocated = 0;
+    let mut replaced = 0;
     let mut guard = BTreeMap::new();
     let records = next
         .tracked_marks
@@ -273,6 +368,8 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         if capture(target).as_ref() != Some(&id) {
             continue;
         }
+        // The file itself is found: from now on the marks are the file's.
+        let by_path = std::mem::take(&mut record.by_path);
         if target != &record.path {
             // Permission errors and unsupported identity are not proof of absence.
             let mut source = match fs::symlink_metadata(&record.path) {
@@ -313,6 +410,8 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
             record.path = target.clone();
             next.tracked_marks.set(id.clone(), Some(record.clone()));
             relocated += 1;
+        } else if by_path {
+            next.tracked_marks.set(id.clone(), Some(record.clone()));
         }
         let meta = next.photos.entry(target.clone()).or_default();
         meta.identity = Some(id);
@@ -327,6 +426,27 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         };
         if meta.identity.is_some() && meta.identity != o.identity && capture(path) == o.identity {
             let old = meta.identity.clone().unwrap();
+            let by_path = next
+                .tracked_marks
+                .get(&old)
+                .filter(|m| m.by_path && m.path == *path && !found.contains_key(&old))
+                .cloned();
+            if let Some(mut record) = by_path {
+                // Not readable now: decided when the file is seen.
+                let Some(id) = o.identity.clone() else {
+                    continue;
+                };
+                if next.tracked_marks.get(&id).is_none() && found[&id].len() == 1 {
+                    record.by_path = false;
+                    let meta = next.photos.entry(path.clone()).or_default();
+                    meta.favorite = record.favorite;
+                    meta.elite = record.elite;
+                    meta.identity = Some(id.clone());
+                    next.tracked_marks.set(old, None);
+                    next.tracked_marks.set(id, Some(record));
+                    continue;
+                }
+            }
             // Force an ownership delta even when the archived record is unchanged:
             // retiring a reused/unsupported path must not delete its old owner.
             if let Some(record) = next.tracked_marks.get(&old).cloned() {
@@ -339,6 +459,9 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
                 .filter(|m| m.path == *path)
                 .cloned();
             let meta = next.photos.entry(path.clone()).or_default();
+            if o.identity.is_some() && own.is_none() && (meta.favorite || meta.elite) {
+                replaced += 1;
+            }
             meta.favorite = own.as_ref().is_some_and(|m| m.favorite);
             meta.elite = own.as_ref().is_some_and(|m| m.elite);
             meta.identity = o.identity.clone();
@@ -371,6 +494,7 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         marks,
         snapshot,
         relocated,
+        replaced,
     }
 }
 
@@ -551,6 +675,68 @@ mod tests {
         assert!(!lib.photos[&a].favorite);
         assert!(lib.photos[&b].favorite);
         assert!(lib.photos[&b].elite);
+    }
+    #[test]
+    fn marks_kept_by_path_go_to_the_file_there_unless_the_original_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, new) = (
+            dir.path().join("a.jpg"),
+            dir.path().join("b.jpg"),
+            dir.path().join("new"),
+        );
+        let replace = || {
+            file(&new);
+            fs::rename(&new, &a).unwrap();
+        };
+        let planned = |lib: &mut Library, paths: &[&Path]| {
+            let p = plan(lib, snapshot(paths));
+            let replaced = p.replaced;
+            p.apply(lib).unwrap();
+            lib.sync_marks(None);
+            replaced
+        };
+        // Written again since the backup: the marks stay with the path...
+        file(&a);
+        let mut lib = marked(&a);
+        let old = capture(&a).unwrap();
+        lib.keep_all_marks_by_path();
+        assert!(lib.tracked_marks.get(&old).unwrap().by_path);
+        replace();
+        // ...also when the file cannot be read at first (locked, two links).
+        fs::hard_link(&a, &b).unwrap();
+        assert_eq!(planned(&mut lib, &[&a]), 0);
+        assert!(lib.photos[&a].elite);
+        fs::remove_file(&b).unwrap();
+        assert_eq!(planned(&mut lib, &[&a]), 0);
+        assert!(lib.photos[&a].favorite && lib.photos[&a].elite);
+        assert_eq!(lib.photos[&a].identity, capture(&a));
+        assert!(lib.tracked_marks.get(&old).is_none());
+        // Once: the next file at the path is another image, as before. Its
+        // predecessor's marks are kept aside.
+        replace();
+        assert_eq!(planned(&mut lib, &[&a]), 1);
+        assert!(!lib.photos[&a].favorite);
+        assert_eq!(lib.marks_aside([a.clone()].iter()).len(), 1);
+        // Seen unchanged: the same rule from then on.
+        let mut lib = marked(&a);
+        lib.keep_all_marks_by_path();
+        planned(&mut lib, &[&a]);
+        assert!(!lib.tracked_marks.iter().next().unwrap().1.by_path);
+        // The original found elsewhere: the marks are its, not the new file's.
+        let mut lib = marked(&a);
+        lib.keep_all_marks_by_path();
+        fs::rename(&a, &b).unwrap();
+        file(&a);
+        planned(&mut lib, &[&a, &b]);
+        assert!(lib.photos[&b].elite && !lib.photos[&a].elite);
+        assert!(!lib.tracked_marks.iter().next().unwrap().1.by_path);
+        // A mark edited meanwhile keeps the rule.
+        let mut lib = marked(&b);
+        lib.keep_all_marks_by_path();
+        lib.photos.entry(b.clone()).or_default().elite = false;
+        lib.sync_marks(None);
+        let record = lib.tracked_marks.iter().next().unwrap().1;
+        assert!(record.by_path && !record.elite);
     }
     #[test]
     fn hardlinks_and_conflicting_legacy_marks_remain_unresolved() {

@@ -494,6 +494,15 @@ fn extension(path: &Path) -> String {
         .to_string_lossy()
         .to_ascii_lowercase()
 }
+/// The context of an error met after the image file was already replaced
+/// (its sidecar locked, say): the path holds a new file all the same.
+#[derive(Debug)]
+pub struct ImageReplaced;
+impl std::fmt::Display for ImageReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The keywords are in the image, but saving them was not finished")
+    }
+}
 pub fn write(path: &Path, tags: &BTreeSet<String>) -> Result<()> {
     ensure!(
         tags.iter().all(|t| !t.is_empty()
@@ -748,18 +757,39 @@ fn write_with_check(
             "XMP sidecar appeared while editing; retry"
         ),
     }
+    // The new files are as readable as the ones they replace (a temporary
+    // file is its owner's alone).
+    #[cfg(unix)]
+    for (temp, old) in [
+        (&image_temp, None),
+        (&side_temp, old_side.as_ref().map(|_| &side)),
+    ] {
+        if let Some(temp) = temp {
+            let old = old.map_or(Ok(before.clone()), fs::metadata)?;
+            // Not every file system keeps permissions.
+            let _ = temp.as_file().set_permissions(old.permissions());
+        }
+    }
+    let replaced = image_temp.is_some();
     if let Some(temp) = image_temp {
         temp.persist(path).map_err(|e| e.error)?;
     }
-    if let Some(temp) = side_temp {
-        temp.persist(&side).map_err(|e| e.error)?;
+    let finished = (|| -> Result<()> {
+        if let Some(temp) = side_temp {
+            temp.persist(&side).map_err(|e| e.error)?;
+        }
+        #[cfg(unix)]
+        fs::File::open(path.parent().context("Missing parent directory")?)?.sync_all()?;
+        if read(path)? != *tags {
+            bail!("Keyword verification failed");
+        }
+        Ok(())
+    })();
+    if replaced {
+        finished.context(ImageReplaced)
+    } else {
+        finished
     }
-    #[cfg(unix)]
-    fs::File::open(path.parent().context("Missing parent directory")?)?.sync_all()?;
-    if read(path)? != *tags {
-        bail!("Keyword verification failed");
-    }
-    Ok(())
 }
 fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Result<()> {
     use std::io::Read;
@@ -1046,6 +1076,35 @@ mod tests {
         ] {
             assert!(sync_iptc_digest(input, Some("new")).is_err());
         }
+    }
+    /// A sidecar that cannot be replaced after the image was: the error says
+    /// so. Before that, nothing is replaced and it says nothing of the kind.
+    #[cfg(unix)]
+    #[test]
+    fn an_error_tells_whether_the_image_was_already_replaced_and_modes_stay() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.jpg");
+        jpeg(&p);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o664)).unwrap();
+        let inode = fs::metadata(&p).unwrap().ino();
+        let tags = BTreeSet::from(["sky".to_string()]);
+        write(&p, &tags).unwrap();
+        let after = fs::metadata(&p).unwrap();
+        assert_ne!(after.ino(), inode);
+        assert_eq!(after.mode() & 0o777, 0o664);
+        // A folder in the sidecar's place, made just before the commit's
+        // checks: refused, the image untouched.
+        let side = sidecar(&p);
+        let e = write_with_check(&p, &tags, || fs::create_dir(&side).unwrap()).unwrap_err();
+        assert!(e.downcast_ref::<ImageReplaced>().is_none());
+        assert_eq!(fs::metadata(&p).unwrap().ino(), after.ino());
+        // As the commit reports a sidecar that failed after the image.
+        let e = Err::<(), _>(anyhow::anyhow!("locked"))
+            .context(ImageReplaced)
+            .unwrap_err();
+        assert!(e.downcast_ref::<ImageReplaced>().is_some());
+        assert!(format!("{e:#}").ends_with("locked"));
     }
     #[test]
     fn invalid_sidecar_never_partially_edits_any_embedded_format() {

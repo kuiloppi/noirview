@@ -32,8 +32,9 @@ pub fn data_dir() -> Option<PathBuf> {
         .and_then(|s| s.path.parent().map(Path::to_path_buf))
 }
 pub fn write_display(data: &Path, display: &Display) -> Result<()> {
-    fs::write(data.join("display.json"), serde_json::to_vec(display)?)?;
-    Ok(())
+    // Never half written: unreadable, it would mean the defaults (and a
+    // graphics backend that may not work on this computer).
+    atomic_write(&data.join("display.json"), &serde_json::to_vec(display)?)
 }
 pub fn read_display() -> Display {
     data_dir()
@@ -58,6 +59,15 @@ struct Backup {
     created: String,
     library: Library,
 }
+/// A backup written, and what of it did not succeed (the additional location,
+/// removing old backups).
+#[derive(Debug)]
+pub struct Written {
+    pub path: PathBuf,
+    pub problem: Option<String>,
+}
+/// Safety copies kept from before a restore.
+const SAFETY_COPIES: usize = 10;
 impl Store {
     pub fn discover() -> Result<Self> {
         let exe_dir = std::env::current_exe()?
@@ -102,13 +112,17 @@ impl Store {
     pub fn save(&self, library: &Library) -> Result<()> {
         crate::state::replace(self, library)
     }
+    #[cfg(test)]
     pub fn backup(&self, library: &Library) -> Result<PathBuf> {
-        let bytes = serde_json::to_vec_pretty(&Backup {
-            format: "noirview-backup".into(),
-            version: 1,
-            created: Local::now().to_rfc3339(),
-            library: library.clone(),
-        })?;
+        let written = self.back_up(library)?;
+        assert_eq!(written.problem, None);
+        Ok(written.path)
+    }
+    /// A backup beside the executable, and a copy in the additional location.
+    /// An error means that no backup was written; a missing additional
+    /// location is a `Written::problem`.
+    pub fn back_up(&self, library: &Library) -> Result<Written> {
+        let bytes = backup_bytes(library)?;
         let name = format!("noirview-{}.json", Local::now().format("%Y%m%d-%H%M%S-%3f"));
         let primary = self.exe_dir.join("backups");
         fs::create_dir_all(&primary).context(
@@ -116,24 +130,40 @@ impl Store {
         )?;
         let path = primary.join(&name);
         atomic_write(&path, &bytes)?;
-        prune(&primary, library.settings.backup_keep)?;
-        if !library.settings.backup_extra.as_os_str().is_empty() {
-            fs::create_dir_all(&library.settings.backup_extra)?;
-            atomic_write(&library.settings.backup_extra.join(&name), &bytes)?;
-            prune(&library.settings.backup_extra, library.settings.backup_keep)?;
+        let keep = library.settings.backup_keep;
+        let mut problems = vec![];
+        if let Err(e) = prune(&primary, BACKUP_PREFIX, keep) {
+            problems.push(format!("Old backups could not be removed: {e:#}"));
         }
-        Ok(path)
+        let extra = &library.settings.backup_extra;
+        if !extra.as_os_str().is_empty() {
+            let copied = fs::create_dir_all(extra)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| atomic_write(&extra.join(&name), &bytes));
+            match copied {
+                Err(e) => problems.push(format!(
+                    "No copy in the additional location {}: {e:#}",
+                    extra.display()
+                )),
+                Ok(()) => {
+                    if let Err(e) = prune(extra, BACKUP_PREFIX, keep) {
+                        problems.push(format!(
+                            "Old backups in the additional location could not be removed: {e:#}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Written {
+            path,
+            problem: (!problems.is_empty()).then(|| problems.join("\n")),
+        })
     }
     /// A backup that the usual pruning leaves alone (`<prefix>-<time>.json`),
     /// in the primary backup folder or, when that cannot be written, beside
     /// the library. *Restore backup…* reads it like any other.
     pub fn backup_before(&self, library: &Library, prefix: &str) -> Result<PathBuf> {
-        let bytes = serde_json::to_vec_pretty(&Backup {
-            format: "noirview-backup".into(),
-            version: 1,
-            created: Local::now().to_rfc3339(),
-            library: library.clone(),
-        })?;
+        let bytes = backup_bytes(library)?;
         let name = format!("{prefix}-{}.json", Local::now().format("%Y%m%d-%H%M%S-%3f"));
         let primary = self.exe_dir.join("backups").join(&name);
         match atomic_write(&primary, &bytes) {
@@ -150,24 +180,72 @@ impl Store {
             }
         }
     }
+    /// The library in a backup file, ready to be used: an older backup's
+    /// keyword copies are not kept, and the marks stay with their paths (an
+    /// image may have been written again, or copied to a new disk, since).
+    pub fn read_backup(&self, path: &Path) -> Result<Library> {
+        let bytes = fs::read(path)?;
+        let mut library = match serde_json::from_slice::<Backup>(&bytes) {
+            Ok(backup) => {
+                if backup.format != "noirview-backup"
+                    || backup.version != 1
+                    || backup.library.schema > 1
+                {
+                    bail!("Unsupported backup format");
+                }
+                backup.library
+            }
+            // The safety copies of 0.1.164 and earlier are the library alone.
+            Err(e) => safety_copy(&bytes)
+                .ok_or(e)
+                .context("Invalid NoirView backup")?,
+        };
+        library.photos.forget_keywords();
+        library.keep_all_marks_by_path();
+        library.photos.clear_changes();
+        library.tracked_marks.clear_changes();
+        Ok(library)
+    }
     pub fn restore(&self, path: &Path, current: &Library) -> Result<Library> {
-        let backup: Backup =
-            serde_json::from_slice(&fs::read(path)?).context("Invalid NoirView backup")?;
-        if backup.format != "noirview-backup" || backup.version != 1 || backup.library.schema > 1 {
-            bail!("Unsupported backup format");
-        }
+        let library = self.read_backup(path)?;
         // A verified safety copy is written before changing any active state.
         let safety = self.path.with_file_name(format!(
             "before-restore-{}.json",
             Local::now().format("%Y%m%d-%H%M%S-%f")
         ));
-        atomic_write(&safety, &serde_json::to_vec_pretty(current)?)?;
-        self.save(&backup.library)?;
-        // As saved: an older backup's keyword copies are not kept.
-        let mut library = backup.library;
-        library.photos.forget_keywords();
+        atomic_write(&safety, &backup_bytes(current)?)?;
+        self.save(&library)?;
+        if let Some(folder) = safety.parent() {
+            let _ = prune(folder, "before-restore-", SAFETY_COPIES);
+        }
         Ok(library)
     }
+}
+const BACKUP_PREFIX: &str = "noirview-";
+fn backup_bytes(library: &Library) -> Result<Vec<u8>> {
+    let backup = |library| {
+        serde_json::to_vec_pretty(&Backup {
+            format: "noirview-backup".into(),
+            version: 1,
+            created: Local::now().to_rfc3339(),
+            library,
+        })
+    };
+    match backup(library.clone()) {
+        Ok(bytes) => Ok(bytes),
+        // A path that cannot be written as text is left out, not the backup.
+        Err(_) => Ok(backup(library.clone().without_unsavable_paths())?),
+    }
+}
+fn safety_copy(bytes: &[u8]) -> Option<Library> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let library = ["schema", "settings", "photos", "tracked_marks"];
+    if !library.iter().all(|key| value.get(key).is_some()) {
+        return None;
+    }
+    serde_json::from_value::<Library>(value)
+        .ok()
+        .filter(|l| l.schema <= 1)
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("Missing parent directory")?;
@@ -180,14 +258,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
-fn prune(folder: &Path, keep: usize) -> Result<()> {
+fn prune(folder: &Path, prefix: &str, keep: usize) -> Result<()> {
     let mut backups: Vec<_> = fs::read_dir(folder)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
                 .and_then(|s| s.to_str())
-                .map(|s| s.starts_with("noirview-") && s.ends_with(".json"))
+                .map(|s| s.starts_with(prefix) && s.ends_with(".json"))
                 .unwrap_or(false)
         })
         .collect();
@@ -285,6 +363,36 @@ mod tests {
         let restored = store.restore(&path, &Library::default()).unwrap();
         assert_eq!(restored.tags, lib.tags);
         assert!(restored.settings.hover);
+    }
+    #[test]
+    fn safety_copies_can_be_restored_and_only_the_newest_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            path: dir.path().join("data/library.json"),
+            exe_dir: dir.path().to_path_buf(),
+        };
+        let mut lib = Library {
+            schema: 1,
+            ..Default::default()
+        };
+        lib.settings.prefetch_ahead = 17;
+        let backup = store.backup(&Library::default()).unwrap();
+        for _ in 0..SAFETY_COPIES + 3 {
+            store.restore(&backup, &lib).unwrap();
+        }
+        let copies: Vec<_> = fs::read_dir(dir.path().join("data"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect();
+        assert_eq!(copies.len(), SAFETY_COPIES);
+        let back = store.restore(&copies[0], &Library::default()).unwrap();
+        assert_eq!(back.settings.prefetch_ahead, 17);
+        // As 0.1.164 and earlier wrote them: the library alone.
+        let old = dir.path().join("old.json");
+        fs::write(&old, serde_json::to_vec(&lib).unwrap()).unwrap();
+        let back = store.restore(&old, &Library::default()).unwrap();
+        assert_eq!(back.settings.prefetch_ahead, 17);
     }
     #[test]
     fn malformed_restore_never_replaces_library() {

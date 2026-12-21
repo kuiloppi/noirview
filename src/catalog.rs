@@ -260,6 +260,15 @@ impl Catalog {
     /// Insert or update images with the keywords read at the given file state.
     /// An existing image keeps its id.
     pub fn store(&mut self, rows: &[(PathBuf, Entry)]) -> Result<()> {
+        let stored = self.store_rows(rows);
+        if stored.is_err() {
+            // Ids cached during a rolled-back transaction do not exist (or
+            // will be another keyword's).
+            self.keyword_ids.clear();
+        }
+        stored
+    }
+    fn store_rows(&mut self, rows: &[(PathBuf, Entry)]) -> Result<()> {
         let tx = self.connection.transaction()?;
         {
             let mut folders: HashMap<Vec<u8>, i64> = HashMap::new();
@@ -324,11 +333,7 @@ impl Catalog {
                 }
             }
         }
-        if let Err(error) = tx.commit() {
-            // Ids cached during a rolled-back transaction may not exist.
-            self.keyword_ids.clear();
-            return Err(error.into());
-        }
+        tx.commit()?;
         Ok(())
     }
     /// Make the scope's rows match a directory listing (full path, file state
@@ -1021,6 +1026,33 @@ mod tests {
     }
     fn paths(found: &[(u32, Vec<u8>)]) -> BTreeSet<PathBuf> {
         found.iter().map(|(_, p)| path_of(p.clone())).collect()
+    }
+    #[test]
+    fn a_store_that_fails_in_the_middle_leaves_no_stale_keyword_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite3");
+        let mut catalog = Catalog::open(&path).unwrap();
+        let control = Connection::open(&path).unwrap();
+        control
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON image_keywords
+                WHEN (SELECT count(*) FROM image_keywords)>=1
+                BEGIN SELECT RAISE(ABORT,'disk full'); END",
+            )
+            .unwrap();
+        let rows = [
+            (PathBuf::from("/x/a.jpg"), entry(1, &["alpha"])),
+            (PathBuf::from("/x/b.jpg"), entry(1, &["beta"])),
+        ];
+        assert!(catalog.store(&rows).is_err());
+        control.execute_batch("DROP TRIGGER full").unwrap();
+        catalog.store(&rows[1..]).unwrap();
+        catalog.store(&rows).unwrap();
+        let (alpha, beta) = (
+            catalog.ids_with_keyword("alpha").unwrap(),
+            catalog.ids_with_keyword("beta").unwrap(),
+        );
+        assert!(alpha.len() == 1 && beta.len() == 1 && alpha != beta);
     }
     #[test]
     fn children_and_subtree_scopes_do_not_leak_into_similarly_named_folders() {
