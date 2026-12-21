@@ -347,6 +347,9 @@ pub fn headless(args: &[String]) -> i32 {
             proxies.set_pools(config.settings.cache_pools(true));
             Arc::new(proxies)
         });
+    let caches: Vec<Arc<ThumbnailCache>> = std::iter::once(cache.clone())
+        .chain(proxies.clone())
+        .collect();
     let stop_dir = dir.clone();
     let setup = Setup {
         folders: config.folders.clone(),
@@ -412,9 +415,14 @@ pub fn headless(args: &[String]) -> i32 {
             break;
         }
     }
-    let status = handle.status();
+    let last = handle.status.clone();
     handle.stop();
-    let mut status_final = status;
+    // Everything stored and the caches' logs with it: closed in order.
+    for cache in &caches {
+        cache.seal();
+        let _ = cache.wait_idle(Duration::from_secs(5));
+    }
+    let mut status_final = last.lock().unwrap_or_else(|e| e.into_inner()).clone();
     status_final.state = "stopped".into();
     status_final.updated = now_secs();
     write_status(&dir, &status_final);

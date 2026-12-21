@@ -1007,6 +1007,33 @@ pub fn damage_found(connection: &Connection) -> Option<bool> {
     }
 }
 
+/// Another connection (or process) holds the database for a moment.
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ))
+    })
+}
+/// `damage_found`, given up (`None`) after `limit`: the check reads the
+/// whole file.
+pub fn damage_found_within(connection: &Connection, limit: Duration) -> Option<bool> {
+    let handle = connection.get_interrupt_handle();
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    let timer = std::thread::spawn(move || {
+        if waiting.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            handle.interrupt();
+        }
+    });
+    let found = damage_found(connection);
+    drop(done);
+    let _ = timer.join();
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

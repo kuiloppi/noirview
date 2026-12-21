@@ -23,46 +23,161 @@ pub struct Pages {
 }
 
 impl Pages {
-    /// Start over when the list, the page size or the order changes.
+    /// Starts over when the order changes, or the list does (images added to
+    /// it or gone from it are `follow`ed). With another page size the page
+    /// shown keeps its first images.
     pub fn sync(&mut self, visible: &VisibleFiles, count: usize, order: Order) {
         let key = (visible.len(), visible.first(), count, order);
-        if self.key.as_ref() != Some(&key) {
+        if self.key.as_ref() == Some(&key) {
+            return;
+        }
+        let same_list = self
+            .key
+            .as_ref()
+            .is_some_and(|k| (k.0, &k.1, k.3) == (key.0, &key.1, key.3));
+        if same_list && !self.pages.is_empty() {
+            self.resize(visible, count, order);
+            self.key = Some(key);
+        } else {
             *self = Self {
                 key: Some(key),
                 ..Default::default()
             };
         }
     }
-    fn draw(&mut self, visible: &VisibleFiles, count: usize, order: Order) -> Vec<PathBuf> {
+    /// Images were added to the list or are gone from it (deleted, moved, a
+    /// new file, a changed keyword in a filtered view): the pages stay, the
+    /// ones shown now and next filled up again, and a Shuffle round goes on.
+    pub fn follow(&mut self, old: &VisibleFiles, new: &VisibleFiles) {
+        let Some((_, _, count, order)) = self.key else {
+            return;
+        };
+        if new.is_empty() || self.pages.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        if order == Order::Shuffle {
+            // Places in the list as it is now.
+            self.left = std::mem::take(&mut self.left)
+                .into_iter()
+                .filter_map(|p| new.position_of_path(&old.path_at(p as usize)?))
+                .map(|p| p as u32)
+                .collect();
+            let before = self.left.len();
+            self.left.extend((0..new.len()).filter_map(|p| {
+                old.position_of_path(&new.path_at(p)?)
+                    .is_none()
+                    .then_some(p as u32)
+            }));
+            if self.left.len() > before {
+                self.left.shuffle(&mut rand::thread_rng());
+            }
+        }
+        let sizes: Vec<usize> = self.pages.iter().map(Vec::len).collect();
+        for page in &mut self.pages {
+            page.retain(|p| new.position_of_path(p).is_some());
+        }
+        for at in [self.cursor, self.cursor + 1] {
+            // One with nothing left goes; the next takes its place.
+            if self.pages.get(at).is_some_and(|page| !page.is_empty()) {
+                self.fill(new, order, at, sizes[at]);
+            }
+        }
+        let cursor = self.cursor;
+        let gone = (0..cursor.min(self.pages.len()))
+            .filter(|at| self.pages[*at].is_empty())
+            .count();
+        self.cursor -= gone;
+        self.dropped += gone;
+        self.pages.retain(|page| !page.is_empty());
+        self.key = Some((new.len(), new.first(), count, order));
+    }
+    /// Pages of `count` images: the one shown keeps its first images, and
+    /// more come after them.
+    fn resize(&mut self, visible: &VisibleFiles, count: usize, order: Order) {
+        // The last page is the prepared one, never on screen.
+        let prepared = self.pages.len() - 1;
+        for (at, page) in self.pages.iter_mut().enumerate() {
+            let cut = page.split_off(count.min(page.len()));
+            if at == prepared && at > self.cursor && order == Order::Shuffle {
+                self.left.extend(
+                    cut.iter()
+                        .rev()
+                        .filter_map(|p| visible.position_of_path(p))
+                        .map(|p| p as u32),
+                );
+            }
+        }
+        for at in [self.cursor, self.cursor + 1] {
+            self.fill(visible, order, at, count);
+        }
+    }
+    /// Draws more images to a page, up to `count`.
+    fn fill(&mut self, visible: &VisibleFiles, order: Order, at: usize, count: usize) {
+        let Some(page) = self.pages.get_mut(at) else {
+            return;
+        };
+        let page = std::mem::take(page);
+        self.pages[at] = self.draw(visible, count, order, page);
+    }
+    /// A page of `count` images: those of `page`, and new ones after them.
+    fn draw(
+        &mut self,
+        visible: &VisibleFiles,
+        count: usize,
+        order: Order,
+        mut page: Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
         let mut rng = rand::thread_rng();
-        let count = count.min(visible.len());
-        let places: Vec<usize> = match order {
+        let missing = count.min(visible.len()).saturating_sub(page.len());
+        if missing == 0 {
+            return page;
+        }
+        let mut on_page: std::collections::HashSet<usize> = page
+            .iter()
+            .filter_map(|p| visible.position_of_path(p))
+            .collect();
+        let mut new: Vec<usize> = Vec::with_capacity(missing);
+        match order {
             Order::Shuffle => {
-                let mut page: Vec<usize> = Vec::with_capacity(count);
-                while page.len() < count {
-                    if self.left.is_empty() {
-                        self.left = (0..visible.len() as u32).collect();
-                        self.left.shuffle(&mut rng);
+                while new.len() < missing {
+                    // From the end; what the page already has waits.
+                    let next = self
+                        .left
+                        .iter()
+                        .rposition(|p| !on_page.contains(&(*p as usize)));
+                    let Some(at) = next else {
                         // A new round must not repeat images already on this page.
-                        self.left.retain(|p| !page.contains(&(*p as usize)));
+                        self.left = (0..visible.len() as u32)
+                            .filter(|p| !on_page.contains(&(*p as usize)))
+                            .collect();
                         if self.left.is_empty() {
                             break;
                         }
-                    }
-                    page.push(self.left.pop().unwrap() as usize);
+                        self.left.shuffle(&mut rng);
+                        continue;
+                    };
+                    let place = self.left.remove(at) as usize;
+                    on_page.insert(place);
+                    new.push(place);
                 }
-                page
             }
-            _ => rand::seq::index::sample(&mut rng, visible.len(), count).into_vec(),
-        };
-        places
-            .into_iter()
-            .filter_map(|place| visible.path_at(place))
-            .collect()
+            _ => {
+                let ask = (missing + on_page.len()).min(visible.len());
+                new.extend(
+                    rand::seq::index::sample(&mut rng, visible.len(), ask)
+                        .into_iter()
+                        .filter(|p| !on_page.contains(p))
+                        .take(missing),
+                );
+            }
+        }
+        page.extend(new.into_iter().filter_map(|place| visible.path_at(place)));
+        page
     }
     fn ensure(&mut self, visible: &VisibleFiles, count: usize, order: Order) {
         while self.pages.len() < self.cursor + 2 && !visible.is_empty() {
-            let page = self.draw(visible, count, order);
+            let page = self.draw(visible, count, order, Vec::new());
             self.pages.push(page);
         }
         if self.pages.len() > HISTORY {
@@ -385,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn random_pages_are_distinct_within_a_page_and_reset_on_change() {
+    fn random_pages_are_distinct_within_a_page_and_keep_it_at_another_size() {
         let v = files(30);
         let mut p = Pages::default();
         p.sync(&v, 12, Order::Random);
@@ -393,10 +508,93 @@ mod tests {
         assert_eq!(page.iter().collect::<HashSet<_>>().len(), 12);
         p.step(true);
         assert_eq!(p.number(), 2);
+        let (page, _) = p.current(&v, 12, Order::Random);
         p.sync(&v, 6, Order::Random);
-        assert_eq!(p.number(), 1);
+        assert_eq!(p.number(), 2);
+        let (fewer, next) = p.current(&v, 6, Order::Random);
+        assert_eq!((fewer.as_slice(), next.len()), (&page[..6], 6));
+        p.sync(&v, 20, Order::Random);
+        let (more, _) = p.current(&v, 20, Order::Random);
+        assert_eq!(&more[..6], &page[..6]);
+        assert_eq!(more.iter().collect::<HashSet<_>>().len(), 20);
+        // Another list: from the beginning.
         let small = files(3);
         p.sync(&small, 6, Order::Random);
+        assert_eq!(p.number(), 1);
         assert_eq!(p.current(&small, 6, Order::Random).0.len(), 3);
+    }
+    #[test]
+    fn images_added_or_removed_leave_the_random_pages_in_place() {
+        let list = |names: &[usize]| -> VisibleFiles {
+            names
+                .iter()
+                .map(|i| PathBuf::from(format!("{i}")))
+                .collect::<Vec<_>>()
+                .into()
+        };
+        for order in [Order::Random, Order::Shuffle] {
+            let old = files(100);
+            let mut p = Pages::default();
+            p.sync(&old, 10, order);
+            let (first, _) = p.current(&old, 10, order);
+            p.step(true);
+            let _ = p.current(&old, 10, order);
+            p.step(true);
+            let (shown, prepared) = p.current(&old, 10, order);
+            // A new image at the start of the list, and one of those shown
+            // deleted.
+            let gone: usize = shown[4].to_string_lossy().parse().unwrap();
+            let names: Vec<usize> = std::iter::once(1000)
+                .chain((0..100).filter(|i| *i != gone))
+                .collect();
+            let new = list(&names);
+            p.follow(&old, &new);
+            p.sync(&new, 10, order);
+            assert_eq!(p.number(), 3, "{order:?}");
+            let (now, next) = p.current(&new, 10, order);
+            let kept: Vec<_> = shown.iter().filter(|p| **p != shown[4]).cloned().collect();
+            assert_eq!(&now[..9], kept.as_slice());
+            // Filled up again.
+            assert_eq!(now.iter().collect::<HashSet<_>>().len(), 10);
+            if !prepared.contains(&shown[4]) {
+                assert_eq!(next, prepared);
+            }
+            p.step(false);
+            p.step(false);
+            let back = p.current(&new, 10, order).0;
+            assert!(back.iter().all(|p| first.contains(p)));
+            if order == Order::Shuffle {
+                // The rest of the round: every image once, the new one too.
+                let mut seen = HashSet::new();
+                for _ in 0..10 {
+                    seen.extend(p.current(&new, 10, order).0);
+                    p.step(true);
+                }
+                assert_eq!(seen.len(), 100);
+                assert!(seen.contains(Path::new("1000")));
+            }
+        }
+    }
+    #[test]
+    fn a_page_emptied_by_a_move_gives_way_to_the_next() {
+        let old = files(40);
+        let mut p = Pages::default();
+        p.sync(&old, 10, Order::Shuffle);
+        let _ = p.current(&old, 10, Order::Shuffle);
+        p.step(true);
+        let (shown, prepared) = p.current(&old, 10, Order::Shuffle);
+        let new: VisibleFiles = old
+            .iter()
+            .filter(|p| !shown.contains(p))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        p.follow(&old, &new);
+        p.sync(&new, 10, Order::Shuffle);
+        assert_eq!(p.current(&new, 10, Order::Shuffle).0, prepared);
+        assert_eq!(p.number(), 2);
+        // Nothing left: from the beginning.
+        p.follow(&new, &files(0));
+        assert_eq!(p.number(), 1);
     }
 }

@@ -123,7 +123,8 @@ impl Store {
     /// location is a `Written::problem`.
     pub fn back_up(&self, library: &Library) -> Result<Written> {
         let bytes = backup_bytes(library)?;
-        let name = format!("noirview-{}.json", Local::now().format("%Y%m%d-%H%M%S-%3f"));
+        let time = Local::now().format("%Y%m%d-%H%M%S-%3f");
+        let name = format!("{BACKUP_PREFIX}{time}.json");
         let primary = self.exe_dir.join("backups");
         fs::create_dir_all(&primary).context(
             "Cannot write backups beside the executable. Use a writable portable installation",
@@ -135,18 +136,26 @@ impl Store {
         if let Err(e) = prune(&primary, BACKUP_PREFIX, keep) {
             problems.push(format!("Old backups could not be removed: {e:#}"));
         }
+        // Several installations may use the same additional location (two
+        // computers, an older version kept): each keeps and removes its own.
         let extra = &library.settings.backup_extra;
+        let installation = self.installation();
         if !extra.as_os_str().is_empty() {
             let copied = fs::create_dir_all(extra)
                 .map_err(anyhow::Error::from)
-                .and_then(|()| atomic_write(&extra.join(&name), &bytes));
+                .and_then(|()| {
+                    atomic_write(
+                        &extra.join(format!("{BACKUP_PREFIX}{installation}-{time}.json")),
+                        &bytes,
+                    )
+                });
             match copied {
                 Err(e) => problems.push(format!(
                     "No copy in the additional location {}: {e:#}",
                     extra.display()
                 )),
                 Ok(()) => {
-                    if let Err(e) = prune(extra, BACKUP_PREFIX, keep) {
+                    if let Err(e) = prune_own(extra, &installation, keep) {
                         problems.push(format!(
                             "Old backups in the additional location could not be removed: {e:#}"
                         ));
@@ -158,6 +167,26 @@ impl Store {
             path,
             problem: (!problems.is_empty()).then(|| problems.join("\n")),
         })
+    }
+    /// This installation in the names of its backups in the additional
+    /// location: 'i' and seven hex digits, by the computer and the library's
+    /// place.
+    fn installation(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for name in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Some(computer) = std::env::var_os(name) {
+                hash.update(computer.as_encoded_bytes());
+            }
+        }
+        hash.update(self.path.as_os_str().as_encoded_bytes());
+        let digest: String = hash
+            .finalize()
+            .iter()
+            .take(4)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("i{}", &digest[..7])
     }
     /// A backup that the usual pruning leaves alone (`<prefix>-<time>.json`),
     /// in the primary backup folder or, when that cannot be written, beside
@@ -276,6 +305,44 @@ fn prune(folder: &Path, prefix: &str, keep: usize) -> Result<()> {
     }
     Ok(())
 }
+/// The oldest backups of `installation` beyond `keep` leave the additional
+/// location. Those without an installation in their name (0.1.165 and
+/// earlier) count as its own while no other installation's are there.
+fn prune_own(folder: &Path, installation: &str, keep: usize) -> Result<()> {
+    // (time, file) of the installation's own and of the older kind.
+    let (mut own, mut older) = (Vec::new(), Vec::new());
+    let mut others = false;
+    for path in fs::read_dir(folder)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+    {
+        let Some(rest) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix(BACKUP_PREFIX))
+            .and_then(|s| s.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        match rest.split_once('-') {
+            Some((id, time)) if id == installation => own.push((time.to_owned(), path.clone())),
+            Some((id, _)) if id.len() == 8 && id.starts_with('i') => others = true,
+            Some((day, _)) if day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit()) => {
+                older.push((rest.to_owned(), path.clone()))
+            }
+            _ => {}
+        }
+    }
+    if !others {
+        own.append(&mut older);
+    }
+    own.sort();
+    let remove = own.len().saturating_sub(keep.max(1));
+    for (_, path) in own.into_iter().take(remove) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
 /// Latest due local-time slot, including slots missed while the app was closed.
 pub fn due_slot(lib: &Library, now: chrono::DateTime<Local>) -> Option<String> {
     let s = &lib.settings;
@@ -345,6 +412,58 @@ mod tests {
         );
         assert!(!legacy_restore.is_manual_tag("old mixed"));
         assert!(!store.load().unwrap().is_manual_tag("old mixed"));
+    }
+    #[test]
+    fn installations_sharing_a_location_remove_only_their_own_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = dir.path().join("shared");
+        fs::create_dir_all(&extra).unwrap();
+        for day in 1..=3 {
+            // From before installations were in the names.
+            fs::write(
+                extra.join(format!("noirview-2026010{day}-120000-000.json")),
+                b"x",
+            )
+            .unwrap();
+        }
+        fs::write(extra.join("noirview-notes.json"), b"mine").unwrap();
+        let store = |name: &str| Store {
+            path: dir.path().join(name).join("data/library.json"),
+            exe_dir: dir.path().join(name),
+        };
+        let (one, two) = (store("one"), store("two"));
+        assert_ne!(one.installation(), two.installation());
+        let mut lib = Library {
+            schema: 1,
+            ..Default::default()
+        };
+        lib.settings.backup_extra = extra.clone();
+        lib.settings.backup_keep = 2;
+        let count = |part: &str| {
+            fs::read_dir(&extra)
+                .unwrap()
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with(part)
+                })
+                .count()
+        };
+        let back_up = |store: &Store| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(store.back_up(&lib).unwrap().problem.is_none());
+        };
+        // Alone: the older backups make room as before.
+        back_up(&one);
+        assert_eq!(count("noirview-20260103"), 1);
+        assert_eq!(count("noirview-2026010"), 1);
+        // With another there: each only its own.
+        for _ in 0..3 {
+            back_up(&two);
+            back_up(&one);
+        }
+        assert_eq!(count(&format!("noirview-{}", one.installation())), 2);
+        assert_eq!(count(&format!("noirview-{}", two.installation())), 2);
+        assert_eq!(count("noirview-notes"), 1);
     }
     #[test]
     fn backup_roundtrip_preserves_favorites_tags_and_settings() {

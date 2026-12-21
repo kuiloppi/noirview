@@ -246,7 +246,12 @@ pub fn generate_cached(
 ) -> crate::pregen::Step {
     use crate::pregen::{FirstView, Outcome, Step};
     let Some(token) = cache.token(path, Kind::Thumbnail) else {
-        return Outcome::Failed.into();
+        // No thumbnails are kept (a limit of 0), or the file cannot be read.
+        return if cache.budget() == 0 && path.is_file() {
+            Outcome::Cached.into()
+        } else {
+            Outcome::Failed.into()
+        };
     };
     let mut first_view = FirstView::NotWanted;
     let mut proxy = None;
@@ -261,7 +266,7 @@ pub fn generate_cached(
             {
                 // Known from its thumbnail: small enough to need none.
                 FirstView::Small
-            } else if !p.has_room_for(path) {
+            } else if !p.has_room_for_token(&t) {
                 FirstView::Missing
             } else {
                 proxy = Some((p.clone(), t));
@@ -271,6 +276,12 @@ pub fn generate_cached(
     }
     if let Some((proxies, proxy_token)) = proxy {
         // One full decode for the first view and, if missing, the thumbnail.
+        let mut settings = settings.clone();
+        // Pixels of the kind the entries are for (the setting may have
+        // changed since the settings were taken).
+        settings.colour_manage = proxy_token.colour();
+        let token = Some(token).filter(|t| t.colour() == settings.colour_manage);
+        let present = token.as_ref().is_some_and(|t| cache.contains(t));
         let request = Request {
             key: Key {
                 path: path.into(),
@@ -286,11 +297,12 @@ pub fn generate_cached(
         let no_ai = Mutex::new(None::<(PathBuf, ort::session::Session)>);
         return match decode_image(&request, &no_ai, None) {
             Ok(decoded) => {
-                let thumbnail = if cache.contains(&token) {
-                    cache.claim(&token);
-                    None
-                } else {
-                    Some((cache.clone(), token))
+                let thumbnail = match token {
+                    Some(token) if present => {
+                        cache.claim(&token);
+                        None
+                    }
+                    token => token.map(|token| (cache.clone(), token)),
                 };
                 let made = store_reduced(
                     &decoded.image,
@@ -312,7 +324,7 @@ pub fn generate_cached(
             }
             Err(e) => {
                 // An image that cannot be decoded has no thumbnail either.
-                let what = if cache.contains(&token) {
+                let what = if present {
                     crate::failures::What::FirstView
                 } else {
                     crate::failures::What::Thumbnail
@@ -334,9 +346,11 @@ pub fn generate_cached(
         return step(Outcome::Cached);
     }
     // Leave headroom so a pass never evicts its own earlier tiles.
-    if !cache.has_room_for(path) {
+    if !cache.has_room_for_token(&token) {
         return step(Outcome::Full);
     }
+    let mut settings = settings.clone();
+    settings.colour_manage = token.colour();
     let request = Request {
         key: Key {
             path: path.into(),
@@ -344,7 +358,7 @@ pub fn generate_cached(
             preview: false,
             revision: 0,
         },
-        settings: settings.clone(),
+        settings,
         max_side: 8192,
         cancelled: AtomicBool::new(false),
         unwanted: AtomicBool::new(false),
@@ -1046,7 +1060,7 @@ fn harvest(
     // Stamps taken before decoding: a file changed meanwhile is not stored.
     let missing = |cache: &Arc<ThumbnailCache>, kind| {
         cache
-            .token(&r.key.path, kind)
+            .token_for(&r.key.path, kind, r.settings.colour_manage)
             .filter(|token| !cache.contains(token))
             .map(|token| (cache.clone(), token))
     };
@@ -1081,7 +1095,7 @@ fn decode_cached(
     }
     // Aggressive loading: a stored screen-sized proxy is the first view.
     if r.key.preview && r.settings.loading_mode == crate::model::LoadingMode::Aggressive {
-        if let Some(token) = proxies.token(&r.key.path, Kind::Proxy) {
+        if let Some(token) = proxies.token_for(&r.key.path, Kind::Proxy, r.settings.colour_manage) {
             if let Some((pixels, dimensions)) =
                 proxies.load(&token, |bytes| queue.reserve_output(r, bytes))?
             {
@@ -1090,7 +1104,7 @@ fn decode_cached(
         }
     }
     let lookup = Instant::now();
-    let thumb = cache.token(&r.key.path, Kind::Thumbnail);
+    let thumb = cache.token_for(&r.key.path, Kind::Thumbnail, r.settings.colour_manage);
     if let Some(token) = &thumb {
         if let Some((pixels, dimensions)) =
             cache.load(token, |bytes| queue.reserve_output(r, bytes))?
@@ -1100,7 +1114,7 @@ fn decode_cached(
         }
     }
     let token = if r.key.preview {
-        cache.token(&r.key.path, Kind::Preview)
+        cache.token_for(&r.key.path, Kind::Preview, r.settings.colour_manage)
     } else {
         thumb
     };

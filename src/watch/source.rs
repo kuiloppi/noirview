@@ -49,11 +49,14 @@ pub struct CatchUp {
     pub ms: u64,
     /// Watched folders answered from the NTFS change journal.
     pub journal: usize,
+    /// Folders that are there but could not be listed.
+    pub missed: usize,
 }
 
 pub trait ChangeSource: Send {
     /// Folders (or files) that changed since the stored state; all of them
-    /// with `deep`.
+    /// with `deep` (but those an interrupted full pass, `StateDb::pass`,
+    /// already went through).
     fn catch_up(
         &mut self,
         root: usize,
@@ -74,15 +77,32 @@ pub trait ChangeSource: Send {
     }
     /// The queue is empty: everything found so far has been checked.
     fn idle(&mut self, _state: &StateDb) {}
+    /// Part of a watched folder could not be checked: its next catch-up must
+    /// compare the folders themselves.
+    fn missed(&mut self, _root: usize, _state: &StateDb) {}
+    /// Starts the live notifications of a watched folder again (it was away:
+    /// a drive plugged in, a network share back).
+    fn rewatch(&mut self, _root: usize) {}
     fn warnings(&self) -> Vec<String> {
         vec![]
     }
 }
 
 /// Folder stamps and subfolders from the last completed pass, plus small
-/// key/value facts (time of the last deep pass).
+/// key/value facts (when each watched folder last had a full pass).
 pub struct StateDb {
     connection: Connection,
+}
+/// A folder's row: its stamp, subfolders and the full pass that last went
+/// through it (0: none).
+type FolderRow = (String, Vec<PathBuf>, u64);
+/// The name of a fact of one watched folder.
+pub fn root_fact(kind: &str, folder: &WatchedFolder) -> String {
+    format!(
+        "{kind}:{}:{}",
+        if folder.subfolders { '+' } else { '-' },
+        folder.path.display()
+    )
 }
 fn key(path: &Path) -> Vec<u8> {
     path.as_os_str().as_encoded_bytes().to_vec()
@@ -149,25 +169,56 @@ impl StateDb {
                 PRIMARY KEY(root, path)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        let has_pass: bool = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('folders') WHERE name='pass'",
+            [],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )?;
+        if !has_pass {
+            connection
+                .execute_batch("ALTER TABLE folders ADD COLUMN pass INTEGER NOT NULL DEFAULT 0;")?;
+        }
         Ok(Self { connection })
     }
-    pub fn folder(
-        &self,
-        root: &WatchedFolder,
-        dir: &Path,
-    ) -> Result<Option<(String, Vec<PathBuf>)>> {
+    pub fn folder(&self, root: &WatchedFolder, dir: &Path) -> Result<Option<FolderRow>> {
         let row = self
             .connection
-            .prepare_cached("SELECT stamp, subdirs FROM folders WHERE root=?1 AND path=?2")?
+            .prepare_cached("SELECT stamp, subdirs, pass FROM folders WHERE root=?1 AND path=?2")?
             .query_row(params![root_key(root), key(dir)], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
             })
             .optional()?;
-        row.map(|(stamp, subdirs)| {
+        row.map(|(stamp, subdirs, pass)| {
             let subdirs: Vec<Vec<u8>> = serde_json::from_str(&subdirs)?;
-            Ok((stamp, subdirs.into_iter().map(path_of).collect()))
+            Ok((stamp, subdirs.into_iter().map(path_of).collect(), pass))
         })
         .transpose()
+    }
+    /// The folder is checked again at the next catch-up.
+    pub fn forget_folder(&self, root: &WatchedFolder, dir: &Path) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM folders WHERE root=?1 AND path=?2",
+            params![root_key(root), key(dir)],
+        )?;
+        Ok(())
+    }
+    /// The full pass of a watched folder going on (or interrupted), if any:
+    /// its number, the second it began.
+    pub fn pass(&self, root: &WatchedFolder) -> Option<u64> {
+        let value = self.fact(&root_fact("pass", root))?;
+        value.split('|').next()?.parse().ok()
+    }
+    /// The pass going on goes through every folder again.
+    pub fn restart_pass(&self, root: &WatchedFolder) -> Result<()> {
+        self.connection.execute(
+            "UPDATE folders SET pass=0 WHERE root=?1",
+            params![root_key(root)],
+        )?;
+        Ok(())
     }
     pub fn set_folder(
         &self,
@@ -175,16 +226,18 @@ impl StateDb {
         dir: &Path,
         stamp: &str,
         subdirs: &[PathBuf],
+        pass: u64,
     ) -> Result<()> {
         let subdirs: Vec<Vec<u8>> = subdirs.iter().map(|p| key(p)).collect();
         self.connection.execute(
-            "INSERT INTO folders(root,path,stamp,subdirs) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(root,path) DO UPDATE SET stamp=excluded.stamp, subdirs=excluded.subdirs",
+            "INSERT INTO folders(root,path,stamp,subdirs,pass) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(root,path) DO UPDATE SET stamp=excluded.stamp, subdirs=excluded.subdirs, pass=excluded.pass",
             params![
                 root_key(root),
                 key(dir),
                 stamp,
-                serde_json::to_string(&subdirs)?
+                serde_json::to_string(&subdirs)?,
+                pass as i64
             ],
         )?;
         Ok(())
@@ -220,6 +273,11 @@ impl StateDb {
             "INSERT INTO facts(name,value) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
             params![name, value],
         )?;
+        Ok(())
+    }
+    pub fn remove_fact(&self, name: &str) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM facts WHERE name=?1", params![name])?;
         Ok(())
     }
 }
@@ -268,7 +326,8 @@ pub const SETTLE: Duration = Duration::from_secs(2);
 pub struct DirectorySource {
     roots: Vec<WatchedFolder>,
     inbox: Arc<(Mutex<Inbox>, Condvar)>,
-    _watchers: Vec<notify::RecommendedWatcher>,
+    /// Each watched folder's notifications (none: they could not be started).
+    watchers: Vec<Option<notify::RecommendedWatcher>>,
     pub warnings: Vec<String>,
     settle: Duration,
 }
@@ -297,88 +356,83 @@ impl DirectorySource {
         Self::with_settle(roots, SETTLE)
     }
     pub fn with_settle(roots: &[WatchedFolder], settle: Duration) -> Self {
-        let inbox: Arc<(Mutex<Inbox>, Condvar)> = Arc::default();
-        let mut watchers = vec![];
-        let mut warnings = vec![];
-        for (i, root) in roots.iter().enumerate() {
-            let shared = inbox.clone();
-            let all = roots.to_vec();
-            let watcher =
-                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    let (lock, wake) = &*shared;
-                    let mut inbox = lock.lock().unwrap();
-                    let event = match event {
-                        Ok(event) => event,
-                        Err(_) => {
-                            inbox.rescan.insert(i);
-                            wake.notify_all();
-                            return;
-                        }
-                    };
-                    if event.need_rescan() {
-                        inbox.rescan.insert(i);
-                        wake.notify_all();
-                        return;
-                    }
-                    if event.kind.is_access()
-                        || matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
-                    {
-                        return;
-                    }
-                    let removed = matches!(
-                        event.kind,
-                        EventKind::Remove(_)
-                            | EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::From))
-                    );
-                    for path in &event.paths {
-                        let path = sidecar_image(path).unwrap_or_else(|| path.clone());
-                        if model::supported(&path) {
-                            if root_of(&all, &path).is_none() {
-                                continue;
-                            }
-                            if removed && !path.exists() {
-                                inbox.files.remove(&path);
-                                inbox.removed.insert(path);
-                            } else {
-                                inbox.removed.remove(&path);
-                                inbox.files.insert(path, Instant::now());
-                            }
-                        } else if path.is_dir()
-                            || matches!(
-                                event.kind,
-                                EventKind::Create(notify::event::CreateKind::Folder)
-                            )
-                            || (removed && path.extension().is_none())
-                        {
-                            // A folder appeared, left or was renamed: its images
-                            // are found by catching up on the root.
-                            if let Some(r) = root_of(&all, &path) {
-                                inbox.rescan.insert(r);
-                            }
-                        }
-                    }
-                    wake.notify_all();
-                });
-            let mode = if root.subfolders {
-                RecursiveMode::Recursive
-            } else {
-                RecursiveMode::NonRecursive
-            };
-            match watcher.and_then(|mut w| w.watch(&root.path, mode).map(|()| w)) {
-                Ok(w) => watchers.push(w),
-                Err(e) => warnings.push(format!(
-                    "Live updates unavailable for {}: {e}",
-                    root.path.display()
-                )),
-            }
-        }
-        Self {
+        let mut source = Self {
             roots: roots.to_vec(),
-            inbox,
-            _watchers: watchers,
-            warnings,
+            inbox: Arc::default(),
+            watchers: roots.iter().map(|_| None).collect(),
+            warnings: vec![],
             settle,
+        };
+        for i in 0..roots.len() {
+            source.rewatch(i);
         }
+        source
+    }
+    fn watch(&self, i: usize) -> notify::Result<notify::RecommendedWatcher> {
+        let root = &self.roots[i];
+        let shared = self.inbox.clone();
+        let all = self.roots.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let (lock, wake) = &*shared;
+            let mut inbox = lock.lock().unwrap();
+            let event = match event {
+                Ok(event) => event,
+                Err(_) => {
+                    inbox.rescan.insert(i);
+                    wake.notify_all();
+                    return;
+                }
+            };
+            if event.need_rescan() {
+                inbox.rescan.insert(i);
+                wake.notify_all();
+                return;
+            }
+            if event.kind.is_access()
+                || matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
+            {
+                return;
+            }
+            let removed = matches!(
+                event.kind,
+                EventKind::Remove(_)
+                    | EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::From))
+            );
+            for path in &event.paths {
+                let path = sidecar_image(path).unwrap_or_else(|| path.clone());
+                if model::supported(&path) {
+                    if root_of(&all, &path).is_none() {
+                        continue;
+                    }
+                    if removed && !path.exists() {
+                        inbox.files.remove(&path);
+                        inbox.removed.insert(path);
+                    } else {
+                        inbox.removed.remove(&path);
+                        inbox.files.insert(path, Instant::now());
+                    }
+                } else if path.is_dir()
+                    || matches!(
+                        event.kind,
+                        EventKind::Create(notify::event::CreateKind::Folder)
+                    )
+                    || (removed && path.extension().is_none())
+                {
+                    // A folder appeared, left or was renamed: its images
+                    // are found by catching up on the root.
+                    if let Some(r) = root_of(&all, &path) {
+                        inbox.rescan.insert(r);
+                    }
+                }
+            }
+            wake.notify_all();
+        });
+        let mode = if root.subfolders {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        watcher.and_then(|mut w| w.watch(&root.path, mode).map(|()| w))
     }
 }
 impl ChangeSource for DirectorySource {
@@ -395,6 +449,8 @@ impl ChangeSource for DirectorySource {
             deep,
             ..Default::default()
         };
+        // A full pass interrupted before goes on where it was.
+        let pass = deep.then(|| state.pass(folder)).flatten();
         let mut queue = vec![folder.path.clone()];
         let mut seen = HashSet::new();
         while let Some(dir) = queue.pop() {
@@ -406,16 +462,31 @@ impl ChangeSource for DirectorySource {
                 if dir == folder.path {
                     anyhow::bail!("{} is not available", dir.display());
                 }
+                stats.missed += usize::from(dir.exists());
                 continue;
             };
             stats.folders += 1;
             let known = state.folder(folder, &dir)?;
             let subdirs = match known {
-                Some((old, subdirs)) if !deep && old == stamp => subdirs,
+                Some((old, subdirs, done))
+                    if old == stamp && (!deep || pass.is_some_and(|p| p == done)) =>
+                {
+                    subdirs
+                }
                 _ => {
                     let (_, subdirs) = match list(&dir) {
                         Ok(listing) => listing,
-                        Err(_) if dir != folder.path => continue,
+                        // Not ours to read (a system folder): left out. Any
+                        // other reason may pass: asked again.
+                        Err(e) if dir != folder.path => {
+                            let refused = e.chain().any(|c| {
+                                c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                    e.kind() == std::io::ErrorKind::PermissionDenied
+                                })
+                            });
+                            stats.missed += usize::from(!refused && dir.exists());
+                            continue;
+                        }
                         Err(e) => return Err(e),
                     };
                     let subdirs = if folder.subfolders { subdirs } else { vec![] };
@@ -478,6 +549,21 @@ impl ChangeSource for DirectorySource {
         let timeout = due.map_or(timeout, |d| d.min(timeout));
         let _ = wake.wait_timeout(inbox, timeout);
     }
+    fn rewatch(&mut self, root: usize) {
+        let Some(folder) = self.roots.get(root) else {
+            return;
+        };
+        let start = format!("Live updates unavailable for {}: ", folder.path.display());
+        self.warnings.retain(|w| !w.starts_with(&start));
+        self.watchers[root] = None;
+        match self.watch(root) {
+            Ok(watcher) => self.watchers[root] = Some(watcher),
+            Err(e) => self.warnings.push(format!("{start}{e}")),
+        }
+    }
+    fn warnings(&self) -> Vec<String> {
+        self.warnings.clone()
+    }
 }
 
 /// Seconds since the Unix epoch (status and fact timestamps).
@@ -516,7 +602,7 @@ mod tests {
                 ..
             } = change
             {
-                state.set_folder(root, dir, stamp, subdirs).unwrap();
+                state.set_folder(root, dir, stamp, subdirs, 0).unwrap();
             }
         }
     }
@@ -594,6 +680,53 @@ mod tests {
         assert_eq!((stats.folders, dirs(&top)), (1, vec![root.clone()]));
     }
 
+    #[test]
+    fn an_interrupted_full_pass_goes_on_where_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        let (a, b) = (root.join("a"), root.join("b"));
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let state = StateDb::open(&tmp.path().join("state.sqlite3")).unwrap();
+        let mut source = DirectorySource::new(&[]);
+        let watched = folder(&root, true);
+        state
+            .set_fact(&root_fact("pass", &watched), "77|x")
+            .unwrap();
+        assert_eq!(state.pass(&watched), Some(77));
+        let mut check = |state: &StateDb, deep| {
+            let mut out = vec![];
+            source.catch_up(0, &watched, deep, state, &mut out).unwrap();
+            out
+        };
+        let all = check(&state, true);
+        assert_eq!(dirs(&all).len(), 3);
+        // The pass got through the root and `a` (another pass through `b`).
+        for change in &all {
+            if let Change::Folder {
+                dir,
+                stamp,
+                subdirs,
+                ..
+            } = change
+            {
+                let pass = if *dir == b { 5 } else { 77 };
+                state
+                    .set_folder(&watched, dir, stamp, subdirs, pass)
+                    .unwrap();
+            }
+        }
+        assert_eq!(dirs(&check(&state, true)), vec![b.clone()]);
+        // Changed since: gone through again.
+        tick();
+        std::fs::write(a.join("1.jpg"), b"x").unwrap();
+        assert_eq!(dirs(&check(&state, true)), vec![a.clone(), b.clone()]);
+        // Not told apart when only changes are asked for.
+        assert_eq!(dirs(&check(&state, false)), vec![a]);
+        state.restart_pass(&watched).unwrap();
+        assert_eq!(dirs(&check(&state, true)).len(), 3);
+    }
     #[test]
     fn live_files_settle_before_they_are_handed_over() {
         let tmp = tempfile::tempdir().unwrap();

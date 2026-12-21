@@ -39,6 +39,9 @@ const JPEG_QUALITY: u8 = 90;
 const PENDING_BYTES: usize = 64 * 1024 * 1024;
 const PENDING_ENTRIES: usize = 128;
 const DATABASE: &str = "cache-v1.sqlite3";
+/// The longest a cache left by a run that did not end in order is checked
+/// for damage (it reads the whole file).
+const DAMAGE_CHECK: Duration = Duration::from_secs(10);
 /// Tries of a read held off by a lock (10, 20, 30, 40 ms apart, plus the
 /// connection's own 20 ms each).
 const READ_TRIES: u32 = 5;
@@ -101,6 +104,23 @@ pub struct Token {
     key: Vec<u8>,
     epoch: u64,
     kind: Kind,
+    /// The key is for colour-managed pixels.
+    colour: bool,
+}
+impl Token {
+    /// Whether the entry's pixels are colour-managed: they are to be made
+    /// that way too (the setting may have changed meanwhile).
+    pub fn colour(&self) -> bool {
+        self.colour
+    }
+}
+/// An entry to keep for its image's new state: rewritten with the same
+/// pixels (keywords written), or moved to another folder.
+struct Rekey {
+    old: Vec<u8>,
+    new: Vec<u8>,
+    /// Moved: the image's new name (`source_name`) and share.
+    place: Option<(String, String)>,
 }
 pub struct Stats {
     pub hits: u64,
@@ -205,10 +225,8 @@ struct Core {
     claims: Mutex<Vec<(Vec<u8>, String, String, u32)>>,
     /// Sources whose entries are to go (images removed).
     forgets: Mutex<Vec<String>>,
-    /// Entries whose image was rewritten with the same pixels (keywords
-    /// written): (old key, new key).
-    #[allow(clippy::type_complexity)]
-    rekeys: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// Entries whose image was rewritten with the same pixels or moved.
+    rekeys: Mutex<Vec<Rekey>>,
     /// Shares whose entries of unknown image are to go (after a full check
     /// gave every existing image's entries their image).
     unknowns: Mutex<Vec<String>>,
@@ -218,7 +236,11 @@ struct Core {
     alerts: Mutex<Vec<Alert>>,
     /// New entries not stored because their share was full.
     refused: AtomicU64,
-    /// Shares that refused an entry (until their budget or usage changes).
+    /// New entries that were to be stored but were not (an error, no disk
+    /// space, pushed out of a full queue).
+    lost: AtomicU64,
+    /// Shares that refused an entry (until their budget grows or something
+    /// leaves them).
     refusing: Mutex<HashSet<String>>,
     /// Thumbnails being made again at another size (`remake`).
     remake: Mutex<Option<RemakeJob>>,
@@ -476,6 +498,7 @@ impl ThumbnailCache {
             alerted: Mutex::new(HashSet::new()),
             alerts: Mutex::new(Vec::new()),
             refused: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
             refusing: Mutex::new(HashSet::new()),
             remake: Mutex::new(None),
         });
@@ -636,6 +659,13 @@ impl ThumbnailCache {
                         worker.active.store(false, Ordering::Relaxed);
                     }
                     if worker.pending.lock().unwrap().jobs.is_empty() {
+                        // Closing: the log goes into the database, so an
+                        // empty one tells the next start that all is well.
+                        if !flushes.is_empty() && !worker.accepting.load(Ordering::Relaxed) {
+                            if let Some(c) = &connection {
+                                let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                            }
+                        }
                         for reply in flushes.drain(..) {
                             let _ = reply.send(());
                         }
@@ -722,6 +752,56 @@ impl ThumbnailCache {
             None => self.has_room(),
         }
     }
+    /// `has_room_for` the image's entry of `token`, or an entry of an
+    /// earlier version of the image gives its place (edited in a full share).
+    pub fn has_room_for_token(&self, token: &Token) -> bool {
+        self.has_room_for(&token.source)
+            || (self.budget() > 0
+                && self.space_ok()
+                && self
+                    .core
+                    .read_with(|c| {
+                        c.query_row(
+                            "SELECT 1 FROM thumbnails WHERE source=?1 AND kind=?2 AND key<>?3",
+                            params![source_name(&token.source), token.kind.cap(), token.key],
+                            |_| Ok(()),
+                        )
+                        .optional()
+                    })
+                    .is_some())
+    }
+    /// Whether a watched folder's share that was short of room has some
+    /// again: below 90 % of it (its limit raised, images removed).
+    pub fn has_room_again(&self, root: &Path) -> bool {
+        let name = pool_name(root);
+        let pool = self
+            .core
+            .pools
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.name == name)
+            .cloned();
+        self.budget() > 0
+            && self.space_ok()
+            && pool.is_none_or(|p| {
+                p.remove_oldest
+                    || (self.core.usage_of(&name).0 < (p.budget / 10 * 9) as u64
+                        && !self.core.refusing.lock().unwrap().contains(&name))
+            })
+    }
+    /// The cache file's own number, another after the cache was emptied or
+    /// started anew; 0 when there is no file yet, `None` when it cannot be
+    /// read now.
+    pub fn id(&self) -> Option<i64> {
+        if !self.stored() {
+            return Some(0);
+        }
+        self.core.read_with(|c| {
+            c.pragma_query_value(None, "application_id", |r| r.get(0))
+                .map(Some)
+        })
+    }
     /// The watched folders' shares (replaces the earlier list).
     pub fn set_pools(&self, pools: Vec<Pool>) {
         let mut current = self.core.pools.lock().unwrap();
@@ -774,6 +854,10 @@ impl ThumbnailCache {
     pub fn refused(&self) -> u64 {
         self.core.refused.load(Ordering::Relaxed)
     }
+    /// New entries that could not be stored for another reason.
+    pub fn lost(&self) -> u64 {
+        self.core.lost.load(Ordering::Relaxed)
+    }
     /// Moves an existing entry into its watched folder's share (once a
     /// session per entry).
     pub fn claim(&self, token: &Token) {
@@ -796,24 +880,64 @@ impl ThumbnailCache {
     /// The entries of `path` before its file is rewritten with the same
     /// pixels (keywords written); `after_rewrite` keeps them for the new file.
     pub fn before_rewrite(&self, path: &Path) -> Vec<Token> {
+        // Also of a cache not in use now (first views off): its entries are
+        // current again once it is.
+        if !self.stored() {
+            return Vec::new();
+        }
         [Kind::Thumbnail, Kind::Preview, Kind::Proxy]
             .into_iter()
-            .filter_map(|kind| self.token(path, kind))
+            .filter_map(|kind| self.any_token(path, kind))
             .collect()
     }
     /// The entries made before a rewrite stay current for the file as it is
     /// now, so its thumbnails and first views are not made again.
     pub fn after_rewrite(&self, before: Vec<Token>) {
+        self.rekey(
+            before
+                .into_iter()
+                .filter_map(|old| {
+                    let new = self.any_token(&old.source, old.kind)?;
+                    (new.key != old.key).then_some(Rekey {
+                        old: old.key,
+                        new: new.key,
+                        place: None,
+                    })
+                })
+                .collect(),
+        );
+    }
+    /// The image was copied to `to` and is about to leave `from` (a move):
+    /// its entries go with it, so nothing is made again.
+    pub fn follow_move(&self, from: &Path, to: &Path) {
+        if !self.stored() {
+            return;
+        }
+        let share = self.core.pool_of(to).map_or(String::new(), |p| p.name);
+        self.rekey(
+            [Kind::Thumbnail, Kind::Preview, Kind::Proxy]
+                .into_iter()
+                .filter_map(|kind| {
+                    Some(Rekey {
+                        old: self.any_token(from, kind)?.key,
+                        new: self.any_token(to, kind)?.key,
+                        place: Some((source_name(to), share.clone())),
+                    })
+                })
+                .collect(),
+        );
+    }
+    /// Whether the cache has a file (written to before).
+    fn stored(&self) -> bool {
+        self.core
+            .root
+            .as_ref()
+            .is_some_and(|root| root.join(DATABASE).exists())
+    }
+    fn rekey(&self, moves: Vec<Rekey>) {
         let Some(tx) = &self.tx else {
             return;
         };
-        let moves: Vec<_> = before
-            .into_iter()
-            .filter_map(|old| {
-                let new = self.token(&old.source, old.kind)?;
-                (new.key != old.key).then_some((old.key, new.key))
-            })
-            .collect();
         if moves.is_empty() {
             return;
         }
@@ -835,6 +959,12 @@ impl ThumbnailCache {
     /// Files are checked on the caller's thread; only the removals go to the
     /// writer.
     pub fn sweep(&self, root: &Path, unknown: bool) {
+        // A drive that is not there (or whose empty mount point is) says
+        // nothing about its images.
+        let there = || fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_some());
+        if !there() {
+            return;
+        }
         let name = pool_name(root);
         if unknown {
             // Earlier `claim`s first, so their entries know their image.
@@ -854,8 +984,15 @@ impl ThumbnailCache {
                 Ok(Some(rows.filter_map(|r| r.ok()).collect()))
             })
             .unwrap_or_default();
-        for source in sources {
-            if !Path::new(&source).exists() {
+        let gone: Vec<String> = sources
+            .into_iter()
+            .filter(|source| {
+                fs::metadata(source).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+            .collect();
+        // Still there after looking: the images are really gone.
+        if !gone.is_empty() && there() {
+            for source in gone {
                 self.forget(Path::new(&source));
             }
         }
@@ -899,11 +1036,22 @@ impl ThumbnailCache {
         if self.core.root.is_none() || self.core.budget.load(Ordering::Relaxed) == 0 {
             return None;
         }
+        self.any_token(source, kind)
+    }
+    /// `token` for pixels made with `colour` managed or not: none while the
+    /// cache is for the other kind (the setting just changed).
+    pub fn token_for(&self, source: &Path, kind: Kind, colour: bool) -> Option<Token> {
+        self.token(source, kind)
+            .filter(|token| token.colour == colour)
+    }
+    /// `token` also when the cache is not in use.
+    fn any_token(&self, source: &Path, kind: Kind) -> Option<Token> {
         let stamp = Stamp::read(source)?;
+        let colour = self.core.colour.load(Ordering::Relaxed);
         let mut hash = Sha256::new();
         hash.update(b"NoirView thumbnail pixels");
         hash.update([VERSION]);
-        if self.core.colour.load(Ordering::Relaxed) {
+        if colour {
             hash.update(b"embedded colour profiles to sRGB");
         }
         hash.update(kind.cap().to_le_bytes());
@@ -920,6 +1068,7 @@ impl ThumbnailCache {
             key: hash.finalize().to_vec(),
             epoch: self.core.epoch.load(Ordering::Relaxed),
             kind,
+            colour,
         })
     }
     pub fn load(
@@ -994,12 +1143,16 @@ impl ThumbnailCache {
         self.core.check_disk(space);
         if !space {
             self.core.skipped.fetch_add(1, Ordering::Relaxed);
+            self.core.lost.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let mut pending = self.core.pending.lock().unwrap();
-        if !self.core.accepting.load(Ordering::Relaxed)
-            || token.epoch != self.core.epoch.load(Ordering::Relaxed)
-        {
+        if !self.core.accepting.load(Ordering::Relaxed) {
+            // Closing: whoever made it is to know it was not stored.
+            self.core.lost.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if token.epoch != self.core.epoch.load(Ordering::Relaxed) {
             return;
         }
         let skipped = pending.insert(PendingWrite {
@@ -1008,6 +1161,7 @@ impl ThumbnailCache {
             dimensions,
         });
         self.core.skipped.fetch_add(skipped, Ordering::Relaxed);
+        self.core.lost.fetch_add(skipped, Ordering::Relaxed);
         drop(pending);
         // A full control channel already wakes the writer. The pixels stay queued.
         let _ = tx.try_send(Command::Wake);
@@ -1547,17 +1701,27 @@ impl Core {
             }
         }
         tx.commit()?;
-        let (bytes, entries) = usage
+        self.set_usage(usage);
+        Ok(Some(turn))
+    }
+    /// The shares' totals after a change; one that has less than before may
+    /// have room again.
+    fn set_usage(&self, now: HashMap<String, (u64, u64)>) {
+        let (bytes, entries) = now
             .values()
             .fold((0, 0), |(b, e), (ub, ue)| (b + ub, e + ue));
-        *self.usage.lock().unwrap() = usage;
+        let before = std::mem::replace(&mut *self.usage.lock().unwrap(), now.clone());
         self.bytes.store(bytes, Ordering::Relaxed);
         self.entries.store(entries, Ordering::Relaxed);
-        Ok(Some(turn))
+        self.refusing
+            .lock()
+            .unwrap()
+            .retain(|name| now.get(name).map_or(0, |u| u.0) >= before.get(name).map_or(0, |u| u.0));
     }
     /// Counts failed writes and keeps the newest reason.
     fn failed(&self, count: u64, error: &anyhow::Error) {
         self.errors.fetch_add(count, Ordering::Relaxed);
+        self.lost.fetch_add(count, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = Some(format!("{error:#}"));
     }
     fn writer<'a>(&self, connection: &'a mut Option<Connection>) -> Result<&'a mut Connection> {
@@ -1570,11 +1734,23 @@ impl Core {
                 // Only a finding of damage: a check another NoirView process
                 // keeps busy (its background watcher writing) is no reason
                 // to empty the cache.
+                // Checked only after a run that did not end in order (it
+                // left its log): the check reads the whole file, minutes for
+                // a large cache on a hard disk, so it also has a time limit.
+                // Damage met later starts the cache anew all the same.
+                let left_open =
+                    fs::metadata(root.join("cache-v1.sqlite3-wal")).is_ok_and(|log| log.len() > 0);
                 let damaged = path.exists()
                     && match Connection::open(&path) {
                         Ok(c) => {
                             let _ = c.busy_timeout(Duration::from_secs(2));
-                            crate::catalog::damage_found(&c) == Some(true)
+                            if left_open {
+                                crate::catalog::damage_found_within(&c, DAMAGE_CHECK) == Some(true)
+                            } else {
+                                // The header alone (not a database at all).
+                                c.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))
+                                    .is_err_and(|e| damaged(&anyhow::Error::from(e)))
+                            }
                         }
                         Err(e) => damaged(&anyhow::Error::from(e)),
                     };
@@ -1639,6 +1815,11 @@ impl Core {
                 "CREATE INDEX IF NOT EXISTS thumbnail_pool ON thumbnails(pool, used);
                  CREATE INDEX IF NOT EXISTS thumbnail_source ON thumbnails(source);",
             )?;
+            // The file's own number (see `ThumbnailCache::id`).
+            let id: i64 = c.pragma_query_value(None, "application_id", |r| r.get(0))?;
+            if id == 0 {
+                c.pragma_update(None, "application_id", new_id())?;
+            }
             let (bytes, entries) = self.reload_usage(&c)?;
             self.bytes.store(bytes, Ordering::Relaxed);
             self.entries.store(entries, Ordering::Relaxed);
@@ -1653,6 +1834,9 @@ impl Core {
         let token = &job.token;
         if self.budget.load(Ordering::Relaxed) == 0
             || token.epoch != self.epoch.load(Ordering::Relaxed)
+            // The colour setting changed meanwhile: this entry would replace
+            // the one made with it.
+            || token.colour != self.colour.load(Ordering::Relaxed)
             || Stamp::read(&token.source).as_ref() != Some(&token.stamp)
         {
             return Ok(None);
@@ -1726,6 +1910,15 @@ impl Core {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            // Earlier versions of the same image (edited, keywords saved):
+            // no longer usable, so they go (and make room for this one).
+            delete_versions(
+                &tx,
+                &item.source_name,
+                Some(item.kind),
+                Some(&item.key),
+                &mut usage,
+            )?;
             if !evict {
                 // A full share without `remove_oldest` keeps what it has.
                 let held = usage.get(&name).map_or(0, |u| u.0);
@@ -1742,15 +1935,6 @@ impl Core {
                     continue;
                 }
             }
-            // Earlier versions of the same image (edited, keywords saved):
-            // no longer usable, so they go.
-            delete_versions(
-                &tx,
-                &item.source_name,
-                Some(item.kind),
-                Some(&item.key),
-                &mut usage,
-            )?;
             used = now.max(used + 1);
             tx.execute(
                 "INSERT OR REPLACE INTO thumbnails(key,png,size,source_width,source_height,used,pool,source,kind,side) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
@@ -1784,12 +1968,7 @@ impl Core {
             }
         }
         tx.commit()?;
-        let (bytes, entries) = usage
-            .values()
-            .fold((0, 0), |(b, e), (ub, ue)| (b + ub, e + ue));
-        *self.usage.lock().unwrap() = usage;
-        self.bytes.store(bytes, Ordering::Relaxed);
-        self.entries.store(entries, Ordering::Relaxed);
+        self.set_usage(usage);
         self.writes.fetch_add(stored, Ordering::Relaxed);
         for (pool, bytes) in alerts {
             self.check_alert(&pool, bytes);
@@ -1865,29 +2044,40 @@ impl Core {
         )?;
         Ok(Some((old, pool.to_string(), size.max(0) as u64)))
     }
-    /// Deletes the entries of these sources (removed images).
-    fn rekey_all(
-        &self,
-        connection: &mut Option<Connection>,
-        moves: &[(Vec<u8>, Vec<u8>)],
-    ) -> Result<()> {
+    /// Gives entries the key of their image's new state, and those of moved
+    /// images their new name and share.
+    fn rekey_all(&self, connection: &mut Option<Connection>, moves: &[Rekey]) -> Result<()> {
         let c = self.writer(connection)?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (old, new) in moves {
-            tx.execute(
+        let mut moved = Vec::new();
+        for m in moves {
+            let done = tx.execute(
                 "UPDATE OR IGNORE thumbnails SET key=?2 WHERE key=?1",
-                params![old, new],
-            )?;
+                params![m.old, m.new],
+            )? > 0;
+            if let Some((source, share)) = m.place.as_ref().filter(|_| done) {
+                tx.execute(
+                    "UPDATE thumbnails SET source=?2 WHERE key=?1",
+                    params![m.new, source],
+                )?;
+                moved.extend(Self::claim_one(&tx, &m.new, share)?);
+            }
         }
         tx.commit()?;
-        let mut claimed = self.claimed.lock().unwrap();
-        for (old, new) in moves {
-            if claimed.remove(old) {
-                claimed.insert(new.clone());
+        {
+            let mut claimed = self.claimed.lock().unwrap();
+            for m in moves {
+                if claimed.remove(&m.old) {
+                    claimed.insert(m.new.clone());
+                }
             }
+        }
+        for (old, share, size) in moved {
+            self.moved(old, &share, size);
         }
         Ok(())
     }
+    /// Deletes the entries of these sources (removed images).
     fn forget_all(
         &self,
         connection: &mut Option<Connection>,
@@ -1915,16 +2105,12 @@ impl Core {
             entry.1 = entry.1.saturating_sub(entries.max(0) as u64);
         }
         tx.commit()?;
-        let (bytes, entries) = usage
-            .values()
-            .fold((0, 0), |(b, e), (ub, ue)| (b + ub, e + ue));
-        *self.usage.lock().unwrap() = usage;
-        self.bytes.store(bytes, Ordering::Relaxed);
-        self.entries.store(entries, Ordering::Relaxed);
+        self.set_usage(usage);
         Ok(())
     }
     /// Usage and alerts after an entry moved into `pool`.
     fn moved(&self, old: String, pool: &str, size: u64) {
+        self.refusing.lock().unwrap().remove(&old);
         let bytes = {
             let mut usage = self.usage.lock().unwrap();
             let from = usage.entry(old).or_default();
@@ -1942,6 +2128,9 @@ impl Core {
             .iter()
             .find(|p| p.name == pool)
             .cloned();
+        if pool.is_empty() && bytes > self.budget.load(Ordering::Relaxed) as u64 {
+            self.needs_prune.store(true, Ordering::Relaxed);
+        }
         if let Some(share) = share {
             if share.remove_oldest && bytes > share.budget as u64 {
                 self.needs_prune.store(true, Ordering::Relaxed);
@@ -1994,14 +2183,14 @@ impl Core {
                     let c = Connection::open(&path)?;
                     c.busy_timeout(Duration::from_millis(100))?;
                     c.execute("DELETE FROM thumbnails", [])?;
+                    c.pragma_update(None, "application_id", new_id())?;
                     let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
                     Ok(())
                 })();
                 match cleared {
                     Ok(()) => {
-                        self.bytes.store(0, Ordering::Relaxed);
-                        self.entries.store(0, Ordering::Relaxed);
-                        self.usage.lock().unwrap().clear();
+                        self.set_usage(HashMap::new());
+                        self.refusing.lock().unwrap().clear();
                         return Ok(());
                     }
                     Err(rusqlite::Error::SqliteFailure(e, _))
@@ -2021,11 +2210,24 @@ impl Core {
                 }
             }
         }
-        self.bytes.store(0, Ordering::Relaxed);
-        self.entries.store(0, Ordering::Relaxed);
-        self.usage.lock().unwrap().clear();
+        self.set_usage(HashMap::new());
+        self.refusing.lock().unwrap().clear();
         Ok(())
     }
+}
+/// A new cache file's number: any but 0.
+fn new_id() -> i32 {
+    let mut hash = Sha256::new();
+    hash.update(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    hash.update(std::process::id().to_le_bytes());
+    let bytes = hash.finalize();
+    i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) | 1
 }
 /// The cache file is damaged (not a database, or a broken one).
 fn damaged(error: &anyhow::Error) -> bool {
@@ -2616,6 +2818,160 @@ mod tests {
             assert!(cache.contains(&cache.token(path, Kind::Thumbnail).unwrap()));
         }
     }
+    /// A watched folder and a cache with a share of `mb` for it.
+    fn watched_cache(dir: &Path, mb: usize) -> (PathBuf, ThumbnailCache) {
+        let watched = dir.join("watched");
+        fs::create_dir_all(&watched).unwrap();
+        let cache = ThumbnailCache::new(Some(dir.join("thumbnails")), 64);
+        cache.set_pools(vec![Pool::new(&watched, true, mb, false)]);
+        (watched, cache)
+    }
+    fn stored(cache: &ThumbnailCache, path: &Path) -> bool {
+        cache.contains(&cache.token(path, Kind::Thumbnail).unwrap())
+    }
+    fn put(cache: &ThumbnailCache, path: &Path) {
+        let token = cache.token(path, Kind::Thumbnail).unwrap();
+        cache.store(token, &pixels(), [80, 120]);
+        cache.flush();
+    }
+    #[test]
+    fn a_moved_images_thumbnail_goes_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (watched, cache) = watched_cache(dir.path(), 64);
+        let a = source(dir.path(), "a");
+        put(&cache, &a);
+        assert_eq!(cache.pool_usage(&watched).1, 0);
+        let b = watched.join("b.png");
+        fs::copy(&a, &b).unwrap();
+        cache.follow_move(&a, &b);
+        fs::remove_file(&a).unwrap();
+        // The watcher tells that the image left its folder.
+        cache.forget(&a);
+        cache.flush();
+        assert!(stored(&cache, &b));
+        // In the new folder's share, and known by its new name.
+        assert_eq!(cache.pool_usage(&watched).1, 1);
+        assert_eq!(cache.general_usage().1, 0);
+        fs::remove_file(&b).unwrap();
+        cache.forget(&b);
+        cache.flush();
+        assert_eq!(cache.stats().entries, 0);
+    }
+    #[test]
+    fn an_emptied_cache_has_another_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64);
+        assert_eq!(cache.id(), Some(0));
+        let a = source(dir.path(), "a");
+        put(&cache, &a);
+        let first = cache.id().unwrap();
+        assert_ne!(first, 0);
+        put(&cache, &a);
+        assert_eq!(cache.id(), Some(first));
+        cache.clear().unwrap();
+        let second = cache.id().unwrap();
+        assert!(second != 0 && second != first);
+    }
+    #[test]
+    fn a_full_share_takes_new_entries_once_something_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (watched, cache) = watched_cache(dir.path(), 64);
+        let w: Vec<PathBuf> = (0..4).map(|i| source(&watched, &format!("w{i}"))).collect();
+        put(&cache, &w[0]);
+        let size = cache.stats().bytes as usize;
+        let mut pool = Pool::new(&watched, true, 64, false);
+        pool.budget = size * 2 + size / 2;
+        cache.set_pools(vec![pool]);
+        put(&cache, &w[1]);
+        put(&cache, &w[2]);
+        assert_eq!((cache.refused(), cache.lost()), (1, 0));
+        assert!(!cache.has_room_for(&w[2]) && !cache.has_room_again(&watched));
+        // An image edited: its new thumbnail takes the earlier one's place.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&w[0], b"edited source pixels").unwrap();
+        assert!(cache.has_room_for_token(&cache.token(&w[0], Kind::Thumbnail).unwrap()));
+        put(&cache, &w[0]);
+        assert!(stored(&cache, &w[0]));
+        // One removed: there is room again.
+        fs::remove_file(&w[1]).unwrap();
+        cache.forget(&w[1]);
+        cache.flush();
+        assert!(cache.has_room_for(&w[2]) && cache.has_room_again(&watched));
+        put(&cache, &w[2]);
+        assert!(stored(&cache, &w[2]));
+    }
+    #[test]
+    fn pixels_of_the_earlier_colour_setting_replace_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbnailCache::new(Some(dir.path().join("thumbnails")), 64);
+        let a = source(dir.path(), "a");
+        cache.set_colour_managed(false);
+        let old = cache.token(&a, Kind::Thumbnail).unwrap();
+        assert!(!old.colour());
+        // The setting changes while the image is being decoded.
+        cache.set_colour_managed(true);
+        put(&cache, &a);
+        cache.store(old, &pixels(), [80, 120]);
+        cache.flush();
+        assert!(stored(&cache, &a), "the current entry stays");
+        assert_eq!(cache.stats().entries, 1);
+        assert!(cache.token_for(&a, Kind::Thumbnail, false).is_none());
+        assert!(cache.token_for(&a, Kind::Thumbnail, true).is_some());
+    }
+    #[test]
+    fn entries_of_a_cache_not_in_use_follow_a_keyword_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbnailCache::new(Some(dir.path().join("proxies")), 64);
+        let a = source(dir.path(), "a");
+        put(&cache, &a);
+        cache.configure(0);
+        let before = cache.before_rewrite(&a);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&a, b"the same pixels, other keywords").unwrap();
+        cache.after_rewrite(before);
+        cache.flush();
+        cache.configure(64);
+        assert!(stored(&cache, &a));
+    }
+    #[test]
+    fn a_folder_that_is_away_keeps_its_thumbnails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (watched, cache) = watched_cache(dir.path(), 64);
+        let a = source(&watched, "a");
+        put(&cache, &a);
+        // The drive goes away; an empty folder is left where it was.
+        let away = dir.path().join("away");
+        fs::rename(&watched, &away).unwrap();
+        cache.sweep(&watched, true);
+        fs::create_dir(&watched).unwrap();
+        cache.sweep(&watched, true);
+        cache.flush();
+        assert_eq!(cache.pool_usage(&watched).1, 1);
+        fs::remove_dir(&watched).unwrap();
+        fs::rename(&away, &watched).unwrap();
+        cache.sweep(&watched, true);
+        cache.flush();
+        assert!(stored(&cache, &a));
+    }
+    #[test]
+    fn a_closed_cache_leaves_an_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("thumbnails");
+        let cache = ThumbnailCache::new(Some(root.clone()), 64);
+        let log = || fs::metadata(root.join("cache-v1.sqlite3-wal")).map_or(0, |m| m.len());
+        put(&cache, &source(dir.path(), "a"));
+        put(&cache, &source(dir.path(), "b"));
+        assert!(log() > 0, "in use");
+        cache.seal();
+        cache.wait_idle(Duration::from_secs(5)).unwrap();
+        assert_eq!(log(), 0);
+        // Anything given to it now is known not to be stored.
+        let token = cache
+            .token(&source(dir.path(), "c"), Kind::Thumbnail)
+            .unwrap();
+        cache.store(token, &pixels(), [80, 120]);
+        assert_eq!(cache.lost(), 1);
+    }
     #[test]
     fn a_damaged_cache_file_is_started_anew() {
         let dir = tempfile::tempdir().unwrap();
@@ -2707,7 +3063,9 @@ mod tests {
         cache.forget(&b);
         cache.flush();
         assert_eq!(cache.pool_usage(&watched).1, 2);
-        // `a` removed while nothing watched: found by a sweep.
+        // `a` removed while nothing watched: found by a sweep (of a folder
+        // that has something: an empty one may be a drive's mount point).
+        fs::write(watched.join("notes.txt"), b"x").unwrap();
         fs::remove_file(&a).unwrap();
         cache.sweep(&watched, false);
         cache.flush();

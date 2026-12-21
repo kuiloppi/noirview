@@ -897,7 +897,7 @@ fn run_roots(
             flush(&mut index, &folder, recursive, &mut writes, send);
             // The pass is over: the gathered rows go to disk in one write,
             // then this pass's identities (their file state is now current).
-            if let Some(Err(e)) = index.as_ref().map(KeywordIndex::finish) {
+            if let Some(Err(e)) = index.as_ref().map(|index| finish(index, current)) {
                 send(Update::Warning(format!(
                     "Keyword index could not be saved: {e:#}"
                 )));
@@ -1150,6 +1150,22 @@ fn index_one(
         _ => None,
     }
 }
+/// Stores what the pass read; while another process holds the index, tried
+/// for a while (and as long as the folder stays open).
+fn finish(index: &KeywordIndex, current: &impl Fn() -> bool) -> anyhow::Result<()> {
+    let mut tries = 0;
+    loop {
+        match index.finish() {
+            Err(e) if tries < FINISH_TRIES && crate::catalog::is_busy(&e) && current() => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            done => return done,
+        }
+    }
+}
+/// Tries of storing a finished pass, each up to 2.5 s apart.
+const FINISH_TRIES: u32 = 12;
 fn flush(
     index: &mut Option<KeywordIndex>,
     folder: &Path,
@@ -1161,11 +1177,17 @@ fn flush(
         return;
     }
     if let Some(db) = index {
-        if let Err(e) = db.store(folder, recursive, writes) {
-            send(Update::Warning(format!(
-                "Keyword index could not be saved: {e:#}"
-            )));
-            *index = None;
+        match db.store(folder, recursive, writes) {
+            // Held by another NoirView process: the rows wait in the index
+            // for the next group, or the end of the pass.
+            Err(e) if crate::catalog::is_busy(&e) => {}
+            Err(e) => {
+                send(Update::Warning(format!(
+                    "Keyword index could not be saved: {e:#}"
+                )));
+                *index = None;
+            }
+            Ok(()) => {}
         }
     }
     writes.clear();
@@ -2255,6 +2277,52 @@ mod tests {
                 after.cached
             );
         });
+    }
+    #[test]
+    fn keywords_read_while_another_process_holds_the_index_are_stored_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.sqlite3");
+        let mut index = Some(KeywordIndex::open(&db).unwrap());
+        let folder = dir.path().join("images");
+        let row = |i: usize| {
+            let path = folder.join(format!("{i}.png"));
+            let stamp = Fingerprint::capture(dir.path()).unwrap();
+            (
+                keyword_index::key(&path),
+                CachedKeywords {
+                    stamp,
+                    tags: BTreeSet::from(["k".to_owned()]).into(),
+                },
+            )
+        };
+        let mut rows: Vec<_> = (0..crate::catalog::Pending::ROWS).map(row).collect();
+        let (held, hold) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let other = {
+            let path = KeywordIndex::catalog_path(&db);
+            std::thread::spawn(move || {
+                let c = rusqlite::Connection::open(path).unwrap();
+                c.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                held.send(()).unwrap();
+                let _ = released.recv();
+                c.execute_batch("COMMIT;").unwrap();
+            })
+        };
+        hold.recv().unwrap();
+        let warnings = Mutex::new(0);
+        flush(&mut index, &folder, true, &mut rows, &|_| {
+            *warnings.lock().unwrap() += 1;
+            true
+        });
+        let index = index.expect("the index stays in use");
+        assert_eq!(*warnings.lock().unwrap(), 0);
+        release.send(()).unwrap();
+        other.join().unwrap();
+        finish(&index, &|| true).unwrap();
+        assert_eq!(
+            index.load(&folder, true).unwrap().len(),
+            crate::catalog::Pending::ROWS
+        );
     }
     #[test]
     fn rows_the_folder_watcher_stored_for_a_files_present_state_are_used_not_read() {

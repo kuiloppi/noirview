@@ -9,6 +9,8 @@ use xmltree::{Element, XMLNode};
 const XMP_KEY: &str = "XML:com.adobe.xmp";
 const JPEG_XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// The longest keyword a JPEG image takes (IPTC's limit), in UTF-8 bytes.
+pub const JPEG_TAG_BYTES: usize = 64;
 pub fn sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".xmp");
@@ -40,7 +42,8 @@ fn merge_xmp(old: Option<&[u8]>, tags: &BTreeSet<String>) -> Result<Vec<u8>> {
         NsReader, Writer,
     };
     let base=b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'/></rdf:RDF></x:xmpmeta>";
-    let input = old.unwrap_or(base);
+    // An empty keyword file has nothing to keep.
+    let input = old.filter(|o| !o.trim_ascii().is_empty()).unwrap_or(base);
     Element::parse(input).context("Existing XMP is malformed; no changes were made")?;
     let mut reader = NsReader::from_reader(input);
     let mut writer = Writer::new(Vec::new());

@@ -207,7 +207,8 @@ fn edit_iim(old: &[u8], tags: &BTreeSet<String>) -> Result<Vec<u8>> {
     keywords(&items)?;
     let utf8 = utf8_declared(&items)?;
     ensure!(
-        tags.iter().all(|s| s.len() <= 64),
+        tags.iter()
+            .all(|s| s.len() <= crate::metadata::JPEG_TAG_BYTES),
         "IPTC keywords must fit 64 UTF-8 bytes each; original preserved"
     );
     let needs_utf8 = tags.iter().any(|s| !s.is_ascii());

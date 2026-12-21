@@ -10,8 +10,12 @@ use std::{
 };
 /// Shared with a move under way: pause and stop (between two images), and
 /// how far it is.
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct MoveControl {
+    /// Told of each image once it is at its destination and before it leaves
+    /// its folder (both files are there and the same).
+    #[allow(clippy::type_complexity)]
+    pub copied: Option<Box<dyn Fn(&Path, &Path) + Send + Sync>>,
     pub paused: AtomicBool,
     pub stop: AtomicBool,
     /// Images moved or skipped so far, of `total` (going on over several
@@ -353,16 +357,47 @@ pub fn move_batch_with(
             }
             let source_side = crate::metadata::sidecar(&i.source);
             let target_side = crate::metadata::sidecar(&i.target);
-            if source_side.exists() {
-                safe_copy(&source_side, &target_side, verify)
-                    .context("Image copied; source retained because sidecar copy failed")?;
+            let has_side = source_side.exists();
+            if has_side {
+                if let Err(e) = safe_copy(&source_side, &target_side, verify) {
+                    // Both are where they were: no second copy is left.
+                    let _ = fs::remove_file(&i.target);
+                    return Err(e.context(format!(
+                        "The keyword file (.xmp) could not be copied, so the image was not moved: {}",
+                        i.source.display()
+                    )));
+                }
             }
-            fs::remove_file(&i.source)
-                .context("Destination verified, but source removal failed; recover the move")?;
-            if source_side.exists() {
-                fs::remove_file(source_side)?;
+            if let Some(copied) = &control.copied {
+                copied(&i.source, &i.target);
             }
+            if let Err(e) = fs::remove_file(&i.source) {
+                if i.source.exists() {
+                    // Not moved (open in another program): no second copy
+                    // is left at the destination.
+                    if let Some(copied) = &control.copied {
+                        copied(&i.target, &i.source);
+                    }
+                    let _ = fs::remove_file(&i.target);
+                    if has_side {
+                        let _ = fs::remove_file(&target_side);
+                    }
+                }
+                return Err(anyhow::Error::new(e).context(format!(
+                    "The image could not be removed from its folder, so it was not moved (is it open in another program?): {}",
+                    i.source.display()
+                )));
+            }
+            // Moved from here on, whatever happens to the keyword file.
             report.moved.push((i.source.clone(), i.target.clone()));
+            if has_side {
+                fs::remove_file(&source_side).with_context(|| {
+                    format!(
+                        "The image was moved, but its keyword file (.xmp) could not be removed from {}",
+                        source_side.display()
+                    )
+                })?;
+            }
             items[idx].done = true;
             if verify {
                 crate::storage::atomic_write(
@@ -417,79 +452,104 @@ fn folder_lock(folder: &Path) -> Result<FolderLock> {
         path,
     })
 }
-pub fn recover(folder: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let _lock = folder_lock(folder)?;
+///
+/// Returns the images now at the destination, also those that got there
+/// before the move was cut short (nothing has told of them), and what could
+/// not be recovered: one interrupted move does not hold back the others.
+pub fn recover(folder: &Path) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
     let mut moved = vec![];
+    let mut errors = vec![];
+    let mut all = || -> Result<()> {
+        let _lock = folder_lock(folder)?;
+        for journal in journals(folder)? {
+            if let Err(e) = recover_journal(&journal, &mut moved) {
+                errors.push(format!("{e:#}"));
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = all() {
+        errors.push(format!("{}: {e:#}", folder.display()));
+    }
+    (moved, errors)
+}
+/// The journals of interrupted moves in a destination folder.
+pub fn journals(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = vec![];
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
-        if !path
+        if path
             .file_name()
             .and_then(|n| n.to_str())
-            .map(|n| n.starts_with(".noirview-move-") && n.ends_with(".json"))
-            .unwrap_or(false)
+            .is_some_and(|n| n.starts_with(".noirview-move-") && n.ends_with(".json"))
         {
+            found.push(path);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+fn recover_journal(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let journal: Journal = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(journal.version == 1, "Unknown move journal version");
+    for i in &journal.items {
+        if i.done {
+            // Moved before the interruption (one left out by Skip still has
+            // its source).
+            if !i.source.exists() && i.target.exists() {
+                moved.push((i.source.clone(), i.target.clone()));
+            }
             continue;
         }
-        let mut journal: Journal = serde_json::from_slice(&fs::read(&path)?)?;
-        ensure!(journal.version == 1, "Unknown move journal version");
-        for i in &mut journal.items {
-            if i.done {
-                continue;
-            }
-            if !i.source.exists() {
-                ensure!(
-                    i.target.exists(),
-                    "Both source and target missing: {}",
-                    i.source.display()
-                );
-                let source_side = crate::metadata::sidecar(&i.source);
-                let target_side = crate::metadata::sidecar(&i.target);
-                if source_side.exists() {
-                    if target_side.exists() {
-                        ensure!(
-                            hash(&source_side)? == hash(&target_side)?,
-                            "Recovery sidecar mismatch; files preserved"
-                        );
-                    } else {
-                        safe_copy(&source_side, &target_side, true)?;
-                    }
-                    fs::remove_file(source_side)?;
-                }
-                i.done = true;
-                moved.push((i.source.clone(), i.target.clone()));
-                continue;
-            }
-            if i.target.exists() {
-                ensure!(
-                    hash(&i.source)? == hash(&i.target)?,
-                    "Recovery found different contents; files preserved: {}",
-                    i.source.display()
-                );
-            } else {
-                safe_copy(&i.source, &i.target, true)?;
-            }
-            let side = crate::metadata::sidecar(&i.source);
-            let target_side = crate::metadata::sidecar(&i.target);
-            if side.exists() {
+        let source_side = crate::metadata::sidecar(&i.source);
+        let target_side = crate::metadata::sidecar(&i.target);
+        if !i.source.exists() {
+            ensure!(
+                i.target.exists(),
+                "Both source and target missing: {}",
+                i.source.display()
+            );
+            if source_side.exists() {
                 if target_side.exists() {
                     ensure!(
-                        hash(&side)? == hash(&target_side)?,
-                        "Sidecar contents differ"
+                        hash(&source_side)? == hash(&target_side)?,
+                        "Recovery sidecar mismatch; files preserved"
                     );
                 } else {
-                    safe_copy(&side, &target_side, true)?;
+                    safe_copy(&source_side, &target_side, true)?;
                 }
+                fs::remove_file(source_side)?;
             }
-            fs::remove_file(&i.source)?;
-            if side.exists() {
-                fs::remove_file(side)?;
-            }
-            i.done = true;
             moved.push((i.source.clone(), i.target.clone()));
+            continue;
         }
-        fs::remove_file(path)?;
+        if i.target.exists() {
+            ensure!(
+                hash(&i.source)? == hash(&i.target)?,
+                "Recovery found different contents; files preserved: {}",
+                i.source.display()
+            );
+        } else {
+            safe_copy(&i.source, &i.target, true)?;
+        }
+        if source_side.exists() {
+            if target_side.exists() {
+                ensure!(
+                    hash(&source_side)? == hash(&target_side)?,
+                    "Sidecar contents differ"
+                );
+            } else {
+                safe_copy(&source_side, &target_side, true)?;
+            }
+        }
+        fs::remove_file(&i.source)?;
+        moved.push((i.source.clone(), i.target.clone()));
+        if source_side.exists() {
+            fs::remove_file(source_side)?;
+        }
     }
-    Ok(moved)
+    fs::remove_file(path)?;
+    Ok(())
 }
 pub fn recycle(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     let mut done = vec![];
@@ -648,7 +708,12 @@ fn restore_through_trash(paths: &[PathBuf], since: i64) -> (Vec<PathBuf>, Vec<St
         let mut done = vec![];
         let mut errors = vec![];
         for p in paths {
-            let wanted = [p.clone(), crate::metadata::sidecar(p)];
+            // A keyword file already there (saved meanwhile) stays.
+            let side = crate::metadata::sidecar(p);
+            let mut wanted = vec![p.clone()];
+            if !side.exists() {
+                wanted.push(side);
+            }
             let picked = newest_trashed(&items, &wanted, since);
             if !picked.iter().any(|i| same_path(&i.original_path(), p)) {
                 errors.push(format!("{}: not in the Recycle Bin", p.display()));
@@ -942,7 +1007,8 @@ mod tests {
             serde_json::to_vec(&journal).unwrap(),
         )
         .unwrap();
-        assert_eq!(recover(d.path()).unwrap().len(), 1);
+        let (moved, errors) = recover(d.path());
+        assert_eq!((moved.len(), errors.len()), (1, 0));
         assert!(!a.exists());
         assert_eq!(fs::read(crate::metadata::sidecar(&b)).unwrap(), b"tags");
     }
@@ -983,12 +1049,101 @@ mod tests {
         );
     }
     #[test]
+    fn recovery_tells_of_images_moved_before_the_interruption() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n);
+        let item = |n: &str, done: bool| MoveItem {
+            source: p(&format!("from-{n}.bmp")),
+            target: p(&format!("to-{n}.bmp")),
+            done,
+        };
+        // One moved, one left out (Skip), one not reached.
+        fs::write(p("to-moved.bmp"), b"1").unwrap();
+        fs::write(p("from-skipped.bmp"), b"2").unwrap();
+        fs::write(p("to-skipped.bmp"), b"other").unwrap();
+        fs::write(p("from-left.bmp"), b"3").unwrap();
+        let write = |name: &str, items: Vec<MoveItem>| {
+            let journal = Journal { version: 1, items };
+            fs::write(p(name), serde_json::to_vec(&journal).unwrap()).unwrap();
+        };
+        write(
+            ".noirview-move-2.json",
+            vec![
+                item("moved", true),
+                item("skipped", true),
+                item("left", false),
+            ],
+        );
+        // An earlier one that cannot be recovered does not hold it back.
+        write(".noirview-move-1.json", vec![item("missing", false)]);
+        let (moved, errors) = recover(d.path());
+        assert_eq!(
+            moved,
+            ["moved", "left"].map(|n| {
+                let i = item(n, true);
+                (i.source, i.target)
+            })
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(p("from-skipped.bmp").exists() && !p("from-left.bmp").exists());
+        assert_eq!(journals(d.path()).unwrap(), [p(".noirview-move-1.json")]);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_image_that_cannot_leave_its_folder_leaves_no_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let a = source.path().join("a.bmp");
+        let b = target.path().join("a.bmp");
+        fs::write(&a, b"image").unwrap();
+        fs::write(crate::metadata::sidecar(&a), b"tags").unwrap();
+        let mode = |m| fs::set_permissions(source.path(), fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        // Permissions do not hold the superuser back.
+        let refused = fs::File::create(source.path().join("probe")).is_err();
+        let told = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = told.clone();
+        let control = MoveControl {
+            copied: Some(Box::new(move |from, to| {
+                log.lock()
+                    .unwrap()
+                    .push((from.to_path_buf(), to.to_path_buf()));
+            })),
+            ..Default::default()
+        };
+        let report = if refused {
+            let item = MoveItem {
+                source: a.clone(),
+                target: b.clone(),
+                done: false,
+            };
+            Some(move_batch_with(
+                vec![item],
+                false,
+                Conflict::Cancel,
+                &control,
+            ))
+        } else {
+            None
+        };
+        mode(0o755);
+        let Some(report) = report else {
+            return;
+        };
+        assert!(report.moved.is_empty());
+        assert!(report.error.unwrap().contains("was not moved"));
+        assert!(a.exists() && !b.exists());
+        assert!(!crate::metadata::sidecar(&b).exists());
+        assert_eq!(*told.lock().unwrap(), [(a.clone(), b.clone()), (b, a)]);
+    }
+    #[test]
     fn active_move_lock_blocks_recovery_and_releases_after_drop() {
         let dir = tempfile::tempdir().unwrap();
         let lock = folder_lock(dir.path()).unwrap();
-        assert!(recover(dir.path()).is_err());
+        assert_eq!(recover(dir.path()).1.len(), 1);
         drop(lock);
-        assert!(recover(dir.path()).unwrap().is_empty());
+        assert_eq!(recover(dir.path()), (vec![], vec![]));
     }
     #[test]
     fn rename_never_reuses_a_number_from_another_extension() {
@@ -1049,6 +1204,30 @@ mod tests {
         assert_eq!(control.done.load(Ordering::SeqCst), 3);
     }
     #[test]
+    fn a_move_tells_of_each_image_while_both_files_are_there() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, dest) = (d.path().join("from"), d.path().join("dest"));
+        for dir in [&from, &dest] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(from.join("a.jpg"), b"a").unwrap();
+        let items = plan_with(&[from.join("a.jpg")], &dest, true, 3).unwrap();
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let list = told.clone();
+        let control = MoveControl {
+            copied: Some(Box::new(move |from, to| {
+                assert!(from.exists() && to.exists());
+                list.lock()
+                    .unwrap()
+                    .push((from.to_path_buf(), to.to_path_buf()));
+            })),
+            ..Default::default()
+        };
+        let report = move_batch_with(items, true, Conflict::Cancel, &control);
+        assert_eq!(report.moved.len(), 1);
+        assert_eq!(*told.lock().unwrap(), report.moved);
+    }
+    #[test]
     fn original_names_are_kept_and_collisions_get_a_number() {
         let d = tempfile::tempdir().unwrap();
         let (a, b, dest) = (
@@ -1101,7 +1280,7 @@ mod tests {
             serde_json::to_vec(&journal).unwrap(),
         )
         .unwrap();
-        recover(d.path()).unwrap();
+        assert!(recover(d.path()).1.is_empty());
         assert!(!crate::metadata::sidecar(&source).exists());
         assert_eq!(
             fs::read(crate::metadata::sidecar(&target)).unwrap(),

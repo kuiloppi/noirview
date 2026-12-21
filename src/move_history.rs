@@ -9,6 +9,9 @@ use std::{
 };
 
 pub const FILE: &str = "move-history.jsonl";
+/// The destination folders of moves not ended in order (one a line): where
+/// Recover interrupted moves looks for their journals.
+const UNDER_WAY: &str = "moves-under-way.txt";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,6 +82,43 @@ pub fn forget(dir: &Path, at: i64, back: &[PathBuf]) -> Result<()> {
     write(dir, &records)
 }
 
+/// The folders with a move that did not end in order.
+pub fn under_way(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(dir.join(UNDER_WAY))
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+/// A move to `folder` starts (`on`), or has ended with no journal left.
+pub fn set_under_way(dir: &Path, folder: &Path, on: bool) -> Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut folders = under_way(dir);
+    let known = folders.iter().any(|f| f == folder);
+    if known == on {
+        return Ok(());
+    }
+    if on {
+        folders.push(folder.to_path_buf());
+    } else {
+        folders.retain(|f| f != folder);
+    }
+    let path = dir.join(UNDER_WAY);
+    if folders.is_empty() {
+        std::fs::remove_file(path)?;
+        return Ok(());
+    }
+    let mut text = String::new();
+    for f in &folders {
+        text.push_str(&serde_json::to_string(f)?);
+        text.push('\n');
+    }
+    crate::storage::atomic_write(&path, text.as_bytes())?;
+    Ok(())
+}
+
 fn write(dir: &Path, records: &[Record]) -> Result<()> {
     let path = dir.join(FILE);
     let mut text = String::new();
@@ -120,6 +160,20 @@ fn trim(records: &mut Vec<Record>, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn folders_with_a_move_under_way_are_remembered_until_it_ends() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (Path::new("/photos/ä"), Path::new("/other"));
+        set_under_way(d.path(), a, true).unwrap();
+        set_under_way(d.path(), b, true).unwrap();
+        set_under_way(d.path(), a, true).unwrap();
+        assert_eq!(under_way(d.path()), [a, b]);
+        set_under_way(d.path(), a, false).unwrap();
+        assert_eq!(under_way(d.path()), [b]);
+        set_under_way(d.path(), b, false).unwrap();
+        assert!(under_way(d.path()).is_empty());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+    }
     fn record(at: i64, n: usize) -> Record {
         Record {
             at,

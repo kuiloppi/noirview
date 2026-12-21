@@ -14,9 +14,9 @@ use crate::{
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use source::{CatchUp, Change, ChangeSource, StateDb};
+use source::{root_fact, CatchUp, Change, ChangeSource, StateDb};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,8 +29,32 @@ use std::{
 /// A full listing of every folder at most this often (the folder-time check
 /// does not see a file edited in place).
 const DEEP_EVERY_SECS: u64 = 24 * 60 * 60;
+/// An interrupted full pass goes on at the next start for this long; then it
+/// begins again.
+const RESUME_SECS: u64 = 7 * 24 * 60 * 60;
 /// Keyword rows are written in batches.
 const BATCH: usize = 64;
+const fn wait_for_test(real: Duration, test_ms: u64) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(test_ms)
+    } else {
+        real
+    }
+}
+/// How often it is asked whether a watched folder is due for a full pass.
+const DUE_EVERY: Duration = wait_for_test(Duration::from_secs(5), 40);
+/// A watched folder that was away or could not be checked whole is looked at
+/// again after this long, and then after twice as long each time.
+const MISSED_RETRY: Duration = wait_for_test(Duration::from_secs(60), 200);
+const MISSED_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+/// Images left without room are tried again at most this often in a run.
+const SHORT_RETRY: Duration = wait_for_test(Duration::from_secs(10 * 60), 200);
+/// An image that could not be read is tried again after these (another
+/// program held it, a network share stumbled).
+const FAILED_RETRY: [Duration; 2] = [
+    wait_for_test(Duration::from_secs(60), 200),
+    wait_for_test(Duration::from_secs(10 * 60), 400),
+];
 
 /// One stretch of work, from the first queued image until the queue is empty
 /// (pauses included).
@@ -152,13 +176,71 @@ impl Status {
     }
 }
 
-/// Marks a folder checked once since cache shares (`Engine::run`).
-fn share_key(folder: &WatchedFolder) -> String {
-    format!(
-        "share:{}:{}",
-        if folder.subfolders { '+' } else { '-' },
-        folder.path.display()
-    )
+/// What a full pass prepares, and in which caches: a change of any of it
+/// (a cache emptied or put elsewhere, first views for more folders, another
+/// thumbnail size) makes a new full pass due.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Prepared {
+    thumbnails: i64,
+    first_views: i64,
+    rest: String,
+}
+impl Prepared {
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.splitn(3, ' ');
+        Some(Self {
+            thumbnails: parts.next()?.parse().ok()?,
+            first_views: parts.next()?.parse().ok()?,
+            rest: parts.next()?.into(),
+        })
+    }
+    fn text(&self) -> String {
+        format!("{} {} {}", self.thumbnails, self.first_views, self.rest)
+    }
+    /// Still what a pass prepared (a cache without a file then lost nothing
+    /// since).
+    fn goes_on_from(&self, start: &Self) -> bool {
+        let same = |now: i64, then: i64| now == then || then == 0;
+        self.rest == start.rest
+            && same(self.thumbnails, start.thumbnails)
+            && same(self.first_views, start.first_views)
+    }
+}
+/// A full pass of one watched folder going on.
+struct Pass {
+    /// Its number: the second it began.
+    id: u64,
+    prepared: Prepared,
+}
+/// How a watched folder is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    /// What changed since the last time.
+    Changes,
+    /// Every image, going on with an interrupted full pass.
+    Full,
+    /// Every image from the beginning.
+    FullAgain,
+}
+/// A watched folder that was away, or part of which could not be checked.
+struct Missed {
+    /// When it is looked at next (`None`: being checked now).
+    next: Option<Instant>,
+    wait: Duration,
+}
+/// An image to be read once more.
+struct Again {
+    due: Instant,
+    root: usize,
+    path: PathBuf,
+}
+/// What the caches made of the images given to them since last asked.
+#[derive(Clone, Copy, Debug, Default)]
+struct Kept {
+    /// Something could not be stored: it is to be made again.
+    lost: bool,
+    /// Thumbnails, first views had no room.
+    short: [bool; 2],
 }
 
 /// What the engine needs, independent of where it runs.
@@ -184,6 +266,8 @@ struct FolderWork {
     stamp: String,
     subdirs: Vec<PathBuf>,
     files: Option<VecDeque<PathBuf>>,
+    /// The full pass going on when its images were listed (0: none).
+    pass: u64,
 }
 
 pub struct Engine {
@@ -201,10 +285,28 @@ pub struct Engine {
     /// Source warnings shown in the status: those the source drops (the
     /// journal answers again) leave the status too.
     warned: Vec<String>,
-    /// Watched folders whose shares are swept once the queue is empty
-    /// (after a full check).
-    sweep_due: Vec<usize>,
+    /// Full passes going on; done once the queue is empty.
+    passes: HashMap<usize, Pass>,
+    /// Watched folders to look at again.
+    missed: HashMap<usize, Missed>,
+    /// Their warnings in the status.
+    away: HashMap<usize, String>,
+    /// When a folder's images left without room were last tried again.
+    short_tried: HashMap<usize, Instant>,
+    due_asked: Option<Instant>,
+    /// Images that could not be read: how often they were tried again, and
+    /// those to try once more.
+    failed: HashMap<PathBuf, usize>,
+    again: Vec<Again>,
+    /// The caches' counters when last asked (`kept`).
+    counters: [u64; 4],
+    /// Folders of images checked one by one since then.
+    loose: HashSet<(usize, PathBuf)>,
+    /// An image was gone when its turn came (deleted, or the drive is).
+    vanished: bool,
     folders: VecDeque<FolderWork>,
+    /// The folders in `folders` whose images are not listed yet.
+    waiting: HashSet<PathBuf>,
     writes: Vec<Vec<(Vec<u8>, CachedKeywords)>>,
     last_flush: Instant,
     /// Start of the current batch and the counters then.
@@ -254,8 +356,18 @@ impl Engine {
             queued: HashSet::new(),
             listed_current: HashSet::new(),
             warned: Vec::new(),
-            sweep_due: Vec::new(),
+            passes: HashMap::new(),
+            missed: HashMap::new(),
+            away: HashMap::new(),
+            short_tried: HashMap::new(),
+            due_asked: None,
+            failed: HashMap::new(),
+            again: Vec::new(),
+            counters: [0; 4],
+            loose: HashSet::new(),
+            vanished: false,
             folders: VecDeque::new(),
+            waiting: HashSet::new(),
             writes: vec![vec![]; roots],
             last_flush: Instant::now(),
             batch: None,
@@ -283,62 +395,346 @@ impl Engine {
         s.folders_waiting = self.folders.len() - usize::from(current.is_some());
         s.updated = source::now_secs();
     }
-    /// Catch up on every root (or one after lost notifications).
-    /// `daily`: the scheduled full check, skipped for folders the source
-    /// does not need it for.
-    fn catch_up(&mut self, only: Option<usize>, deep: bool) {
-        self.catch_up_with(only, deep, false);
+    /// What a full pass prepares now; `None` when a cache cannot be asked
+    /// (busy in another process).
+    fn prepared(&self) -> Option<Prepared> {
+        let s = &self.setup.settings;
+        Some(Prepared {
+            thumbnails: self.setup.cache.id()?,
+            first_views: self.setup.proxies.as_ref().map_or(Some(0), |p| p.id())?,
+            rest: self.prepared_rest(s),
+        })
     }
-    fn catch_up_with(&mut self, only: Option<usize>, deep: bool, daily: bool) {
-        self.update(|s| s.state = "checking".into());
-        let mut total = CatchUp {
-            deep,
-            ..Default::default()
+    fn prepared_rest(&self, s: &Settings) -> String {
+        let scope = match self.setup.proxies {
+            Some(_) => s.first_view_scope_key().to_string(),
+            None => "-".into(),
         };
-        let mut warnings = vec![];
-        for (i, folder) in self.setup.folders.clone().iter().enumerate() {
-            if only.is_some_and(|o| o != i) || self.stopping() {
+        format!("{scope} {} {}", s.colour_manage, s.thumbnail_side())
+    }
+    /// Whether every image of a watched folder is to be gone through: it was
+    /// not since what is prepared changed, not within a day (the source may
+    /// not need that), or images were left without room there is now.
+    fn full_due(&self, root: usize) -> bool {
+        let folder = &self.setup.folders[root];
+        let Some(now) = self.prepared() else {
+            return false;
+        };
+        if let Some(pass) = self.passes.get(&root) {
+            return !now.goes_on_from(&pass.prepared)
+                || (self.missed.contains_key(&root)
+                    && source::now_secs().saturating_sub(pass.id) >= DEEP_EVERY_SECS);
+        }
+        // Not there: looked at again by `look_again`.
+        if self.missed.contains_key(&root) {
+            return false;
+        }
+        if self.state.pass(folder).is_some() {
+            return true;
+        }
+        let done = self.state.fact(&root_fact("full", folder)).and_then(|v| {
+            let (at, prepared) = v.split_once('|')?;
+            Some((at.parse::<u64>().ok()?, Prepared::parse(prepared)?))
+        });
+        let Some((at, prepared)) = done else {
+            return true;
+        };
+        !now.goes_on_from(&prepared)
+            || (source::now_secs().saturating_sub(at) >= DEEP_EVERY_SECS
+                && self.source.daily_deep(folder, &self.state))
+            || (self
+                .short_tried
+                .get(&root)
+                .is_none_or(|at| at.elapsed() >= SHORT_RETRY)
+                && self.room_again(folder))
+    }
+    /// Images of a watched folder were left without room in a cache
+    /// (`set_short`), and it has some again.
+    fn room_again(&self, folder: &WatchedFolder) -> bool {
+        self.state
+            .fact(&root_fact("short", folder))
+            .is_some_and(|short| {
+                (short.contains('t') && self.setup.cache.has_room_again(&folder.path))
+                    || (short.contains('f')
+                        && self
+                            .setup
+                            .proxies
+                            .as_ref()
+                            .is_some_and(|p| p.has_room_again(&folder.path)))
+            })
+    }
+    /// A full pass of a watched folder begins, or goes on.
+    fn begin_pass(&mut self, root: usize, again: bool) {
+        let folder = self.setup.folders[root].clone();
+        let prepared = self.prepared().unwrap_or_else(|| Prepared {
+            thumbnails: 0,
+            first_views: 0,
+            rest: self.prepared_rest(&self.setup.settings),
+        });
+        let name = root_fact("pass", &folder);
+        let before = self.state.fact(&name).and_then(|v| {
+            let (id, prepared) = v.split_once('|')?;
+            Some((id.parse::<u64>().ok()?, Prepared::parse(prepared)?))
+        });
+        let now = source::now_secs();
+        let (id, prepared) = match before {
+            Some((id, start))
+                if !again
+                    && prepared.goes_on_from(&start)
+                    && now.saturating_sub(id) < RESUME_SECS =>
+            {
+                (id, start)
+            }
+            // The number tells passes apart (also from the last one done).
+            before => {
+                let done = self
+                    .state
+                    .fact(&root_fact("full", &folder))
+                    .and_then(|v| v.split('|').next()?.parse::<u64>().ok());
+                let last = before.map(|(id, _)| id).max(done);
+                let _ = self.state.remove_fact(&root_fact("short", &folder));
+                (now.max(last.map_or(0, |id| id + 1)), prepared)
+            }
+        };
+        let _ = self
+            .state
+            .set_fact(&name, &format!("{id}|{}", prepared.text()));
+        self.short_tried.insert(root, Instant::now());
+        self.passes.insert(root, Pass { id, prepared });
+    }
+    /// The queue is empty: the full passes that went through every image are
+    /// done, and what the folder's shares still hold for a missing image, or
+    /// without an image, goes.
+    fn end_passes(&mut self) {
+        let done: Vec<usize> = self
+            .passes
+            .keys()
+            .filter(|root| !self.missed.contains_key(root))
+            .copied()
+            .collect();
+        if done.is_empty() {
+            return;
+        }
+        let Some(now) = self.prepared() else {
+            return; // Asked again on the next turn.
+        };
+        for root in done {
+            let pass = self.passes.remove(&root).unwrap();
+            let folder = self.setup.folders[root].clone();
+            if !now.goes_on_from(&pass.prepared) {
+                continue; // Changed meanwhile: due again.
+            }
+            let _ = self.state.set_fact(
+                &root_fact("full", &folder),
+                &format!("{}|{}", pass.id, now.text()),
+            );
+            let _ = self.state.remove_fact(&root_fact("pass", &folder));
+            self.setup.cache.sweep(&folder.path, true);
+            if let Some(proxies) = &self.setup.proxies {
+                proxies.sweep(&folder.path, true);
+            }
+        }
+    }
+    /// A watched folder could not be checked whole: looked at again later,
+    /// or at the next start.
+    fn miss(&mut self, root: usize) {
+        self.source.missed(root, &self.state);
+        let missed = self.missed.entry(root).or_insert(Missed {
+            next: None,
+            wait: MISSED_RETRY,
+        });
+        if missed.next.is_none() {
+            missed.next = Some(Instant::now() + missed.wait);
+            missed.wait = (missed.wait * 2).min(MISSED_RETRY_MAX);
+        }
+    }
+    /// Watched folders missed before, now due.
+    fn look_again(&mut self) {
+        let due: Vec<usize> = self
+            .missed
+            .iter()
+            .filter(|(_, m)| m.next.is_some_and(|at| Instant::now() >= at))
+            .map(|(root, _)| *root)
+            .collect();
+        for root in due {
+            let folder = self.setup.folders[root].clone();
+            let asked = Instant::now();
+            let there = source::folder_stamp(&folder.path).is_some();
+            let missed = self.missed.get_mut(&root).unwrap();
+            if !there {
+                // Away: asking again costs little (but an unreachable
+                // network share may take long to say so).
+                missed.wait = MISSED_RETRY;
+                missed.next = Some(Instant::now() + MISSED_RETRY.max(asked.elapsed() * 10));
                 continue;
             }
+            missed.next = None;
+            // Its notifications ended when it went away.
+            self.source.rewatch(root);
+            let check = if self.passes.contains_key(&root)
+                || self.state.pass(&folder).is_some()
+                || self.state.fact(&root_fact("full", &folder)).is_none()
+            {
+                Check::Full
+            } else {
+                Check::Changes
+            };
+            self.check(&[(root, check)]);
+        }
+    }
+    /// The caches have written what was made: whether all of it was stored.
+    fn kept(&mut self) -> Kept {
+        let limit = Duration::from_secs(if self.stopping() { 5 } else { 30 });
+        let mut waited = self.setup.cache.wait_idle(limit).is_ok();
+        if let Some(proxies) = &self.setup.proxies {
+            waited &= proxies.wait_idle(limit).is_ok();
+        }
+        let views = self.setup.proxies.as_ref();
+        let now = [
+            self.setup.cache.lost(),
+            self.setup.cache.refused(),
+            views.map_or(0, |p| p.lost()),
+            views.map_or(0, |p| p.refused()),
+        ];
+        let new: Vec<u64> = now
+            .iter()
+            .zip(self.counters)
+            .map(|(now, then)| now.saturating_sub(then))
+            .collect();
+        self.counters = now;
+        if new.iter().any(|n| *n > 0) {
+            // Made but not stored: not counted as made.
+            self.update(|s| {
+                s.thumbnails = s.thumbnails.saturating_sub(new[0] + new[1]);
+                s.first_views = s.first_views.saturating_sub(new[2] + new[3]);
+            });
+        }
+        Kept {
+            lost: !waited || new[0] + new[2] > 0,
+            short: [new[1] > 0, new[3] > 0],
+        }
+    }
+    /// Images of a watched folder were left without a thumbnail, a first
+    /// view for want of room: gone through again once there is some.
+    fn set_short(&self, root: usize, [thumbnails, first_views]: [bool; 2]) {
+        let name = root_fact("short", &self.setup.folders[root]);
+        let before = self.state.fact(&name).unwrap_or_default();
+        let mut now = before.clone();
+        for (short, mark) in [(thumbnails, 't'), (first_views, 'f')] {
+            if short && !now.contains(mark) {
+                now.push(mark);
+            }
+        }
+        if now != before {
+            let _ = self.state.set_fact(&name, &now);
+        }
+    }
+    /// Images checked one by one (live changes): their folder is checked
+    /// again if what was made of them could not be stored.
+    fn settle_loose(&mut self) {
+        if self.loose.is_empty() {
+            return;
+        }
+        let kept = self.kept();
+        for (root, dir) in std::mem::take(&mut self.loose) {
+            self.set_short(root, kept.short);
+            if kept.lost {
+                let _ = self.state.forget_folder(&self.setup.folders[root], &dir);
+                self.miss(root);
+            }
+        }
+    }
+    /// An image was checked: one that could not be read is tried again
+    /// later (counted once).
+    fn note_result(&mut self, root: usize, path: &Path, failed: bool) {
+        if !failed {
+            if self.failed.remove(path).is_some() {
+                self.update(|s| s.failed = s.failed.saturating_sub(1));
+            }
+            return;
+        }
+        let first = !self.failed.contains_key(path);
+        let tried = self.failed.entry(path.to_path_buf()).or_insert(0);
+        if let Some(wait) = FAILED_RETRY.get(*tried) {
+            *tried += 1;
+            self.again.push(Again {
+                due: Instant::now() + *wait,
+                root,
+                path: path.to_path_buf(),
+            });
+        }
+        if first {
+            self.update(|s| s.failed += 1);
+        }
+    }
+    /// Images that could not be read, now due.
+    fn try_again(&mut self) {
+        let now = Instant::now();
+        let mut i = 0;
+        while i < self.again.len() {
+            if self.again[i].due > now {
+                i += 1;
+                continue;
+            }
+            let again = self.again.swap_remove(i);
+            if self.queued.insert(again.path.clone()) {
+                self.live.push_back((again.root, again.path));
+            }
+        }
+    }
+    /// Finds what is to be done in the watched folders given.
+    fn check(&mut self, roots: &[(usize, Check)]) {
+        self.update(|s| s.state = "checking".into());
+        let mut total = CatchUp {
+            deep: roots.iter().any(|(_, check)| *check != Check::Changes),
+            ..Default::default()
+        };
+        for &(i, check) in roots {
+            if self.stopping() {
+                break;
+            }
+            let folder = self.setup.folders[i].clone();
+            let deep = check != Check::Changes;
+            if deep {
+                self.begin_pass(i, check == Check::FullAgain);
+            }
             let mut out = vec![];
-            let deep = deep && (!daily || self.source.daily_deep(folder, &self.state));
-            match self.source.catch_up(i, folder, deep, &self.state, &mut out) {
+            let warning = match self
+                .source
+                .catch_up(i, &folder, deep, &self.state, &mut out)
+            {
                 Ok(stats) => {
                     total.folders += stats.folders;
                     total.changed += stats.changed;
                     total.ms += stats.ms;
                     total.journal += stats.journal;
+                    total.missed += stats.missed;
+                    if stats.missed > 0 {
+                        self.miss(i);
+                    }
+                    None
                 }
-                Err(e) => warnings.push(format!("{e:#}")),
-            }
+                Err(e) => {
+                    self.miss(i);
+                    Some(format!("{e:#}"))
+                }
+            };
+            let old = match &warning {
+                Some(text) => self.away.insert(i, text.clone()),
+                None => self.away.remove(&i),
+            };
+            self.update(|s| {
+                s.warnings.retain(|w| Some(w) != old.as_ref());
+                s.warnings.extend(warning);
+            });
             for change in out {
                 self.accept(change);
-            }
-        }
-        if deep && only.is_none() {
-            let _ = self
-                .state
-                .set_fact("last_deep", &source::now_secs().to_string());
-        }
-        if deep {
-            // Entries of images removed while nothing watched: once the full
-            // check has gone through every image (see `run`).
-            for i in 0..self.setup.folders.len() {
-                if only.is_none_or(|o| o == i) && !self.sweep_due.contains(&i) {
-                    self.sweep_due.push(i);
-                }
             }
         }
         self.sync_source_warnings();
         self.update(|s| {
             s.last_check = Some(total);
             s.last_check_at = source::now_secs();
-            s.warnings.retain(|w| !w.contains(" is not available"));
-            for w in warnings {
-                if !s.warnings.contains(&w) {
-                    s.warnings.push(w);
-                }
-            }
         });
     }
     fn accept(&mut self, change: Change) {
@@ -349,24 +745,36 @@ impl Engine {
                 stamp,
                 subdirs,
             } => {
-                if !self.folders.iter().any(|w| w.dir == dir) {
+                // Not twice in the queue (one whose images are being
+                // checked now is checked once more).
+                if self.waiting.insert(dir.clone()) {
                     self.folders.push_back(FolderWork {
                         root,
                         dir,
                         stamp,
                         subdirs,
                         files: None,
+                        pass: 0,
                     });
                 }
             }
             Change::File { root, path } => {
                 // Changed since its folder was listed.
                 self.listed_current.remove(&path);
+                // Tried again as new (but counted once) if it cannot be read.
+                if let Some(tried) = self.failed.get_mut(&path) {
+                    *tried = 0;
+                    self.again.retain(|a| a.path != path);
+                }
                 if self.queued.insert(path.clone()) {
                     self.live.push_back((root, path));
                 }
             }
             Change::Removed { root, path } => {
+                if self.failed.remove(&path).is_some() {
+                    self.again.retain(|a| a.path != path);
+                    self.update(|s| s.failed = s.failed.saturating_sub(1));
+                }
                 if let Some(index) = &self.index {
                     let folder = &self.setup.folders[root];
                     let _ = index.remove(&folder.path, folder.subfolders, &path);
@@ -377,20 +785,14 @@ impl Engine {
                     proxies.forget(&path);
                 }
             }
-            Change::Rescan { root } => self.catch_up(Some(root), false),
+            Change::Rescan { root } => self.check(&[(root, Check::Changes)]),
         }
-    }
-    fn deep_due(&self) -> bool {
-        let last: u64 = self
-            .state
-            .fact("last_deep")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        source::now_secs().saturating_sub(last) >= DEEP_EVERY_SECS
     }
     /// Checks one image; returns whether real work (a read) was done.
     fn process(&mut self, root: usize, path: &Path) -> bool {
         if !path.is_file() {
+            self.vanished |= std::fs::symlink_metadata(path).is_err();
+            self.note_result(root, path, false);
             return false;
         }
         let mut worked = false;
@@ -456,30 +858,34 @@ impl Engine {
                 worked = true;
                 self.update(|s| s.thumbnails += 1);
             }
-            Outcome::Full => self.update(|s| s.cache_full = true),
+            Outcome::Full => {
+                self.set_short(root, [true, false]);
+                self.update(|s| s.cache_full = true)
+            }
             Outcome::Failed => failed = true,
             Outcome::Cached => {}
         }
         match step.first_view {
             crate::pregen::FirstView::Made => self.update(|s| s.first_views += 1),
             crate::pregen::FirstView::Missing if step.outcome != Outcome::Failed => {
+                self.set_short(root, [false, true]);
                 self.update(|s| s.first_views_missing += 1)
             }
             _ => {}
         }
-        self.update(|s| {
-            s.checked += 1;
-            s.failed += u64::from(failed);
-        });
+        self.update(|s| s.checked += 1);
+        self.note_result(root, path, failed);
         worked
     }
-    fn flush(&mut self, force: bool) {
+    /// Stores the keywords read; `false` when they could not be.
+    fn flush(&mut self, force: bool) -> bool {
         let pending: usize = self.writes.iter().map(Vec::len).sum();
         if pending == 0
             || (!force && pending < BATCH && self.last_flush.elapsed() < Duration::from_secs(2))
         {
-            return;
+            return true;
         }
+        let mut stored = true;
         if let Some(index) = &mut self.index {
             for (root, rows) in self.writes.iter_mut().enumerate() {
                 if rows.is_empty() {
@@ -487,6 +893,7 @@ impl Engine {
                 }
                 let folder = &self.setup.folders[root];
                 if let Err(e) = index.store(&folder.path, folder.subfolders, rows) {
+                    stored = false;
                     let warning = format!("Keyword index could not be saved: {e:#}");
                     let mut s = self.status.lock().unwrap();
                     if !s.warnings.contains(&warning) {
@@ -497,6 +904,7 @@ impl Engine {
             }
             // Written now (this already gathers its rows), so the viewer sees them.
             if let Err(e) = index.write_pending() {
+                stored = false;
                 let warning = format!("Keyword index could not be saved: {e:#}");
                 let mut s = self.status.lock().unwrap();
                 if !s.warnings.contains(&warning) {
@@ -505,21 +913,31 @@ impl Engine {
             }
         }
         self.last_flush = Instant::now();
+        stored
     }
     /// The next image to check, or None when idle.
     fn next(&mut self) -> Option<(usize, PathBuf)> {
         if let Some((root, path)) = self.live.pop_front() {
             self.queued.remove(&path);
+            if let Some(dir) = path.parent() {
+                self.loose.insert((root, dir.to_path_buf()));
+            }
             return Some((root, path));
         }
         loop {
+            if self.folders.front()?.files.is_none() {
+                self.settle_loose();
+                self.vanished = false;
+            }
             let work = self.folders.front_mut()?;
             if work.files.is_none() {
+                self.waiting.remove(&work.dir);
+                work.pass = self.passes.get(&work.root).map_or(0, |p| p.id);
                 // One listing with file states and one catalog load for the
                 // folder: images whose keywords are current skip their own
                 // checks (thumbnails are still asked one by one).
                 let files = match (&self.index, crate::model::scan(&work.dir, false)) {
-                    (Some(index), Ok(scanned)) => {
+                    (Some(index), Ok(scanned)) if scanned.skipped == 0 => {
                         let rows = index.load(&work.dir, false).unwrap_or_default();
                         for path in &scanned.paths {
                             let row = rows.get(&keyword_index::key(path));
@@ -527,11 +945,20 @@ impl Engine {
                                 self.listed_current.insert(path.clone());
                             }
                         }
-                        scanned.paths
+                        Some(scanned.paths)
                     }
-                    _ => source::list(&work.dir)
-                        .map(|(files, _)| files)
-                        .unwrap_or_default(),
+                    _ => source::list(&work.dir).ok().map(|(files, _)| files),
+                };
+                let Some(files) = files else {
+                    // Not listed (its drive went away, a network fault):
+                    // checked again later, if it is still there.
+                    let work = self.folders.pop_front().unwrap();
+                    let root = self.setup.folders[work.root].clone();
+                    if work.dir.exists() || !root.path.exists() {
+                        let _ = self.state.forget_folder(&root, &work.dir);
+                        self.miss(work.root);
+                    }
+                    continue;
                 };
                 work.files = Some(files.into());
             }
@@ -539,13 +966,27 @@ impl Engine {
             if let Some(path) = files.pop_front() {
                 return Some((work.root, path));
             }
-            // Every image of the folder was checked: remember it as done.
+            // Every image of the folder was checked: remember it as done,
+            // once what was made of them is stored.
             let work = self.folders.pop_front().unwrap();
-            self.flush(true);
-            let root = &self.setup.folders[work.root];
+            let stored = self.flush(true);
+            let kept = self.kept();
+            self.set_short(work.root, kept.short);
+            let root = self.setup.folders[work.root].clone();
+            // Images gone although nothing left the folder: its drive did.
+            let stamp = source::folder_stamp(&work.dir);
+            let away = stamp.is_none()
+                || (std::mem::take(&mut self.vanished) && stamp.as_ref() == Some(&work.stamp));
+            if !stored || kept.lost || away {
+                let _ = self.state.forget_folder(&root, &work.dir);
+                if stamp.is_some() || !root.path.exists() {
+                    self.miss(work.root);
+                }
+                continue;
+            }
             let _ = self
                 .state
-                .set_folder(root, &work.dir, &work.stamp, &work.subdirs);
+                .set_folder(&root, &work.dir, &work.stamp, &work.subdirs, work.pass);
         }
     }
     fn batch_progress(&self) -> Option<Batch> {
@@ -560,19 +1001,29 @@ impl Engine {
         })
     }
     pub fn run(mut self) {
-        let deep = self.deep_due();
-        self.catch_up_with(None, deep, true);
-        // Folders not checked since watched folders got their own cache
-        // shares: every file once, so their earlier entries move in.
-        for (root, folder) in self.setup.folders.clone().iter().enumerate() {
-            let key = share_key(folder);
-            if self.state.fact(&key).is_none() {
-                if !deep {
-                    self.catch_up(Some(root), true);
-                }
-                let _ = self.state.set_fact(&key, "1");
-            }
-        }
+        // What the caches hold is counted first (their shares' room).
+        self.kept();
+        self.counters = [
+            self.setup.cache.lost(),
+            self.setup.cache.refused(),
+            self.setup.proxies.as_ref().map_or(0, |p| p.lost()),
+            self.setup.proxies.as_ref().map_or(0, |p| p.refused()),
+        ];
+        let roots = 0..self.setup.folders.len();
+        let checks: Vec<(usize, Check)> = roots
+            .clone()
+            .map(|root| {
+                (
+                    root,
+                    if self.full_due(root) {
+                        Check::Full
+                    } else {
+                        Check::Changes
+                    },
+                )
+            })
+            .collect();
+        self.check(&checks);
         loop {
             if self.stopping() {
                 break;
@@ -587,9 +1038,24 @@ impl Engine {
             // show at once, not only after the next change check.
             self.sync_source_warnings();
             if self.check_now.swap(false, Ordering::Relaxed) {
-                self.catch_up(None, true);
-            } else if self.deep_due() {
-                self.catch_up_with(None, true, true);
+                let all: Vec<_> = roots.clone().map(|r| (r, Check::FullAgain)).collect();
+                self.check(&all);
+            } else if self.due_asked.is_none_or(|at| at.elapsed() >= DUE_EVERY) {
+                self.due_asked = Some(Instant::now());
+                let due: Vec<_> = roots
+                    .clone()
+                    .filter(|root| self.full_due(*root))
+                    .map(|root| {
+                        // One going on is for something else by now.
+                        let going = self.passes.contains_key(&root);
+                        (root, if going { Check::FullAgain } else { Check::Full })
+                    })
+                    .collect();
+                if !due.is_empty() {
+                    self.check(&due);
+                }
+                self.look_again();
+                self.try_again();
             }
             let busy = !self.live.is_empty() || !self.folders.is_empty();
             if busy && !(self.setup.gate)() {
@@ -620,9 +1086,9 @@ impl Engine {
                     Ok(false) => {}
                     Err(_) => {
                         let warning = format!("Could not process {}", path.display());
+                        self.note_result(root, &path, true);
                         self.update(|s| {
-                            s.failed += 1;
-                            if s.warnings.len() < 20 {
+                            if s.warnings.len() < 20 && !s.warnings.contains(&warning) {
                                 s.warnings.push(warning);
                             }
                         });
@@ -641,28 +1107,28 @@ impl Engine {
                 });
             }
             self.flush(true);
-            // A full check went through every image: what its shares still
-            // hold without an image, or for a missing one, goes.
-            for root in std::mem::take(&mut self.sweep_due) {
-                let path = self.setup.folders[root].path.clone();
-                self.setup.cache.sweep(&path, true);
-                if let Some(proxies) = &self.setup.proxies {
-                    proxies.sweep(&path, true);
-                }
-            }
+            self.settle_loose();
+            // Those looked at again without a new fault are in order.
+            self.missed.retain(|_, m| m.next.is_some());
+            self.end_passes();
             self.source.idle(&self.state);
             self.update(|s| s.state = "watching".into());
             self.source.wait(Duration::from_millis(500));
         }
         self.flush(true);
-        let _ = self.setup.cache.wait_idle(Duration::from_secs(5));
+        self.settle_loose();
+        // Images still to be tried again: their folders at the next start.
+        for again in std::mem::take(&mut self.again) {
+            if let Some(dir) = again.path.parent() {
+                let folder = &self.setup.folders[again.root];
+                let _ = self.state.forget_folder(folder, dir);
+                self.source.missed(again.root, &self.state);
+            }
+        }
         self.update(|s| s.state = "stopped".into());
     }
 }
 
-/// The change journal is used when the setting allows it and the USN
-/// service is running (a stopped service: folders are listed, and Settings
-/// says the service is not running).
 /// `shown` keeps its other warnings; of the source's, those in `now`.
 fn merge_source_warnings(shown: &mut Vec<String>, old: &[String], now: &[String]) {
     shown.retain(|w| !old.contains(w) || now.contains(w));
@@ -672,6 +1138,9 @@ fn merge_source_warnings(shown: &mut Vec<String>, old: &[String], now: &[String]
         }
     }
 }
+/// The change journal is used when the setting allows it and the USN
+/// service is running (a stopped service: folders are listed, and Settings
+/// says the service is not running).
 pub fn journal_wanted(settings: &Settings) -> bool {
     settings.watch_use_journal && crate::usn::state() == crate::usn::State::Running
 }
@@ -702,6 +1171,8 @@ pub struct Handle {
     pub first_views: Option<u64>,
     /// The longer side thumbnails are made at.
     pub thumbnail_side: u32,
+    /// The images made are colour-managed.
+    pub colour: bool,
     pub status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
     check_now: Arc<AtomicBool>,
@@ -716,6 +1187,7 @@ impl Handle {
         let pace = setup.settings.watch_pace;
         let journal = journal_wanted(&setup.settings);
         let thumbnail_side = setup.settings.thumbnail_side();
+        let colour = setup.settings.colour_manage;
         let first_views = setup
             .proxies
             .is_some()
@@ -742,6 +1214,7 @@ impl Handle {
             journal,
             first_views,
             thumbnail_side,
+            colour,
             status,
             stop,
             check_now,
@@ -907,6 +1380,139 @@ mod tests {
         handle.stop();
     }
 
+    fn folders_at(root: &Path) -> Vec<WatchedFolder> {
+        vec![WatchedFolder {
+            path: root.to_path_buf(),
+            subfolders: true,
+            ..Default::default()
+        }]
+    }
+    fn start(tmp: &Path, folders: &[WatchedFolder], cache: &Arc<ThumbnailCache>) -> Handle {
+        Handle::start(
+            setup(tmp, folders.to_vec(), cache.clone()),
+            Box::new(DirectorySource::with_settle(
+                folders,
+                Duration::from_millis(100),
+            )),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn a_folder_that_was_away_is_checked_and_watched_when_it_comes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("drive/photos");
+        let folders = folders_at(&root);
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        let handle = start(tmp.path(), &folders, &cache);
+        let s = wait_for(&handle.status, "away", |s| s.state == "watching");
+        assert!(
+            s.warnings.iter().any(|w| w.contains("is not available")),
+            "{s:?}"
+        );
+        // The drive is plugged in.
+        let aside = tmp.path().join("aside/photos");
+        std::fs::create_dir_all(&aside).unwrap();
+        jpeg(&aside.join("a.jpg"), 1);
+        std::fs::rename(tmp.path().join("aside"), tmp.path().join("drive")).unwrap();
+        let s = wait_for(&handle.status, "back", |s| {
+            s.state == "watching" && s.thumbnails == 1
+        });
+        assert!(
+            !s.warnings.iter().any(|w| w.contains("not available")),
+            "{s:?}"
+        );
+        // Its live changes too.
+        jpeg(&root.join("b.jpg"), 2);
+        wait_for(&handle.status, "live", |s| s.thumbnails == 2);
+        handle.stop();
+    }
+    #[test]
+    fn an_emptied_cache_is_filled_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..3 {
+            jpeg(&root.join(format!("{i}.jpg")), i * 40);
+        }
+        let folders = folders_at(&root);
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        let handle = start(tmp.path(), &folders, &cache);
+        wait_for(&handle.status, "first pass", |s| {
+            s.state == "watching" && s.thumbnails == 3
+        });
+        cache.clear().unwrap();
+        wait_for(&handle.status, "again", |s| {
+            s.state == "watching" && s.thumbnails == 6
+        });
+        handle.stop();
+        // Emptied while nothing watched: seen at the next start.
+        cache.clear().unwrap();
+        let handle = start(tmp.path(), &folders, &cache);
+        let s = wait_for(&handle.status, "after a start", |s| {
+            s.state == "watching" && s.thumbnails == 3
+        });
+        assert!(s.last_check.unwrap().deep);
+        handle.stop();
+        // Nothing changed: no full pass at the start after that.
+        let handle = start(tmp.path(), &folders, &cache);
+        let s = wait_for(&handle.status, "quiet start", |s| s.state == "watching");
+        assert!(!s.last_check.unwrap().deep);
+        assert_eq!((s.checked, s.thumbnails), (0, 0));
+        handle.stop();
+    }
+    #[test]
+    fn images_without_room_are_made_once_there_is_some() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..4 {
+            jpeg(&root.join(format!("{i}.jpg")), i * 40);
+        }
+        let folders = folders_at(&root);
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        let share = |budget| {
+            let mut pool = crate::thumbnail_cache::Pool::new(&root, true, 64, false);
+            pool.budget = budget;
+            cache.set_pools(vec![pool]);
+        };
+        share(1500);
+        let handle = start(tmp.path(), &folders, &cache);
+        let s = wait_for(&handle.status, "a full share", |s| {
+            s.state == "watching" && s.checked >= 4
+        });
+        // Only those stored count as made.
+        let kept = cache.pool_usage(&root).1;
+        assert!(kept < 4 && s.thumbnails == kept, "{kept} {s:?}");
+        share(1 << 20);
+        wait_for(&handle.status, "room", |s| {
+            s.state == "watching" && s.thumbnails == 4
+        });
+        assert_eq!(cache.pool_usage(&root).1, 4);
+        handle.stop();
+    }
+    #[test]
+    fn an_image_that_could_not_be_read_is_tried_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.jpg");
+        std::fs::write(&path, b"held by another program").unwrap();
+        let folders = folders_at(&root);
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        // No live notifications: only the watcher's own retry finds it.
+        let handle = Handle::start(
+            setup(tmp.path(), folders.clone(), cache.clone()),
+            Box::new(DirectorySource::new(&[])),
+        )
+        .unwrap();
+        wait_for(&handle.status, "unreadable", |s| {
+            s.state == "watching" && s.failed == 1
+        });
+        jpeg(&path, 7);
+        let s = wait_for(&handle.status, "readable", |s| s.thumbnails == 1);
+        assert_eq!(s.failed, 0);
+        handle.stop();
+    }
     #[test]
     fn new_images_get_first_views_even_when_the_thumbnail_cache_is_full() {
         let tmp = tempfile::tempdir().unwrap();

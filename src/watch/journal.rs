@@ -7,7 +7,7 @@
 //! once the images found up to it have been checked (`idle`), so an
 //! interrupted pass is read again. While the watcher idles the position also
 //! advances, a minute behind the journal, so the next start reads little.
-use super::source::{CatchUp, Change, ChangeSource, DirectorySource, StateDb};
+use super::source::{root_fact, CatchUp, Change, ChangeSource, DirectorySource, StateDb};
 use crate::{
     model::{self, WatchedFolder},
     usn::protocol::{volume_of, Journal, Request, Response},
@@ -57,11 +57,12 @@ const JOURNAL_LOST: &str = "Change journal unavailable";
 const LAG: Duration = Duration::from_secs(60);
 
 fn position_key(folder: &WatchedFolder) -> String {
-    format!(
-        "usn:{}:{}",
-        if folder.subfolders { '+' } else { '-' },
-        folder.path.display()
-    )
+    root_fact("usn", folder)
+}
+/// Where the journal was when a full pass began (after the pass's number):
+/// what an interrupted pass had gone through before may have changed since.
+fn pass_key(folder: &WatchedFolder) -> String {
+    root_fact("usn-pass", folder)
 }
 fn parse_position(value: &str) -> Option<(u64, i64)> {
     let (id, usn) = value.split_once(':')?;
@@ -166,6 +167,9 @@ impl HybridSource {
         volume: Option<&str>,
     ) -> Result<CatchUp> {
         let journal = volume.and_then(|v| self.client.journal(v).ok());
+        if let Some(pass) = deep.then(|| state.pass(folder)).flatten() {
+            self.resume_pass(root, folder, pass, state, out, volume, journal.as_ref());
+        }
         let stats = self.directory.catch_up(root, folder, deep, state, out)?;
         if let (Some(j), Some(volume)) = (journal, volume) {
             self.pending
@@ -175,6 +179,47 @@ impl HybridSource {
                 .insert(root, (volume.to_string(), j.journal_id, j.next_usn));
         }
         Ok(stats)
+    }
+    /// A full pass begins, or one interrupted before goes on: then the
+    /// images changed since it began are checked too (folder times do not
+    /// show edits in place), or without the journal's answer every folder.
+    #[allow(clippy::too_many_arguments)]
+    fn resume_pass(
+        &mut self,
+        root: usize,
+        folder: &WatchedFolder,
+        pass: u64,
+        state: &StateDb,
+        out: &mut Vec<Change>,
+        volume: Option<&str>,
+        journal: Option<&Journal>,
+    ) {
+        let key = pass_key(folder);
+        let began = state.fact(&key).and_then(|v| {
+            let (number, position) = v.split_once('|')?;
+            (number.parse() == Ok(pass)).then(|| parse_position(position))?
+        });
+        let (Some(volume), Some(journal)) = (volume, journal) else {
+            return;
+        };
+        let changed =
+            began.and_then(|(id, from)| self.read_since(folder, volume, id, from).ok().flatten());
+        match changed {
+            Some((_, images, _)) => out.extend(images.into_iter().map(|(path, removed, _)| {
+                if removed && !path.exists() {
+                    Change::Removed { root, path }
+                } else {
+                    Change::File { root, path }
+                }
+            })),
+            None => {
+                let _ = state.restart_pass(folder);
+                let _ = state.set_fact(
+                    &key,
+                    &format!("{pass}|{}:{}", journal.journal_id, journal.next_usn),
+                );
+            }
+        }
     }
     /// The folder's image changes in the journal since `from`: the new
     /// position, the images (and whether each is gone), and whether folders
@@ -265,8 +310,12 @@ impl HybridSource {
         }
         // New, renamed or removed folders: the folder-time check lists
         // exactly those (it skips everything unchanged).
+        let mut missed = 0;
         if folders_changed {
-            self.directory.catch_up(root, folder, false, state, out)?;
+            missed = self
+                .directory
+                .catch_up(root, folder, false, state, out)?
+                .missed;
         }
         self.pending
             .insert(position_key(folder), (journal_id, position));
@@ -278,6 +327,7 @@ impl HybridSource {
             changed,
             ms: started.elapsed().as_millis() as u64,
             journal: 1,
+            missed,
         }))
     }
     /// Folders that lost the journal: when the service answers again, a
@@ -427,7 +477,10 @@ impl ChangeSource for HybridSource {
                 Ok(stats)
             }
             // Recreated or wrapped journal: everything is checked once.
-            Ok(None) => self.by_folders(root, folder, true, state, out, Some(&volume)),
+            Ok(None) => {
+                let _ = state.restart_pass(folder);
+                self.by_folders(root, folder, true, state, out, Some(&volume))
+            }
             Err(e) => {
                 self.lost.insert(root, Instant::now());
                 let warning = format!(
@@ -508,6 +561,28 @@ impl ChangeSource for HybridSource {
                     self.seen
                         .insert(key, (journal.journal_id, journal.next_usn, Instant::now()));
                 }
+            }
+        }
+    }
+    fn missed(&mut self, root: usize, state: &StateDb) {
+        let Some(folder) = self.folders.get(root) else {
+            return;
+        };
+        let key = position_key(folder);
+        self.pending.remove(&key);
+        self.seen.remove(&key);
+        self.live.remove(&root);
+        let _ = state.remove_fact(&key);
+    }
+    fn rewatch(&mut self, root: usize) {
+        let old = self.directory.warnings.clone();
+        self.directory.rewatch(root);
+        let now = &self.directory.warnings;
+        self.warnings
+            .retain(|w| !old.contains(w) || now.contains(w));
+        for w in now {
+            if !self.warnings.contains(w) {
+                self.warnings.push(w.clone());
             }
         }
     }

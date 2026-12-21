@@ -575,7 +575,6 @@ pub struct Settings {
     pub grid_text_font_colors: std::collections::BTreeMap<String, [u8; 4]>,
     pub grid_show_marks: bool,
     pub grid_keep_tag_mode: bool,
-    pub pregenerate_thumbnails: bool,
     /// How much background work and disk space image loading may use.
     pub loading_mode: LoadingMode,
     /// Aggressive: the background thumbnail pass continues while NoirView is used.
@@ -1173,7 +1172,6 @@ impl Default for Settings {
             pointer_dot_soft_px: 3.,
             grid_show_marks: true,
             grid_keep_tag_mode: false,
-            pregenerate_thumbnails: false,
             loading_mode: LoadingMode::Standard,
             cache_while_active: false,
             cache_when_unfocused: false,
@@ -1798,7 +1796,6 @@ pub const PROFILE_EXCLUDED: &[&str] = &[
     "thumbnail_side",
     "thumbnails_kept_at",
     "thumbnail_sizes_made",
-    "pregenerate_thumbnails",
     "loading_mode",
     "cache_while_active",
     "cache_when_unfocused",
