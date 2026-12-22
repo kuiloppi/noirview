@@ -45,6 +45,8 @@ pub struct WheelNavigation {
     /// Sideways scrolling (a tilted wheel, a touchpad, Shift+wheel) steps
     /// too when set: true when scrolling right is next.
     sideways: Option<bool>,
+    /// Shift+wheel is the ordinary wheel, not sideways scrolling.
+    shift_plain: bool,
     remainder: f64,
     remainder_x: f64,
     unit: Option<eframe::egui::MouseWheelUnit>,
@@ -61,6 +63,12 @@ impl WheelNavigation {
         if self.sideways != right_next {
             self.reset();
             self.sideways = right_next;
+        }
+    }
+    pub fn set_shift_plain(&mut self, plain: bool) {
+        if self.shift_plain != plain {
+            self.reset();
+            self.shift_plain = plain;
         }
     }
     pub fn reset(&mut self) {
@@ -103,8 +111,8 @@ impl WheelNavigation {
                     modifiers,
                 } => {
                     // egui treats Shift+wheel as horizontal scrolling.
-                    let sideways =
-                        modifiers.shift || (delta.x.is_finite() && delta.x.abs() > delta.y.abs());
+                    let sideways = (modifiers.shift && !self.shift_plain)
+                        || (delta.x.is_finite() && delta.x.abs() > delta.y.abs());
                     if sideways {
                         if let Some(right_next) = self.sideways {
                             // Positive x moves the content right: scrolling left.
@@ -321,6 +329,56 @@ mod tests {
         // Up and down keep their own direction.
         input.set_up_next(true);
         assert_eq!(input.steps(&[wheel(Line, 1.)], true, 1.), [true]);
+    }
+    #[test]
+    fn shift_and_wheel_browse_like_the_ordinary_wheel_when_so_chosen() {
+        use eframe::egui::{Event, Modifiers, MouseWheelUnit};
+        let turned = |unit, x: f32, y: f32, modifiers| Event::MouseWheel {
+            unit,
+            delta: eframe::egui::vec2(x, y),
+            modifiers,
+        };
+        let line = MouseWheelUnit::Line;
+        for up_next in [false, true] {
+            let mut input = WheelNavigation::default();
+            input.set_up_next(up_next);
+            input.set_shift_plain(true);
+            input.set_sideways(Some(true));
+            // Shift changes nothing: the chosen direction holds.
+            assert_eq!(
+                input.steps(
+                    &[
+                        turned(line, 0., 1., Modifiers::SHIFT),
+                        turned(line, 0., -1., Modifiers::SHIFT),
+                        turned(line, 0., -1., Modifiers::NONE),
+                    ],
+                    true,
+                    40.
+                ),
+                [up_next, !up_next, !up_next]
+            );
+            // Tilted right: the next image, whichever way up and down go.
+            assert_eq!(
+                input.steps(
+                    &[
+                        turned(line, -1., 0., Modifiers::NONE),
+                        turned(line, 1., 0., Modifiers::NONE),
+                    ],
+                    true,
+                    40.
+                ),
+                [true, false]
+            );
+            // A touchpad: a line's worth of distance is one step.
+            let point = MouseWheelUnit::Point;
+            assert!(input
+                .steps(&[turned(point, -30., 4., Modifiers::NONE)], true, 40.)
+                .is_empty());
+            assert_eq!(
+                input.steps(&[turned(point, -14., 2., Modifiers::NONE)], true, 40.),
+                [true]
+            );
+        }
     }
     #[test]
     fn horizontal_and_nonfinite_events_do_not_navigate() {

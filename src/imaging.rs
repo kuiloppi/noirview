@@ -161,6 +161,9 @@ pub struct Images {
     failures: HashMap<Key, Failed>,
     /// When the failed files were last looked at again (`recheck_failures`).
     failures_checked: Instant,
+    /// The image memory budget (MiB) they failed with: with a larger one
+    /// they are tried again.
+    failures_budget: usize,
     pub revision: u64,
     tick: u64,
     pub warning: Option<String>,
@@ -522,6 +525,7 @@ impl Images {
             textures: HashMap::new(),
             failures: HashMap::new(),
             failures_checked: Instant::now(),
+            failures_budget: 0,
             revision: 0,
             tick: 0,
             warning: None,
@@ -735,6 +739,10 @@ impl Images {
     }
     pub fn poll(&mut self, ctx: &egui::Context, s: &Settings, keep: &HashSet<Key>) {
         self.tick += 1;
+        if s.cache_mb > self.failures_budget {
+            self.failures.clear();
+        }
+        self.failures_budget = s.cache_mb;
         if self.failures_checked.elapsed() >= FAILURE_RECHECK {
             self.failures_checked = Instant::now();
             self.recheck_failures();
@@ -1194,6 +1202,28 @@ fn open_source(r: &Request, queue: Option<&WorkQueue>) -> Result<Box<dyn Source>
         None => Box::new(std::io::BufReader::new(std::fs::File::open(&r.key.path)?)),
     })
 }
+/// The most memory one image may take to decode, whatever the budget.
+const MAX_DECODE: u64 = 2 * 1024 * 1024 * 1024;
+/// An image too large for the memory `limit` says so, how much it `needs`
+/// and where to give it more.
+fn decode_error(error: image::ImageError, needs: Option<u64>, limit: u64) -> anyhow::Error {
+    if !matches!(error, image::ImageError::Limits(_)) {
+        return error.into();
+    }
+    let mib = |bytes: u64| bytes.div_ceil(1 << 20);
+    let needs = needs.filter(|n| *n > limit).map_or(String::new(), |n| {
+        format!("it needs about {} MiB, ", mib(n))
+    });
+    let more = if limit < MAX_DECODE {
+        "to give it more, choose Custom in Settings > Performance > Memory"
+    } else {
+        "NoirView uses no more for one image"
+    };
+    anyhow::Error::new(error).context(format!(
+        "The image is too large to open: {needs}the image memory budget allows {} MiB ({more})",
+        mib(limit)
+    ))
+}
 fn decode_image(
     r: &Request,
     ai: &Mutex<Option<(PathBuf, ort::session::Session)>>,
@@ -1244,10 +1274,13 @@ fn decode_image(
     let mut reader = reader.with_guessed_format()?;
     // Bound decoder allocations as well as cached textures.
     let mut limits = image::Limits::default();
-    limits.max_alloc =
-        Some((r.settings.cache_mb.max(64) as u64 * 1024 * 1024).min(2 * 1024 * 1024 * 1024));
+    let limit = (r.settings.cache_mb.max(64) as u64 * 1024 * 1024).min(MAX_DECODE);
+    limits.max_alloc = Some(limit);
     reader.limits(limits.clone());
-    let mut decoder = reader.into_decoder()?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| decode_error(e, None, limit))?;
+    let needs = Some(decoder.total_bytes());
     // The embedded colour profile, read before the pixels.
     let icc = if r.settings.colour_manage {
         decoder.icc_profile().ok().flatten()
@@ -1274,13 +1307,16 @@ fn decode_image(
     if queue.is_some_and(|q| !q.reserve_output(r, output_bytes)) {
         return Err(PrefetchDeferred.into());
     }
-    limits.reserve(decoder.total_bytes())?;
-    decoder.set_limits(limits)?;
+    limits
+        .reserve(decoder.total_bytes())
+        .and_then(|()| decoder.set_limits(limits))
+        .map_err(|e| decode_error(e, needs, limit))?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
     let started = Instant::now();
-    let mut image = DynamicImage::from_decoder(decoder)?;
+    let mut image =
+        DynamicImage::from_decoder(decoder).map_err(|e| decode_error(e, needs, limit))?;
     if r.key.thumb {
         crate::decode_stats::add(crate::decode_stats::Phase::Decode, started);
         crate::decode_stats::source([width, height], false);
@@ -2437,6 +2473,7 @@ mod tests {
             textures: HashMap::new(),
             failures: HashMap::new(),
             failures_checked: Instant::now(),
+            failures_budget: 0,
             revision: 0,
             tick: 0,
             warning: None,
@@ -2757,6 +2794,13 @@ mod tests {
             ),
             "{error:#}"
         );
+        // It says what to do about it.
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("needs about 287 MiB") && text.contains("allows 64 MiB"),
+            "{text}"
+        );
+        assert!(text.contains("Settings > Performance > Memory"), "{text}");
     }
     /// Synthetic photo-like PNGs: thumbnail and full-view preparation, the
     /// 0.1.30 steps against the current ones. Runs in Windows CI.

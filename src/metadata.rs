@@ -209,7 +209,7 @@ fn png_parts(data: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
     }
     ensure!(
         ended && i == data.len(),
-        "PNG is incomplete or has unsupported trailing data"
+        "This PNG is cut short or has something after its end, so its keywords are left alone. Saving it again in an image editor usually fixes that"
     );
     Ok(parts)
 }
@@ -382,6 +382,10 @@ fn png_stream(reader: &mut (impl std::io::Read + std::io::Seek)) -> Result<Optio
         reader.seek(SeekFrom::Start(next))?;
     }
 }
+/// Why a JPEG with two blocks of `kind` has no readable keywords, and what helps.
+fn twice(kind: &str) -> String {
+    format!("This JPEG has two {kind} blocks, so its keywords are left alone: which ones are right is not known. Saving it again in an image editor usually fixes that")
+}
 fn jpeg_stream(
     reader: &mut (impl std::io::Read + std::io::Seek),
 ) -> Result<(Option<Vec<u8>>, BTreeSet<String>)> {
@@ -425,16 +429,16 @@ fn jpeg_stream(
             if marker[1] == 0xed {
                 if body.starts_with(crate::iptc::PHOTOSHOP) {
                     if let Some(words) = crate::iptc::read(&body)? {
-                        ensure!(!iptc_seen, "Duplicate JPEG IPTC resources");
+                        ensure!(!iptc_seen, "{}", twice("IPTC"));
                         iptc_seen = true;
                         tags.extend(words);
                     }
                 }
             } else if body.starts_with(JPEG_XMP) {
-                ensure!(xmp.is_none(), "Duplicate JPEG XMP segments");
+                ensure!(xmp.is_none(), "{}", twice("XMP"));
                 xmp = Some(body[JPEG_XMP.len()..].to_vec());
             } else if body.starts_with(crate::xpkeywords::EXIF) {
-                ensure!(!exif_seen, "Duplicate JPEG EXIF segments");
+                ensure!(!exif_seen, "{}", twice("EXIF"));
                 exif_seen = true;
                 tags.extend(crate::xpkeywords::read(&body)?);
             }
@@ -563,16 +567,10 @@ fn write_with_check(
             let mut old_exif = None;
             for p in &parts {
                 if p.marker == 0xe1 && p.body.starts_with(JPEG_XMP) {
-                    ensure!(
-                        old_xmp.is_none(),
-                        "Duplicate JPEG XMP segments; original preserved"
-                    );
+                    ensure!(old_xmp.is_none(), "{}", twice("XMP"));
                     old_xmp = Some(&p.body[JPEG_XMP.len()..]);
                 } else if p.marker == 0xe1 && p.body.starts_with(crate::xpkeywords::EXIF) {
-                    ensure!(
-                        old_exif.is_none(),
-                        "Duplicate JPEG EXIF segments; original preserved"
-                    );
+                    ensure!(old_exif.is_none(), "{}", twice("EXIF"));
                     old_exif = Some(p.body);
                 }
             }
@@ -773,6 +771,17 @@ fn write_with_check(
             let _ = temp.as_file().set_permissions(old.permissions());
         }
     }
+    // They were created when the ones they replace were: the order by date
+    // created stays. (The modification time is now.)
+    #[cfg(windows)]
+    {
+        if let Some(temp) = &image_temp {
+            keep_created(temp.as_file(), &before);
+        }
+        if let (Some(temp), Some(_)) = (&side_temp, &old_side) {
+            keep_created(temp.as_file(), &fs::metadata(&side)?);
+        }
+    }
     let replaced = image_temp.is_some();
     if let Some(temp) = image_temp {
         temp.persist(path).map_err(|e| e.error)?;
@@ -792,6 +801,15 @@ fn write_with_check(
         finished.context(ImageReplaced)
     } else {
         finished
+    }
+}
+/// `new`, about to replace the file `old` is of, gets its creation time.
+#[cfg(windows)]
+fn keep_created(new: &fs::File, old: &fs::Metadata) {
+    use std::os::windows::fs::FileTimesExt;
+    if let Ok(created) = old.created() {
+        // Not every file system keeps it.
+        let _ = new.set_times(fs::FileTimes::new().set_created(created));
     }
 }
 fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Result<()> {
@@ -884,6 +902,65 @@ mod tests {
         jpeg_app1(&mut out, body).unwrap();
         out.extend_from_slice(&original[2..]);
         fs::write(path, out).unwrap();
+    }
+    /// Two blocks of the same kind: nothing is guessed, and the message says
+    /// what helps.
+    #[test]
+    fn a_jpeg_with_two_keyword_blocks_says_so_and_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let words = BTreeSet::from(["one".to_owned()]);
+        let exif = crate::xpkeywords::write(None, &words).unwrap();
+        let xmp = [JPEG_XMP, &merge_xmp(None, &words).unwrap()[..]].concat();
+        for (kind, block) in [("EXIF", exif), ("XMP", xmp)] {
+            let path = dir.path().join(format!("{kind}.jpg"));
+            jpeg(&path);
+            insert(&path, &block);
+            insert(&path, &block);
+            let before = fs::read(&path).unwrap();
+            for error in [read(&path).unwrap_err(), write(&path, &words).unwrap_err()] {
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains(&format!("two {kind} blocks")) && text.contains("image editor"),
+                    "{text}"
+                );
+            }
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+    /// Saving keywords writes the files again; they stay as old as they were.
+    #[cfg(windows)]
+    #[test]
+    fn saving_keywords_keeps_the_creation_time() {
+        use std::os::windows::fs::FileTimesExt;
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_200_000_000);
+        let age = |path: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_created(old).set_modified(old))
+                .unwrap();
+        };
+        let words = |word: &str| BTreeSet::from([word.to_owned()]);
+        let path = dir.path().join("a.jpg");
+        jpeg(&path);
+        age(&path);
+        write(&path, &words("one")).unwrap();
+        assert_eq!(read(&path).unwrap(), words("one"));
+        assert_eq!(fs::metadata(&path).unwrap().created().unwrap(), old);
+        // Keywords in a file of their own: that file too.
+        let path = dir.path().join("b.bmp");
+        image::RgbImage::new(2, 2).save(&path).unwrap();
+        write(&path, &words("one")).unwrap();
+        let side = sidecar(&path);
+        age(&path);
+        age(&side);
+        write(&path, &words("two")).unwrap();
+        assert_eq!(read(&path).unwrap(), words("two"));
+        for file in [&path, &side] {
+            assert_eq!(fs::metadata(file).unwrap().created().unwrap(), old);
+        }
     }
     #[test]
     fn jpeg_xp_and_xmp_union_add_replace_clear_and_exact_payload_preservation() {

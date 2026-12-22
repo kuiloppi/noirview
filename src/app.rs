@@ -3202,6 +3202,9 @@ pub struct Viewer {
     sort_menu: Option<Rect>,
     /// Fullscreen: hides the resting pointer.
     pointer_hider: crate::pointer::Hider,
+    /// Where the image or the tiles were drawn this frame (none: neither
+    /// was): the fullscreen dot or ring is the pointer only there.
+    pictures_area: Option<Rect>,
     /// The Prompt and seed window, opened for this image.
     prompt_window: Option<PathBuf>,
     /// The window follows the shown image (opened from the big image's
@@ -3604,6 +3607,7 @@ impl Viewer {
             order_menu: None,
             sort_menu: None,
             pointer_hider: Default::default(),
+            pictures_area: None,
             prompt_window: None,
             prompt_follows: false,
             move_mode: false,
@@ -3930,6 +3934,8 @@ impl Viewer {
         }
         std::thread::spawn(move || {
             let _done = PickDone(picking);
+            // A folder typed into the dialog is as Windows writes it.
+            let real = |p: PathBuf| crate::model::real_path(&p);
             // Opened where it was last left; its place is kept for next time.
             let (event, place) = crate::dialog_place::track(place, || match kind.as_str() {
                 "open" => dialog
@@ -3948,6 +3954,7 @@ impl Viewer {
                 "destination" => dialog
                     .set_title("Move destination")
                     .pick_folder()
+                    .map(real)
                     .map(Event::Destination),
                 "tracks" => dialog
                     .add_filter("Audio", &["mp3", "wav", "flac", "ogg"])
@@ -3969,18 +3976,22 @@ impl Viewer {
                 "favorite" => dialog
                     .set_title("Favorite folder")
                     .pick_folder()
+                    .map(real)
                     .map(Event::FavoriteFolder),
                 "watch" => dialog
                     .set_title("Folder to watch")
                     .pick_folder()
+                    .map(real)
                     .map(Event::WatchFolder),
                 "first_view_folder" => dialog
                     .set_title("Folder for first views")
                     .pick_folder()
+                    .map(real)
                     .map(Event::FirstViewFolder),
                 "move_expected" => dialog
                     .set_title("Folder moves are meant to go to")
                     .pick_folder()
+                    .map(real)
                     .map(Event::MoveExpected),
                 "restore" => dialog
                     .add_filter("NoirView backup", &["json"])
@@ -4157,6 +4168,14 @@ impl Viewer {
         } else {
             path
         };
+        // As Windows writes it: the same image has one path, however the
+        // folder was typed (letter case, a short 8.3 name).
+        let given = path;
+        let path = crate::model::real_path(&given);
+        if path.as_os_str() != given.as_os_str() {
+            self.respell_favorite(&given, &path);
+        }
+        let image = image.map(|image| crate::model::real_path(&image));
         let preferred = if path.is_file() {
             Some(path.clone())
         } else {
@@ -6629,6 +6648,32 @@ impl Viewer {
         }
         s.favorite_places.get(&s.active_profile)?.get(folder)
     }
+    /// A favorite folder opened with another spelling than Windows has for
+    /// it keeps its remembered places: it is respelled too.
+    fn respell_favorite(&mut self, given: &Path, real: &Path) {
+        let s = &mut self.lib.settings;
+        let mut changed = false;
+        for favorite in &mut s.favorite_folders {
+            if favorite.path.as_os_str() == given.as_os_str() {
+                favorite.path = real.to_path_buf();
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        for places in s.favorite_places.values_mut() {
+            if let Some(mut place) = places.remove(given) {
+                for image in std::iter::once(&mut place.image).chain(&mut place.seen) {
+                    if let Ok(rest) = image.strip_prefix(given) {
+                        *image = real.join(rest);
+                    }
+                }
+                places.entry(real.to_path_buf()).or_insert(place);
+            }
+        }
+        self.dirty = true;
+    }
     fn forget_place(&mut self) {
         let s = &mut self.lib.settings;
         let Some(folder) = &self.folder else {
@@ -7198,13 +7243,13 @@ impl Viewer {
             .filter(|_| self.fullscreen);
         // The magnifier hides it already: the lens shows where it is.
         let lens = ctx.output(|o| o.cursor_icon == egui::CursorIcon::None);
+        // Over the bar, a menu, a window or a floating button.
+        let over_controls = pos.is_some_and(|p| {
+            ctx.layer_id_at(p)
+                .is_some_and(|l| l.order != egui::Order::Background)
+        });
         let hidden = if s.fullscreen_hide_pointer {
-            // Over the bar, a menu or a window, and while a button is held,
-            // it stays.
-            let over_controls = pos.is_some_and(|p| {
-                ctx.layer_id_at(p)
-                    .is_some_and(|l| l.order != egui::Order::Background)
-            });
+            // There, and while a button is held, it stays.
             let may_hide = !over_controls
                 && !ctx.input(|i| i.pointer.any_down())
                 && !ctx.memory(|m| m.any_popup_open());
@@ -7232,7 +7277,12 @@ impl Viewer {
         };
         if hidden {
             ctx.set_cursor_icon(egui::CursorIcon::None);
-        } else if s.pointer_dot && !lens {
+        } else if s.pointer_dot
+            && !lens
+            && !over_controls
+            // The title row and the grid's controls keep the ordinary pointer.
+            && self.pictures_area.is_some_and(|area| area.contains(pos))
+        {
             ctx.set_cursor_icon(egui::CursorIcon::None);
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Debug,
@@ -7430,6 +7480,7 @@ impl Viewer {
         };
     }
     fn central(&mut self, ctx: &egui::Context) {
+        self.pictures_area = None;
         let grid_tiles = self.grid && self.grid_viewer.is_none();
         if grid_tiles || self.current.is_none() || self.visible.is_empty() {
             self.magnifier.reset();
@@ -7446,6 +7497,7 @@ impl Viewer {
                             .max_rect(canvas),
                     );
                     self.draw_image(&mut image_ui, ctx, canvas);
+                    self.pictures_area = Some(canvas);
                 }
                 if image_view && self.image_only() {
                     return;
@@ -7478,6 +7530,7 @@ impl Viewer {
                         }
                     });
                 });
+                let below_title = ui.cursor().top();
                 ui.add_space(12.);
                 if self.files.is_empty() {
                     ui.vertical_centered(|ui| {
@@ -7541,6 +7594,9 @@ impl Viewer {
                         });
                     });
                     return;
+                }
+                if let Some(area) = &mut self.pictures_area {
+                    area.min.y = below_title;
                 }
                 if grid_tiles {
                     self.magnifier.reset();
@@ -8155,6 +8211,7 @@ impl Viewer {
             None => self.page_paths().0,
         };
         let mut rect = ui.available_rect_before_wrap().shrink2(Vec2::new(16., 12.));
+        self.pictures_area = Some(ui.available_rect_before_wrap());
         // A long list in order: the position bar takes a strip on the right.
         let pages = self.visible.len().div_ceil(count.max(1));
         let s = &self.lib.settings;
@@ -8198,6 +8255,14 @@ impl Viewer {
                     (bar, true)
                 }
             };
+            if let Some(area) = &mut self.pictures_area {
+                match (vertical, bar.center().x < area.center().x) {
+                    (true, true) => area.min.x = bar.right(),
+                    (true, false) => area.max.x = bar.left(),
+                    _ if bar.center().y < area.center().y => area.min.y = bar.bottom(),
+                    _ => area.max.y = bar.top(),
+                }
+            }
             self.position_bar(ui, bar, vertical, count, pages);
         }
         const GAP: f32 = 12.;
@@ -13964,6 +14029,7 @@ impl Viewer {
                     }
                     h.check(ui, &mut s.pointer_dot, "Pointer as a dot or a ring");
                     if s.pointer_dot {
+                        h.note(ui, "Over the image and the grid's tiles. Bars, menus, windows and text fields have the ordinary pointer.");
                         ui.horizontal(|ui| {
                             for (ring, label) in [(false, "Dot"), (true, "Ring")] {
                                 if h.button(ui, label, s.pointer_dot_ring == ring, true, false) {
@@ -14073,7 +14139,7 @@ impl Viewer {
                 );
                     h.note(
                     ui,
-                    "On: scroll up for Next, down for Previous. Off reverses the wheel direction.",
+                    "On: scroll up for Next, down for Previous. Off reverses the wheel direction. Shift + scroll does the same. Tilting the wheel or swiping sideways on a touchpad browses too: right for Next (left, if so chosen for the grid's pages).",
                 );
                 }
                 if h.section(ui, "History") {
@@ -19091,9 +19157,13 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
         let grid_pages = self.grid && !big;
         self.wheel
             .set_up_next(s.wheel_up_next && !(grid_pages && s.grid_wheel_down_next));
-        self.wheel.set_sideways(
-            (grid_pages && s.grid_wheel_sideways).then_some(!s.grid_sideways_left_next),
-        );
+        // One image: Shift+wheel is the ordinary wheel, and a tilted wheel or
+        // a sideways swipe browses too (its direction as chosen for the grid,
+        // otherwise right for the next image). The grid has its own setting.
+        let right_next = !(s.grid_wheel_sideways && s.grid_sideways_left_next);
+        self.wheel.set_shift_plain(!grid_pages);
+        self.wheel
+            .set_sideways((!grid_pages || s.grid_wheel_sideways).then_some(right_next));
         let points_per_line = ctx.options(|options| options.line_scroll_speed);
         let steps = ctx.input(|input| {
             self.wheel
@@ -19843,7 +19913,7 @@ mod tests {
     #[test]
     fn real_watcher_state_worker_and_view_preserve_marks_after_external_rename() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("images");
+        let root = crate::model::real_path(dir.path()).join("images");
         std::fs::create_dir(&root).unwrap();
         let old = root.join("old.jpg");
         let new = root.join("renamed.jpg");
@@ -20744,6 +20814,96 @@ mod tests {
         v.rebuild();
         finish_view(&mut v, ctx);
         v
+    }
+    /// Bars, menus and windows keep the ordinary pointer; the image and the
+    /// tiles have the dot.
+    #[test]
+    fn the_fullscreen_dot_is_the_pointer_only_over_the_image_and_the_tiles() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 4);
+        v.fullscreen = true;
+        v.lib.settings.pointer_dot = true;
+        v.lib.settings.fullscreen_hide_pointer = false;
+        v.lib.settings.fullscreen_image_only = false;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 700.));
+        let dot = |v: &mut Viewer, x: f32, y: f32, menu: bool| {
+            let mut icon = egui::CursorIcon::Default;
+            // The menu is known from the frame before.
+            for _ in 0..3 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![egui::Event::PointerMoved(Pos2::new(x, y))],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        v.central(ctx);
+                        if menu {
+                            egui::Area::new(Id::new("a menu"))
+                                .fixed_pos(Pos2::new(400., 300.))
+                                .show(ctx, |ui| {
+                                    ui.allocate_space(Vec2::new(200., 100.));
+                                });
+                        }
+                        v.fullscreen_pointer(ctx);
+                    },
+                );
+                icon = output.platform_output.cursor_icon;
+            }
+            icon == egui::CursorIcon::None
+        };
+        assert!(dot(&mut v, 500., 350., false));
+        assert!(!dot(&mut v, 500., 350., true));
+        assert!(dot(&mut v, 200., 350., true));
+        // The row with the title, Info, ? and Settings.
+        assert!(!dot(&mut v, 500., 20., false));
+        v.lib.settings.fullscreen_image_only = true;
+        assert!(dot(&mut v, 500., 20., false));
+        v.lib.settings.fullscreen_image_only = false;
+        // The grid: its tiles, not its controls.
+        v.grid = true;
+        v.lib.settings.grid_bar_icons = false;
+        v.lib.settings.grid_controls_top = false;
+        assert!(dot(&mut v, 500., 300., false));
+        assert!(!dot(&mut v, 500., 20., false));
+        assert!(!dot(&mut v, 500., 690., false));
+        // Off, or in a window: the ordinary pointer.
+        v.grid = false;
+        v.lib.settings.pointer_dot = false;
+        assert!(!dot(&mut v, 500., 350., false));
+        v.lib.settings.pointer_dot = true;
+        v.fullscreen = false;
+        assert!(!dot(&mut v, 500., 350., false));
+    }
+    #[test]
+    fn a_favorite_folder_opened_by_another_spelling_keeps_its_places() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (typed, real) = (Path::new("/photos/summer"), Path::new("/photos/Summer"));
+        let s = &mut v.lib.settings;
+        s.remember_favorite_places = true;
+        s.favorite_folders.push(crate::model::FavoriteFolder {
+            name: String::new(),
+            path: typed.into(),
+        });
+        let place = FolderPlace {
+            image: typed.join("a.jpg"),
+            index: 3,
+            order: crate::model::Order::Sequential,
+            seen: vec![typed.join("b.jpg")],
+        };
+        s.favorite_places
+            .entry(s.active_profile.clone())
+            .or_default()
+            .insert(typed.into(), place);
+        v.respell_favorite(Path::new("/other"), real);
+        assert!(v.favorite_place(typed).is_some());
+        v.respell_favorite(typed, real);
+        assert_eq!(v.lib.settings.favorite_folders[0].path, real);
+        assert!(v.favorite_place(typed).is_none());
+        let place = v.favorite_place(real).unwrap();
+        assert_eq!((&place.image, place.index), (&real.join("a.jpg"), 3));
+        assert_eq!(place.seen, [real.join("b.jpg")]);
     }
     #[test]
     fn deleting_the_image_shown_goes_on_with_one_not_shown_yet() {
@@ -22551,8 +22711,9 @@ mod tests {
         assert_eq!(v.lib.last_image, v.current);
         // The following folder generation replaces both pending requests and old rows.
         let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("old");
-        let second = dir.path().join("latest");
+        let base = crate::model::real_path(dir.path());
+        let first = base.join("old");
+        let second = base.join("latest");
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
         v.open(first);
@@ -22570,7 +22731,8 @@ mod tests {
     #[test]
     fn the_last_image_in_a_subfolder_opens_in_the_last_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("photos");
+        let base = crate::model::real_path(dir.path());
+        let root = base.join("photos");
         let sub = root.join("trip");
         std::fs::create_dir_all(&sub).unwrap();
         let image = sub.join("a.jpg");
@@ -22587,7 +22749,7 @@ mod tests {
         assert_eq!(v.folder, Some(root.clone()));
         assert_eq!(v.current, Some(image.clone()));
         // An image outside the folder is not shown there.
-        v.open_in(root.clone(), dir.path().join("elsewhere.jpg"));
+        v.open_in(root.clone(), base.join("elsewhere.jpg"));
         while v.pending_open.is_some() {
             v.retire.pump();
             v.begin_open();
@@ -22728,7 +22890,8 @@ mod tests {
     #[test]
     fn back_returns_to_the_folder_page_filter_and_round_left_by_show() {
         let dir = tempfile::tempdir().unwrap();
-        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        let base = crate::model::real_path(dir.path());
+        let (one, two) = (base.join("one"), base.join("two"));
         std::fs::create_dir_all(&one).unwrap();
         std::fs::create_dir_all(&two).unwrap();
         for i in 0..40 {
@@ -23092,7 +23255,8 @@ mod tests {
     #[test]
     fn images_chosen_for_moving_are_dropped_when_another_folder_opens() {
         let dir = tempfile::tempdir().unwrap();
-        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        let base = crate::model::real_path(dir.path());
+        let (first, second) = (base.join("first"), base.join("second"));
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
         let ctx = egui::Context::default();
@@ -23259,16 +23423,17 @@ mod tests {
     fn the_shuffle_round_goes_on_after_a_restart_with_images_deleted_meanwhile() {
         let ctx = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
+        let base = crate::model::real_path(dir.path());
         let files: Vec<PathBuf> = (1..=20)
             .map(|i| {
-                let p = dir.path().join(format!("{i:02}.jpg"));
+                let p = base.join(format!("{i:02}.jpg"));
                 std::fs::write(&p, b"x").unwrap();
                 p
             })
             .collect();
         let open = |v: &mut Viewer, image: Option<PathBuf>, list: &[PathBuf]| {
             v.lib.settings.order = crate::model::Order::Shuffle;
-            v.open_request(dir.path().to_path_buf(), false, image);
+            v.open_request(base.clone(), false, image);
             v.begin_open();
             v.files_arrived(list.iter().cloned().collect());
             finish_view(v, &ctx);

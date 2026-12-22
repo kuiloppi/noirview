@@ -1445,6 +1445,92 @@ pub fn plain_path(path: &Path) -> PathBuf {
         _ => path.to_path_buf(),
     }
 }
+/// `path` as Windows itself writes it: each name with its stored letter case
+/// and in full (not a short 8.3 name), `\` between them, no `\\?\` before.
+/// Images are known by their path, so a folder typed in another way must not
+/// make second ones of them. The drive letter and links on the way stay
+/// (nothing is resolved), as does the name of a network share. Unchanged
+/// when it cannot be read, and elsewhere than on Windows.
+pub fn real_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let Ok(full) = std::path::absolute(path) else {
+            return path.to_path_buf();
+        };
+        let real = respell(&plain_path(&full), stored_name);
+        if real.as_os_str() == path.as_os_str() {
+            return real;
+        }
+        // The very same file or folder still (a case-sensitive folder may
+        // have both spellings; an end Windows trims may be part of a name).
+        match (std::fs::canonicalize(path), std::fs::canonicalize(&real)) {
+            (Ok(a), Ok(b)) if a.as_os_str() == b.as_os_str() => real,
+            _ => path.to_path_buf(),
+        }
+    }
+    #[cfg(not(windows))]
+    path.to_path_buf()
+}
+/// `path` with each name below its root as `stored` has it (asked with the
+/// path up to that name; none: as given), and the drive letter in capitals.
+#[cfg(any(windows, test))]
+fn respell(path: &Path, stored: impl Fn(&Path) -> Option<std::ffi::OsString>) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut out = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(letter) => {
+                    out.push(format!("{}:", char::from(letter).to_ascii_uppercase()))
+                }
+                _ => {
+                    out.push(prefix.as_os_str());
+                    // A share alone has no separator after it.
+                    if parts.clone().nth(1).is_none() {
+                        return out;
+                    }
+                }
+            },
+            Component::Normal(name) => {
+                let given = out.join(name);
+                match stored(&given) {
+                    Some(name) => out.push(name),
+                    None => out = given,
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+/// The last name of `path` as its folder has it.
+#[cfg(windows)]
+fn stored_name(path: &Path) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // These would search; no name has them.
+    if wide
+        .iter()
+        .any(|c| b"*?<>\"".iter().any(|w| u16::from(*w) == *c))
+    {
+        return None;
+    }
+    wide.push(0);
+    let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // The path ends in a zero, and the search is closed at once.
+    unsafe {
+        let search = FindFirstFileW(wide.as_ptr(), &mut found);
+        if search == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        FindClose(search);
+    }
+    let length = found.cFileName.iter().position(|c| *c == 0)?;
+    (length > 0).then(|| std::ffi::OsString::from_wide(&found.cFileName[..length]))
+}
 /// Whether `path` is `root` or inside it (on Windows case-insensitive,
 /// without the `\\?\` prefix).
 pub fn path_under(path: &Path, root: &Path) -> bool {
@@ -3176,6 +3262,91 @@ fn listing_key(path: &Path) -> std::ffi::OsString {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_typed_path_gets_the_stored_names() {
+        let stored = |path: &Path| match path.file_name()?.to_str()? {
+            "summer" => Some("Summer".into()),
+            "LONGNA~1.JPG" => Some("Long name.jpg".into()),
+            _ => None,
+        };
+        // Each name is asked with the path corrected so far; an unknown one
+        // stays as given.
+        assert_eq!(
+            respell(Path::new("/photos/summer/x/LONGNA~1.JPG"), stored),
+            PathBuf::from("/photos/Summer/x/Long name.jpg")
+        );
+        assert_eq!(respell(Path::new("/"), stored), PathBuf::from("/"));
+    }
+    /// The same folder and image have one path, however they were typed.
+    #[cfg(windows)]
+    #[test]
+    fn a_typed_folder_is_as_windows_writes_it() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let dir = tempfile::tempdir().unwrap();
+        let base = real_path(dir.path());
+        assert!(base.is_dir());
+        let folder = base.join("Summer Trip Ä");
+        std::fs::create_dir(&folder).unwrap();
+        let image = folder.join("First Image.JPG");
+        std::fs::write(&image, b"x").unwrap();
+        for real in [&folder, &image] {
+            let text = real.to_str().unwrap();
+            for typed in [
+                text.to_owned(),
+                text.to_lowercase(),
+                text.to_uppercase(),
+                text.replace('\\', "/"),
+                format!(r"\\?\{text}"),
+                format!(
+                    r"{}\.\..\{}",
+                    folder.display(),
+                    &text[base.to_str().unwrap().len() + 1..]
+                ),
+            ] {
+                assert_eq!(
+                    real_path(Path::new(&typed)).as_os_str(),
+                    real.as_os_str(),
+                    "{typed}"
+                );
+            }
+            // Its short name, on a drive that has them.
+            let wide: Vec<u16> = real.as_os_str().encode_wide().chain([0]).collect();
+            let mut short = [0u16; 1024];
+            let length = unsafe {
+                windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+                    wide.as_ptr(),
+                    short.as_mut_ptr(),
+                    short.len() as u32,
+                )
+            } as usize;
+            assert!(length > 0 && length < short.len());
+            let short = PathBuf::from(std::ffi::OsString::from_wide(&short[..length]));
+            assert_eq!(real_path(&short).as_os_str(), real.as_os_str(), "{short:?}");
+        }
+        assert_eq!(
+            real_path(&PathBuf::from(format!("{}\\", folder.display()))).as_os_str(),
+            folder.as_os_str()
+        );
+        // The drive itself, and what is not there.
+        let drive: String = base.to_str().unwrap().chars().take(3).collect();
+        assert_eq!(
+            real_path(Path::new(&drive.to_lowercase())).as_os_str(),
+            drive.to_uppercase().as_str()
+        );
+        let missing = folder.join("missing");
+        assert_eq!(real_path(&missing), missing);
+        // A share alone and a folder on it (nothing there answers).
+        let none = |_: &Path| None;
+        for path in [
+            r"\\server\share",
+            r"\\server\share\Photos",
+            r"C:\",
+            r"C:\a\b",
+        ] {
+            assert_eq!(respell(Path::new(path), none).as_os_str(), path);
+        }
+        assert_eq!(respell(Path::new("c:/a/b/"), none).as_os_str(), r"C:\a\b");
+    }
     #[test]
     fn a_shown_path_colours_its_last_folders() {
         let t = |folders, no_slashes| PathTail {
