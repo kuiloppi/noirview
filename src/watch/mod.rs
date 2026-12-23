@@ -65,6 +65,10 @@ pub struct Batch {
     pub thumbnails: u64,
     pub keywords: u64,
     pub first_views: u64,
+    /// Images that had their first view already.
+    pub first_views_there: u64,
+    /// Watched folders these images are in.
+    pub folders: u64,
     pub secs: u64,
 }
 impl Batch {
@@ -80,13 +84,18 @@ impl Batch {
         } else {
             String::new()
         };
-        let first_views = if self.first_views > 0 {
-            format!(", {} first views made", self.first_views)
+        let first_views = match (self.first_views, self.first_views_there) {
+            (0, 0) => String::new(),
+            (made, 0) => format!(", {made} first views made"),
+            (made, there) => format!(", {made} first views made ({there} already there)"),
+        };
+        let folders = if self.folders > 0 {
+            format!(" in {} watched folder(s)", self.folders)
         } else {
             String::new()
         };
         format!(
-            "{} image(s) checked, {} thumbnails made{first_views}, {} keywords read in {time}{rate}",
+            "{} image(s) checked{folders}, {} thumbnails made{first_views}, {} keywords read in {time}{rate}",
             self.images, self.thumbnails, self.keywords
         )
     }
@@ -110,6 +119,9 @@ pub struct Status {
     pub thumbnails: u64,
     pub keywords: u64,
     pub first_views: u64,
+    /// Images checked that had their first view already (made by the open
+    /// folder's own pass, or earlier).
+    pub first_views_there: u64,
     /// Images whose keywords the folder listing showed current (no check of
     /// their own).
     pub current_from_listing: u64,
@@ -315,7 +327,9 @@ pub struct Engine {
     writes: Vec<Vec<(Vec<u8>, CachedKeywords)>>,
     last_flush: Instant,
     /// Start of the current batch and the counters then.
-    batch: Option<(Instant, [u64; 4])>,
+    batch: Option<(Instant, [u64; 5])>,
+    /// The watched folders of the batch in progress.
+    batch_roots: HashSet<usize>,
 }
 
 impl Engine {
@@ -376,6 +390,7 @@ impl Engine {
             writes: vec![vec![]; roots],
             last_flush: Instant::now(),
             batch: None,
+            batch_roots: HashSet::new(),
         })
     }
     fn stopping(&self) -> bool {
@@ -814,7 +829,8 @@ impl Engine {
                 if stamp.reusable() && index.get_any(path, &stamp)?.is_some() {
                     return Ok(false);
                 }
-                if let Some(row) = keyword_index::read_verified(path, stamp, crate::metadata::read)?
+                if let Some(row) =
+                    keyword_index::read_verified(path, stamp, crate::metadata::read_all)?
                 {
                     self.writes[root].push((keyword_index::key(path), row));
                 }
@@ -870,6 +886,7 @@ impl Engine {
         }
         match step.first_view {
             crate::pregen::FirstView::Made => self.update(|s| s.first_views += 1),
+            crate::pregen::FirstView::Present => self.update(|s| s.first_views_there += 1),
             crate::pregen::FirstView::Missing if step.outcome != Outcome::Failed => {
                 self.set_short(root, [false, true]);
                 self.update(|s| s.first_views_missing += 1)
@@ -993,13 +1010,15 @@ impl Engine {
         }
     }
     fn batch_progress(&self) -> Option<Batch> {
-        let (started, [checked, thumbnails, keywords, first_views]) = self.batch?;
+        let (started, [checked, thumbnails, keywords, first_views, there]) = self.batch?;
         let s = self.status.lock().unwrap();
         Some(Batch {
             images: s.checked - checked,
             thumbnails: s.thumbnails - thumbnails,
             keywords: s.keywords - keywords,
             first_views: s.first_views - first_views,
+            first_views_there: s.first_views_there - there,
+            folders: self.batch_roots.len() as u64,
             secs: started.elapsed().as_secs(),
         })
     }
@@ -1071,9 +1090,17 @@ impl Engine {
                     let s = self.status.lock().unwrap();
                     self.batch = Some((
                         Instant::now(),
-                        [s.checked, s.thumbnails, s.keywords, s.first_views],
+                        [
+                            s.checked,
+                            s.thumbnails,
+                            s.keywords,
+                            s.first_views,
+                            s.first_views_there,
+                        ],
                     ));
+                    self.batch_roots.clear();
                 }
+                self.batch_roots.insert(root);
                 let at = &self.setup.folders[root].path;
                 self.update(|s| {
                     s.state = "working".into();
@@ -1334,6 +1361,7 @@ mod tests {
         assert_eq!((s.keywords, s.failed, s.checked), (4, 0, 4));
         let batch = s.last_batch.unwrap();
         assert_eq!((batch.images, batch.thumbnails, batch.keywords), (4, 4, 4));
+        assert_eq!(batch.folders, 1);
         assert!(s.batch.is_none());
         assert_eq!(s.last_check.unwrap().changed, 2);
         // Keyword rows are under the watched folder, as the viewer opens it.
@@ -1574,6 +1602,31 @@ mod tests {
         proxies.flush();
         let token = proxies.token(&root.join("new.png"), crate::thumbnail_cache::Kind::Proxy);
         assert!(proxies.contains(&token.unwrap()));
+    }
+
+    #[test]
+    fn a_batch_tells_what_was_there_already() {
+        let mut batch = Batch {
+            images: 1077,
+            folders: 3,
+            first_views: 15,
+            first_views_there: 4,
+            secs: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            batch.describe(),
+            "1077 image(s) checked in 3 watched folder(s), 0 thumbnails made, 15 first views made (4 already there), 0 keywords read in 4 s"
+        );
+        batch.first_views_there = 0;
+        assert!(batch
+            .describe()
+            .contains(", 15 first views made, 0 keywords"));
+        batch.first_views = 0;
+        assert!(!batch.describe().contains("first views"));
+        // Written by an earlier version: without the new figures.
+        let old: Batch = serde_json::from_str(r#"{"images":2,"thumbnails":1}"#).unwrap();
+        assert!(old.describe().starts_with("2 image(s) checked, 1 thumb"));
     }
 
     #[test]

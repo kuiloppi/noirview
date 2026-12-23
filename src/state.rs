@@ -3,6 +3,7 @@
 use crate::{
     identity::{self, MarkRecord, Snapshot},
     model::{Library, PhotoMeta},
+    ratings::Mark,
     storage::Store,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -63,6 +64,7 @@ fn open_with_seed(store: &Store, seed: Option<&Library>) -> Result<Connection> {
             CREATE INDEX image_keywords_by_keyword ON image_keywords(keyword_id,image_id);
             CREATE TABLE image_identity(image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE, identity TEXT NOT NULL);
             CREATE TABLE file_marks(identity TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE image_ratings(path TEXT PRIMARY KEY, rating INTEGER NOT NULL) WITHOUT ROWID;
             PRAGMA user_version=1;")?;
         write_header(&tx, initial)?;
         for (path, meta) in initial.photos.iter() {
@@ -71,6 +73,9 @@ fn open_with_seed(store: &Store, seed: Option<&Library>) -> Result<Connection> {
         for (id, record) in initial.tracked_marks.iter() {
             write_mark(&tx, id, Some(record))?;
         }
+        for (path, mark) in initial.ratings.iter() {
+            write_rating(&tx, path, Some(*mark))?;
+        }
         tx.commit()?;
     } else {
         // Missing state is corruption, never permission to replace user data.
@@ -78,7 +83,8 @@ fn open_with_seed(store: &Store, seed: Option<&Library>) -> Result<Connection> {
             connection.query_row("SELECT header FROM app_state WHERE id=1", [], |r| r.get(0))?;
         let tx = connection.transaction()?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS image_identity(image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE, identity TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS file_marks(identity TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;")?;
+            CREATE TABLE IF NOT EXISTS file_marks(identity TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS image_ratings(path TEXT PRIMARY KEY, rating INTEGER NOT NULL) WITHOUT ROWID;")?;
         tx.commit()?;
     }
     Ok(connection)
@@ -204,9 +210,27 @@ fn read_rows(connection: &Connection, whole: bool) -> Result<Library> {
                 .set(id, Some(serde_json::from_str(&record)?));
         }
     }
+    // Made since 0.1.169.
+    let rated: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='image_ratings' AND type='table')",
+        [],
+        |r| r.get(0),
+    )?;
+    if rated {
+        let mut q = tx.prepare("SELECT path,rating FROM image_ratings")?;
+        let mut rows = q.query([])?;
+        while let Some(row) = rows.next()? {
+            let path: PathBuf = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+            let mark = i8::try_from(row.get::<_, i64>(1)?)
+                .ok()
+                .and_then(Mark::from_rating);
+            library.ratings.set(&path, mark);
+        }
+    }
     library.sync_marks(None);
     library.photos.clear_changes();
     library.tracked_marks.clear_changes();
+    library.ratings.clear_changes();
     tx.commit()?;
     Ok(library)
 }
@@ -473,6 +497,22 @@ fn write_mark(connection: &Connection, id: &str, record: Option<&MarkRecord>) ->
     }
     Ok(())
 }
+/// The mark the image at `path` was last known to say itself.
+fn write_rating(connection: &Connection, path: &Path, mark: Option<Mark>) -> Result<()> {
+    if !crate::model::savable(path) {
+        return Ok(());
+    }
+    let path = serde_json::to_string(path)?;
+    match mark {
+        Some(mark) => connection.execute(
+            "INSERT INTO image_ratings(path,rating) VALUES(?1,?2)
+            ON CONFLICT(path) DO UPDATE SET rating=excluded.rating",
+            params![path, mark.rating()],
+        )?,
+        None => connection.execute("DELETE FROM image_ratings WHERE path=?1", [path])?,
+    };
+    Ok(())
+}
 fn remove_owned_mark(connection: &Connection, id: &str, path: &Path) -> Result<()> {
     let record: Option<String> = connection
         .query_row(
@@ -496,13 +536,16 @@ pub fn replace(store: &Store, library: &Library) -> Result<()> {
 }
 fn replace_connection(connection: &mut Connection, library: &Library) -> Result<()> {
     let tx = connection.transaction()?;
-    tx.execute_batch("DELETE FROM image_keywords; DELETE FROM images; DELETE FROM keywords; DELETE FROM file_marks;")?;
+    tx.execute_batch("DELETE FROM image_keywords; DELETE FROM images; DELETE FROM keywords; DELETE FROM file_marks; DELETE FROM image_ratings;")?;
     write_header(&tx, library)?;
     for (path, meta) in library.photos.iter() {
         write_photo(&tx, path, Some(meta))?;
     }
     for (id, record) in library.tracked_marks.iter() {
         write_mark(&tx, id, Some(record))?;
+    }
+    for (path, mark) in library.ratings.iter() {
+        write_rating(&tx, path, Some(*mark))?;
     }
     tx.commit()?;
     Ok(())
@@ -537,6 +580,7 @@ struct Patch {
     header: Option<Library>,
     photos: BTreeMap<PathBuf, Option<PhotoMeta>>,
     marks: BTreeMap<String, Option<MarkRecord>>,
+    ratings: BTreeMap<PathBuf, Option<Mark>>,
     /// Files no longer needed once this is saved (the keyword queue whose
     /// rewritten images' marks are in it).
     remove: Vec<PathBuf>,
@@ -547,6 +591,7 @@ impl Patch {
         self.header = Some(library.header());
         self.merge_photos(library.photos.take_changes());
         self.marks.extend(library.tracked_marks.take_changes());
+        self.ratings.extend(library.ratings.take_changes());
     }
     fn merge(&mut self, newer: Self) {
         if newer.header.is_some() {
@@ -554,6 +599,7 @@ impl Patch {
         }
         self.merge_photos(newer.photos);
         self.marks.extend(newer.marks);
+        self.ratings.extend(newer.ratings);
         self.remove.extend(newer.remove);
     }
     fn merge_photos(&mut self, photos: BTreeMap<PathBuf, Option<PhotoMeta>>) {
@@ -594,6 +640,9 @@ impl Patch {
             if !rebound.contains(id) {
                 write_mark(&tx, id, record.as_ref())?;
             }
+        }
+        for (path, mark) in &self.ratings {
+            write_rating(&tx, path, *mark)?;
         }
         tx.commit()?;
         for file in &self.remove {

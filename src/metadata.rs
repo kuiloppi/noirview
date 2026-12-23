@@ -35,7 +35,72 @@ fn extract(e: &Element, tags: &mut BTreeSet<String>, subject: bool) {
         }
     }
 }
-fn merge_xmp(old: Option<&[u8]>, tags: &BTreeSet<String>) -> Result<Vec<u8>> {
+/// What an image says of itself: its keywords and its rating (`xmp:Rating`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub tags: BTreeSet<String>,
+    pub rating: Option<i8>,
+}
+impl From<BTreeSet<String>> for Found {
+    fn from(tags: BTreeSet<String>) -> Self {
+        Self { tags, rating: None }
+    }
+}
+/// What a save changes; the rest of the metadata stays as it is.
+#[derive(Clone, Copy, Default)]
+struct Edit<'a> {
+    tags: Option<&'a BTreeSet<String>>,
+    rating: Option<i8>,
+}
+impl<'a> Edit<'a> {
+    fn tags(tags: &'a BTreeSet<String>) -> Self {
+        Self {
+            tags: Some(tags),
+            rating: None,
+        }
+    }
+}
+const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/";
+/// The packet's `xmp:Rating`, an attribute or an element of its own (other
+/// ratings, such as Microsoft's percentage, are something else).
+fn rating_of(xmp: &[u8]) -> Option<i8> {
+    use quick_xml::{events::Event, name::ResolveResult, NsReader};
+    // Most images have none: nothing more to parse.
+    if !xmp.windows(6).any(|w| w == b"Rating") {
+        return None;
+    }
+    fn number(text: &[u8]) -> Option<i8> {
+        let value: f32 = std::str::from_utf8(text).ok()?.trim().parse().ok()?;
+        value
+            .is_finite()
+            .then(|| value.round().clamp(-1., 127.) as i8)
+    }
+    let mut reader = NsReader::from_reader(xmp);
+    let mut inside = false;
+    loop {
+        let (ns, event) = reader.read_resolved_event().ok()?;
+        let own = matches!(&ns, ResolveResult::Bound(n) if n.as_ref() == XMP_NS);
+        let start = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => {
+                for attribute in e.attributes().flatten() {
+                    let (ns, name) = reader.resolver().resolve_attribute(attribute.key);
+                    if matches!(ns, ResolveResult::Bound(n) if n.as_ref() == XMP_NS)
+                        && name.as_ref() == b"Rating"
+                    {
+                        return number(&attribute.value);
+                    }
+                }
+                inside = start && own && e.local_name().as_ref() == b"Rating";
+            }
+            Event::Text(text) if inside => return number(&text),
+            Event::End(_) => inside = false,
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+fn merge_xmp(old: Option<&[u8]>, edit: Edit) -> Result<Vec<u8>> {
     use quick_xml::{
         events::{BytesEnd, BytesStart, BytesText, Event},
         name::ResolveResult,
@@ -64,8 +129,22 @@ fn merge_xmp(old: Option<&[u8]>, tags: &BTreeSet<String>) -> Result<Vec<u8>> {
         writer.write_event(Event::End(BytesEnd::new("dc:subject")))?;
         Ok(())
     }
+    fn added(writer: &mut Writer<Vec<u8>>, edit: Edit) -> Result<()> {
+        if let Some(tags) = edit.tags {
+            subject(writer, tags)?;
+        }
+        if let Some(rating) = edit.rating {
+            let mut start = BytesStart::new("xmp:Rating");
+            start.push_attribute(("xmlns:xmp", "http://ns.adobe.com/xap/1.0/"));
+            writer.write_event(Event::Start(start))?;
+            writer.write_event(Event::Text(BytesText::new(&rating.to_string())))?;
+            writer.write_event(Event::End(BytesEnd::new("xmp:Rating")))?;
+        }
+        Ok(())
+    }
     loop {
         let (ns, event) = reader.read_resolved_event()?;
+        let xmp = matches!(&ns,ResolveResult::Bound(n) if n.as_ref()==XMP_NS);
         let dc = matches!(&ns,ResolveResult::Bound(n) if n.as_ref()==b"http://purl.org/dc/elements/1.1/");
         let rdf = matches!(&ns,ResolveResult::Bound(n) if n.as_ref()==b"http://www.w3.org/1999/02/22-rdf-syntax-ns#");
         if skip > 0 {
@@ -77,20 +156,54 @@ fn merge_xmp(old: Option<&[u8]>, tags: &BTreeSet<String>) -> Result<Vec<u8>> {
             }
             continue;
         }
+        // Written anew at the first Description: a rating given as an
+        // attribute (as most programs do) goes.
+        let unrated = |e: BytesStart<'static>| -> Result<BytesStart<'static>> {
+            let rated = |key| {
+                let (ns, name) = reader.resolver().resolve_attribute(key);
+                matches!(ns, ResolveResult::Bound(n) if n.as_ref() == XMP_NS)
+                    && name.as_ref() == b"Rating"
+            };
+            if edit.rating.is_none() || !e.attributes().flatten().any(|a| rated(a.key)) {
+                return Ok(e);
+            }
+            let mut kept = BytesStart::new(std::str::from_utf8(e.name().as_ref())?.to_owned());
+            for attribute in e.attributes() {
+                let attribute = attribute?;
+                if !rated(attribute.key) {
+                    kept.push_attribute(attribute);
+                }
+            }
+            Ok(kept)
+        };
+        let (tags, rating) = (edit.tags.is_some(), edit.rating.is_some());
+        let replaced = |name: &[u8]| {
+            (tags && dc && name == b"subject") || (rating && xmp && name == b"Rating")
+        };
         match event {
-            Event::Start(e) if dc && e.local_name().as_ref() == b"subject" => skip = 1,
-            Event::Empty(e) if dc && e.local_name().as_ref() == b"subject" => {}
+            Event::Start(e) if replaced(e.local_name().as_ref()) => skip = 1,
+            Event::Empty(e) if replaced(e.local_name().as_ref()) => {}
             Event::Start(e) if !inserted && rdf && e.local_name().as_ref() == b"Description" => {
+                let e = unrated(e.into_owned())?;
                 writer.write_event(Event::Start(e))?;
-                subject(&mut writer, tags)?;
+                added(&mut writer, edit)?;
                 inserted = true;
             }
             Event::Empty(e) if !inserted && rdf && e.local_name().as_ref() == b"Description" => {
                 let end = e.to_end().into_owned();
+                let e = unrated(e.into_owned())?;
                 writer.write_event(Event::Start(e))?;
-                subject(&mut writer, tags)?;
+                added(&mut writer, edit)?;
                 writer.write_event(Event::End(end))?;
                 inserted = true;
+            }
+            Event::Start(e) => {
+                let e = unrated(e.into_owned())?;
+                writer.write_event(Event::Start(e))?;
+            }
+            Event::Empty(e) => {
+                let e = unrated(e.into_owned())?;
+                writer.write_event(Event::Empty(e))?;
             }
             Event::Eof => break,
             other => writer.write_event(other)?,
@@ -471,29 +584,40 @@ fn webp_stream(reader: &mut (impl std::io::Read + std::io::Seek)) -> Result<Opti
     Ok(None)
 }
 pub fn read(path: &Path) -> Result<BTreeSet<String>> {
-    let side = sidecar(path);
-    let side_bytes = side_bytes(&side)?.unwrap_or_default();
-    let mut tags = BTreeSet::new();
-    let xmp = if !side_bytes.is_empty() {
-        Some(side_bytes)
-    } else {
-        match extension(path).as_str() {
-            "png" => png_stream(&mut fs::File::open(path)?)?,
+    Ok(read_all(path)?.tags)
+}
+/// The image's keywords and rating: its `.xmp` file's, if it has one.
+pub fn read_all(path: &Path) -> Result<Found> {
+    let side = side_bytes(&sidecar(path))?;
+    found_in(&extension(path), side, || Ok(fs::File::open(path)?))
+}
+/// What an image of the type `ext` says, `side` being its `.xmp` file.
+fn found_in<R: std::io::Read + std::io::Seek>(
+    ext: &str,
+    side: Option<Vec<u8>>,
+    open: impl FnOnce() -> Result<R>,
+) -> Result<Found> {
+    let mut found = Found::default();
+    let xmp = match side.filter(|side| !side.is_empty()) {
+        Some(side) => Some(side),
+        None => match ext {
+            "png" => png_stream(&mut open()?)?,
             "jpg" | "jpeg" => {
-                let (xmp, xp) = jpeg_stream(&mut fs::File::open(path)?)?;
-                tags.extend(xp);
+                let (xmp, words) = jpeg_stream(&mut open()?)?;
+                found.tags.extend(words);
                 xmp
             }
-            "webp" => webp_stream(&mut fs::File::open(path)?)?,
+            "webp" => webp_stream(&mut open()?)?,
             // Formats using sidecars need no access to image pixels at all.
             _ => None,
-        }
+        },
     };
     if let Some(bytes) = xmp {
         let root = Element::parse(bytes.as_slice())?;
-        extract(&root, &mut tags, false);
+        extract(&root, &mut found.tags, false);
+        found.rating = rating_of(&bytes);
     }
-    Ok(tags)
+    Ok(found)
 }
 fn extension(path: &Path) -> String {
     path.extension()
@@ -507,7 +631,7 @@ fn extension(path: &Path) -> String {
 pub struct ImageReplaced;
 impl std::fmt::Display for ImageReplaced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The keywords are in the image, but saving them was not finished")
+        f.write_str("The change is in the image, but saving it was not finished")
     }
 }
 pub fn write(path: &Path, tags: &BTreeSet<String>) -> Result<()> {
@@ -519,13 +643,65 @@ pub fn write(path: &Path, tags: &BTreeSet<String>) -> Result<()> {
                 || (c >= ' ' && c != '\u{fffe}' && c != '\u{ffff}'))),
         "Tags must contain 1–1024 bytes, without surrounding spaces or invalid XML characters"
     );
-    write_with_check(path, tags, || {})
+    write_with_check(path, Edit::tags(tags), || {})
 }
-fn write_with_check(
-    path: &Path,
-    tags: &BTreeSet<String>,
-    before_commit: impl FnOnce(),
-) -> Result<()> {
+/// Favorite/Elite as the image's rating (`xmp:Rating`; none: 0, if the image
+/// has one of those). What the image says then, and whether it was written:
+/// one that says so already is not touched.
+pub fn write_mark(path: &Path, mark: Option<crate::ratings::Mark>) -> Result<(Found, bool)> {
+    let now = read_all(path)?;
+    let marked = (now.rating).is_some_and(|r| crate::ratings::Mark::from_rating(r).is_some());
+    let rating = match mark {
+        Some(mark) => mark.rating(),
+        None if marked => 0,
+        None => return Ok((now, false)),
+    };
+    if now.rating == Some(rating) {
+        return Ok((now, false));
+    }
+    let edit = Edit {
+        tags: None,
+        rating: Some(rating),
+    };
+    write_with_check(path, edit, || {})?;
+    let rating = Some(rating);
+    Ok((Found { rating, ..now }, true))
+}
+/// The parts of an image file that are not XMP.
+fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
+    Ok(match ext {
+        "png" => png_parts(data)?
+            .into_iter()
+            .filter(|(kind, body)| *kind != b"iTXt" || !body.starts_with(XMP_KEY.as_bytes()))
+            .flat_map(|(kind, body)| [kind, body])
+            .collect(),
+        "jpg" | "jpeg" => {
+            let (parts, scan) = jpeg_parts(data)?;
+            parts
+                .iter()
+                .filter(|p| p.marker != 0xe1 || !p.body.starts_with(JPEG_XMP))
+                .map(|p| p.raw)
+                .chain([scan])
+                .collect()
+        }
+        _ => {
+            let mut chunks = vec![];
+            let mut i = 12;
+            while i + 8 <= data.len() {
+                let len = u32::from_le_bytes(data[i + 4..i + 8].try_into()?) as usize;
+                let end = i + 8 + len + len % 2;
+                let chunk = data.get(i..end).context("Invalid WebP chunk")?;
+                // The header (VP8X) says that there is XMP now.
+                if !matches!(&chunk[..4], b"XMP " | b"VP8X") {
+                    chunks.push(chunk);
+                }
+                i = end;
+            }
+            chunks
+        }
+    })
+}
+fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Result<()> {
     use std::io::{Read, Write};
     let mut source = fs::File::open(path)?;
     let before = source.metadata()?;
@@ -542,7 +718,7 @@ fn write_with_check(
     let output = match ext.as_str() {
         "png" => {
             let parts = png_parts(&original)?;
-            let xmp = merge_xmp(png_xmp(&parts)?, tags)?;
+            let xmp = merge_xmp(png_xmp(&parts)?, edit)?;
             let mut out = PNG_SIG.to_vec();
             let mut body = XMP_KEY.as_bytes().to_vec();
             body.extend_from_slice(&[0, 0, 0, 0, 0]);
@@ -574,17 +750,23 @@ fn write_with_check(
                     old_exif = Some(p.body);
                 }
             }
-            let xmp = merge_xmp(old_xmp, tags)?;
-            let exif = crate::xpkeywords::write(old_exif, tags)?;
+            let mut xmp = merge_xmp(old_xmp, edit)?;
             let photoshop = parts
                 .iter()
                 .filter(|p| p.marker == 0xed && p.body.starts_with(crate::iptc::PHOTOSHOP))
                 .map(|p| p.body)
                 .collect::<Vec<_>>();
-            let iptc = crate::iptc::write(&photoshop, tags)?;
-            jpeg_digest = iptc.digest;
-            let xmp = sync_iptc_digest(&xmp, jpeg_digest.as_deref())?;
-            let mut photoshop_out = iptc.bodies.iter();
+            // Keywords are in the EXIF and IPTC too; a rating leaves them be.
+            let mut exif = None;
+            let mut iptc = None;
+            if let Some(tags) = edit.tags {
+                exif = Some(crate::xpkeywords::write(old_exif, tags)?);
+                let written = crate::iptc::write(&photoshop, tags)?;
+                jpeg_digest = written.digest;
+                xmp = sync_iptc_digest(&xmp, jpeg_digest.as_deref())?;
+                iptc = Some(written.bodies);
+            }
+            let mut photoshop_out = iptc.iter().flatten();
             let mut xmp_body = JPEG_XMP.to_vec();
             xmp_body.extend(xmp);
             let mut out = b"\xff\xd8".to_vec();
@@ -595,10 +777,16 @@ fn write_with_check(
                 if p.marker == 0xe1 && p.body.starts_with(JPEG_XMP) {
                     jpeg_app1(&mut out, &xmp_body)?;
                     wrote_xmp = true;
-                } else if p.marker == 0xe1 && p.body.starts_with(crate::xpkeywords::EXIF) {
-                    jpeg_app1(&mut out, &exif)?;
+                } else if let Some(exif) = exif
+                    .as_ref()
+                    .filter(|_| p.marker == 0xe1 && p.body.starts_with(crate::xpkeywords::EXIF))
+                {
+                    jpeg_app1(&mut out, exif)?;
                     wrote_exif = true;
-                } else if p.marker == 0xed && p.body.starts_with(crate::iptc::PHOTOSHOP) {
+                } else if iptc.is_some()
+                    && p.marker == 0xed
+                    && p.body.starts_with(crate::iptc::PHOTOSHOP)
+                {
                     jpeg_app(
                         &mut out,
                         0xed,
@@ -610,7 +798,7 @@ fn write_with_check(
                     out.extend_from_slice(p.raw);
                 }
             }
-            if !wrote_exif {
+            if let Some(exif) = exif.filter(|_| !wrote_exif) {
                 jpeg_app1(&mut out, &exif)?;
             }
             if !wrote_xmp {
@@ -623,7 +811,7 @@ fn write_with_check(
             Some(out)
         }
         "webp" => {
-            let xmp = merge_xmp(webp_xmp(&original)?, tags)?;
+            let xmp = merge_xmp(webp_xmp(&original)?, edit)?;
             let (w, h) = image::image_dimensions(path)?;
             ensure!(
                 w > 0 && h > 0 && w <= 0x1000000 && h <= 0x1000000,
@@ -676,7 +864,7 @@ fn write_with_check(
     };
     let side_output = if output.is_none() || old_side.is_some() {
         Some(sync_iptc_digest(
-            &merge_xmp(old_side.as_deref(), tags)?,
+            &merge_xmp(old_side.as_deref(), edit)?,
             jpeg_digest.as_deref(),
         )?)
     } else {
@@ -692,36 +880,41 @@ fn write_with_check(
             "XMP sidecar is read-only; originals preserved"
         );
     }
-    // Verify the future authoritative keyword set before publishing either file.
-    let mut prepared_tags = BTreeSet::new();
-    let prepared_xmp = if let Some(side) = &side_output {
-        Some(side.clone())
-    } else if let Some(bytes) = &output {
-        match ext.as_str() {
-            "jpg" | "jpeg" => {
-                let (xmp, xp) = jpeg_stream(&mut std::io::Cursor::new(bytes))?;
-                prepared_tags.extend(xp);
-                xmp
-            }
-            "png" => png_stream(&mut std::io::Cursor::new(bytes))?,
-            "webp" => webp_stream(&mut std::io::Cursor::new(bytes))?,
-            _ => None,
-        }
-    } else {
-        None
+    // Verify what the image will say before publishing either file. What it
+    // said may be unreadable only where new keywords replace it.
+    let said = found_in(&ext, old_side.clone(), || {
+        Ok(std::io::Cursor::new(&original[..]))
+    });
+    let expected = match (edit.tags, said) {
+        (Some(tags), said) => Found {
+            tags: tags.clone(),
+            rating: said.ok().and_then(|said| said.rating),
+        },
+        (None, said) => Found {
+            rating: edit.rating,
+            ..said?
+        },
     };
-    if let Some(xmp) = prepared_xmp {
+    if let Some(xmp) = &side_output {
         ensure!(
             xmp.len() as u64 <= MAX_XMP_BYTES,
             "XMP exceeds the 4 MiB editing limit"
         );
-        extract(&Element::parse(xmp.as_slice())?, &mut prepared_tags, false);
     }
+    let prepared = found_in(&ext, side_output.clone(), || {
+        Ok(std::io::Cursor::new(output.as_deref().unwrap_or_default()))
+    })?;
     ensure!(
-        prepared_tags == *tags,
+        prepared == expected,
         "Prepared keyword verification failed; originals preserved"
     );
-    if let Some(bytes) = &output {
+    if let (None, Some(bytes)) = (edit.tags, &output) {
+        // Nothing but the XMP differs: no need to decode the image.
+        ensure!(
+            payload(&ext, &original)? == payload(&ext, bytes)?,
+            "Image data changed during metadata update; original preserved"
+        );
+    } else if let Some(bytes) = &output {
         let a = image::load_from_memory(&original).context("Cannot validate original image")?;
         let b =
             image::load_from_memory(bytes).context("Metadata output failed image validation")?;
@@ -782,17 +975,32 @@ fn write_with_check(
             keep_created(temp.as_file(), &fs::metadata(&side)?);
         }
     }
+    // A mark is no edit of the picture: its place in the order by date
+    // modified stays. A moment later all the same, so that other programs
+    // (and NoirView's own index) see that the file changed.
+    if let (None, Some(temp), Ok(modified)) = (edit.tags, &image_temp, before.modified()) {
+        for later in [1, 2000] {
+            let time = modified + std::time::Duration::from_millis(later);
+            let set = temp
+                .as_file()
+                .set_times(fs::FileTimes::new().set_modified(time));
+            // Some file systems count in two seconds.
+            if set.is_err() || temp.as_file().metadata()?.modified()? != modified {
+                break;
+            }
+        }
+    }
     let replaced = image_temp.is_some();
     if let Some(temp) = image_temp {
-        temp.persist(path).map_err(|e| e.error)?;
+        put_in_place(temp, path, || ensure_unchanged(path, &before, &original))?;
     }
     let finished = (|| -> Result<()> {
         if let Some(temp) = side_temp {
-            temp.persist(&side).map_err(|e| e.error)?;
+            put_in_place(temp, &side, || Ok(()))?;
         }
         #[cfg(unix)]
         fs::File::open(path.parent().context("Missing parent directory")?)?.sync_all()?;
-        if read(path)? != *tags {
+        if read_all(path)? != expected {
             bail!("Keyword verification failed");
         }
         Ok(())
@@ -821,6 +1029,32 @@ fn keep_created(new: &fs::File, old: &fs::Metadata) {
         // Not every file system keeps it.
         let _ = new.set_times(fs::FileTimes::new().set_created(created));
     }
+}
+/// `temp` takes the place of `path`. Windows refuses that while a program has
+/// the file open (reading its thumbnail, say): tried for a while, as long as
+/// the file is still the one that was read.
+fn put_in_place(
+    mut temp: tempfile::NamedTempFile,
+    path: &Path,
+    unchanged: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match temp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if cfg!(windows) && tries < 20 && in_use(&e.error) => {
+                tries += 1;
+                temp = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                unchanged()?;
+            }
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+}
+/// Access denied, a sharing violation or a lock violation.
+fn in_use(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Result<()> {
     use std::io::Read;
@@ -920,7 +1154,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let words = BTreeSet::from(["one".to_owned()]);
         let exif = crate::xpkeywords::write(None, &words).unwrap();
-        let xmp = [JPEG_XMP, &merge_xmp(None, &words).unwrap()[..]].concat();
+        let xmp = [JPEG_XMP, &merge_xmp(None, Edit::tags(&words)).unwrap()[..]].concat();
         for (kind, block) in [("EXIF", exif), ("XMP", xmp)] {
             let path = dir.path().join(format!("{kind}.jpg"));
             jpeg(&path);
@@ -979,7 +1213,7 @@ mod tests {
         jpeg(&path);
         let xp = BTreeSet::from(["järvi".into(), "日本語".into(), "😀".into()]);
         insert(&path, &crate::xpkeywords::write(None, &xp).unwrap());
-        let old_xmp = merge_xmp(None, &BTreeSet::from(["XMP only".into()])).unwrap();
+        let old_xmp = merge_xmp(None, Edit::tags(&BTreeSet::from(["XMP only".into()]))).unwrap();
         insert(&path, &[JPEG_XMP, &old_xmp].concat());
         let original = fs::read(&path).unwrap();
         let (old_parts, old_scan) = jpeg_parts(&original).unwrap();
@@ -1031,7 +1265,7 @@ mod tests {
         );
         fs::write(
             sidecar(&path),
-            merge_xmp(None, &BTreeSet::from(["sidecar".into()])).unwrap(),
+            merge_xmp(None, Edit::tags(&BTreeSet::from(["sidecar".into()]))).unwrap(),
         )
         .unwrap();
         assert_eq!(read(&path).unwrap(), BTreeSet::from(["sidecar".into()]));
@@ -1102,7 +1336,11 @@ mod tests {
         }
         // A valid, authoritative empty subject must not let IPTC words reappear.
         fs::write(&path, original).unwrap();
-        fs::write(sidecar(&path), merge_xmp(None, &BTreeSet::new()).unwrap()).unwrap();
+        fs::write(
+            sidecar(&path),
+            merge_xmp(None, Edit::tags(&BTreeSet::new())).unwrap(),
+        )
+        .unwrap();
         assert!(read(&path).unwrap().is_empty());
         write(&path, &BTreeSet::new()).unwrap();
         fs::remove_file(sidecar(&path)).unwrap();
@@ -1138,7 +1376,8 @@ mod tests {
             }
             input.extend_from_slice(scan);
             fs::write(&path, &input).unwrap();
-            let side = merge_xmp(None, &BTreeSet::from(["authoritative".into()])).unwrap();
+            let side =
+                merge_xmp(None, Edit::tags(&BTreeSet::from(["authoritative".into()]))).unwrap();
             fs::write(sidecar(&path), &side).unwrap();
             let tags = if bodies.len() == 1 && bodies[0] == body {
                 BTreeSet::from(["ä".repeat(33)])
@@ -1186,7 +1425,8 @@ mod tests {
         // A folder in the sidecar's place, made just before the commit's
         // checks: refused, the image untouched.
         let side = sidecar(&p);
-        let e = write_with_check(&p, &tags, || fs::create_dir(&side).unwrap()).unwrap_err();
+        let e =
+            write_with_check(&p, Edit::tags(&tags), || fs::create_dir(&side).unwrap()).unwrap_err();
         assert!(e.downcast_ref::<ImageReplaced>().is_none());
         assert_eq!(fs::metadata(&p).unwrap().ino(), after.ino());
         // As the commit reports a sidecar that failed after the image.
@@ -1228,10 +1468,10 @@ mod tests {
         for change_side in [false, true] {
             jpeg(&path);
             let before = fs::read(&path).unwrap();
-            let side_before = merge_xmp(None, &BTreeSet::new()).unwrap();
+            let side_before = merge_xmp(None, Edit::tags(&BTreeSet::new())).unwrap();
             fs::write(sidecar(&path), &side_before).unwrap();
             let modified = fs::metadata(&path).unwrap().modified().unwrap();
-            let result = write_with_check(&path, &tags, || {
+            let result = write_with_check(&path, Edit::tags(&tags), || {
                 if change_side {
                     fs::write(sidecar(&path), b"externally changed sidecar").unwrap();
                 } else {
@@ -1294,7 +1534,7 @@ mod tests {
     #[test]
     fn xmp_edit_preserves_other_metadata() {
         let old=b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='photo' xmlns:dc='http://purl.org/dc/elements/1.1/'><dc:title>Keep me</dc:title><dc:subject><rdf:Bag><rdf:li>old</rdf:li></rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>";
-        let out = merge_xmp(Some(old), &BTreeSet::from(["new".into()])).unwrap();
+        let out = merge_xmp(Some(old), Edit::tags(&BTreeSet::from(["new".into()]))).unwrap();
         assert!(String::from_utf8(out.clone()).unwrap().contains("Keep me"));
         assert!(String::from_utf8(out.clone())
             .unwrap()
@@ -1311,6 +1551,159 @@ mod tests {
         fs::write(&path, b"not a PNG").unwrap();
         assert!(write(&path, &BTreeSet::new()).is_err());
         assert_eq!(fs::read(path).unwrap(), b"not a PNG");
+    }
+    /// Favorite/Elite as `xmp:Rating` in every format: the picture, the
+    /// keywords and the other metadata stay, the date modified nearly.
+    #[test]
+    fn a_mark_is_the_images_rating_and_leaves_the_rest_as_it_is() {
+        use crate::ratings::Mark;
+        let dir = tempfile::tempdir().unwrap();
+        let words = BTreeSet::from(["sky & sea".to_string(), "ñandú".to_string()]);
+        let day = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        for ext in ["png", "jpg", "webp", "bmp", "gif", "tiff"] {
+            for keywords in [false, true] {
+                let path = dir.path().join(format!("{keywords}.{ext}"));
+                image::RgbImage::from_fn(9, 7, |x, y| image::Rgb([x as u8 * 9, y as u8, 3]))
+                    .save(&path)
+                    .unwrap();
+                let expected = if keywords {
+                    write(&path, &words).unwrap();
+                    words.clone()
+                } else {
+                    BTreeSet::new()
+                };
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(day).unwrap();
+                drop(file);
+                let picture = image::open(&path).unwrap().to_rgba8();
+                let bytes = fs::read(&path).unwrap();
+                // Not marked: nothing to take off, nothing written.
+                assert!(!write_mark(&path, None).unwrap().1);
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                for (mark, rating) in [
+                    (Some(Mark::Favorite), 4),
+                    (Some(Mark::Elite), 5),
+                    (None, 0),
+                    (Some(Mark::Favorite), 4),
+                ] {
+                    let (now, written) = write_mark(&path, mark).unwrap();
+                    assert!(written, "{ext}");
+                    assert_eq!(now.rating, Some(rating), "{ext}");
+                    assert_eq!(read_all(&path).unwrap(), now, "{ext}");
+                    assert_eq!(now.tags, expected, "{ext}");
+                    assert!(!write_mark(&path, mark).unwrap().1, "already so");
+                    assert_eq!(image::open(&path).unwrap().to_rgba8(), picture);
+                    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                    assert!(modified.duration_since(day).unwrap().as_secs() < 3);
+                    let beside = matches!(ext, "bmp" | "gif" | "tiff");
+                    assert_eq!(modified > day, !beside, "{ext}: seen as changed");
+                    assert_eq!(sidecar(&path).exists(), beside);
+                }
+                // A keyword save keeps the rating.
+                write(&path, &words).unwrap();
+                let now = read_all(&path).unwrap();
+                assert_eq!((now.rating, &now.tags), (Some(4), &words), "{ext}");
+            }
+        }
+    }
+    /// Windows does not replace a file another program has open: the save
+    /// waits for it a while.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_waits_for_a_program_that_has_the_image_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open.png");
+        image::RgbImage::new(4, 4).save(&path).unwrap();
+        let open = fs::File::open(&path).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(open);
+        });
+        assert!(
+            write_mark(&path, Some(crate::ratings::Mark::Elite))
+                .unwrap()
+                .1
+        );
+        assert_eq!(read_all(&path).unwrap().rating, Some(5));
+        reader.join().unwrap();
+    }
+    #[test]
+    fn a_rating_is_found_and_replaced_as_other_programs_write_it() {
+        let packet = |attributes: &str, inner: &str| {
+            format!(
+                "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:xap='http://ns.adobe.com/xap/1.0/' xmlns:MicrosoftPhoto='http://ns.microsoft.com/photo/1.0/' xmlns:dc='http://purl.org/dc/elements/1.1/' {attributes}>{inner}<dc:subject><rdf:Bag><rdf:li>sky</rdf:li></rdf:Bag></dc:subject></rdf:Description><rdf:Description rdf:about='' xmlns:q='http://ns.adobe.com/xap/1.0/' q:Label='Red'/></rdf:RDF></x:xmpmeta><?xpacket end='w'?>"
+            )
+        };
+        for (attributes, inner, rating) in [
+            ("", "", None),
+            ("xap:Rating='5'", "", Some(5)),
+            ("xap:Rating=' 3.0 '", "", Some(3)),
+            ("", "<xap:Rating>4</xap:Rating>", Some(4)),
+            ("xap:Rating='-1'", "", Some(-1)),
+            ("xap:Rating='many'", "", None),
+            // Microsoft's own is a percentage, and another property.
+            ("MicrosoftPhoto:Rating='99'", "", None),
+            ("MicrosoftPhoto:Rating='99' xap:Rating='5'", "", Some(5)),
+            ("", "<xap:Rating/>", None),
+        ] {
+            let old = packet(attributes, inner);
+            assert_eq!(rating_of(old.as_bytes()), rating, "{old}");
+            let edit = Edit {
+                tags: None,
+                rating: Some(4),
+            };
+            let new = merge_xmp(Some(old.as_bytes()), edit).unwrap();
+            let text = std::str::from_utf8(&new).unwrap();
+            assert_eq!(rating_of(&new), Some(4), "{text}");
+            assert_eq!(
+                text.matches("Rating").count(),
+                2 + attributes.matches("MicrosoftPhoto").count(),
+                "one rating (its start and end): {text}"
+            );
+            assert!(text.contains("q:Label='Red'") || text.contains("q:Label=\"Red\""));
+            assert!(text.contains("<rdf:li>sky</rdf:li>") && text.contains("xpacket end"));
+            // The keywords change, the rating stays as it was written.
+            let words = BTreeSet::from(["sea".to_string()]);
+            let other = merge_xmp(Some(old.as_bytes()), Edit::tags(&words)).unwrap();
+            assert_eq!(rating_of(&other), rating);
+        }
+    }
+    #[test]
+    fn a_mark_leaves_the_keywords_of_a_jpegs_exif_and_iptc_alone() {
+        use crate::ratings::Mark;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        jpeg(&path);
+        write(&path, &BTreeSet::from(["sky".to_string()])).unwrap();
+        let parts = |path: &Path| {
+            let data = fs::read(path).unwrap();
+            let (parts, scan) = jpeg_parts(&data).unwrap();
+            let other: Vec<Vec<u8>> = parts
+                .iter()
+                .filter(|p| !p.body.starts_with(JPEG_XMP))
+                .map(|p| p.raw.to_vec())
+                .chain([scan.to_vec()])
+                .collect();
+            (parts.len(), other)
+        };
+        let before = parts(&path);
+        assert!(write_mark(&path, Some(Mark::Elite)).unwrap().1);
+        assert_eq!(parts(&path), before);
+        // With an `.xmp` beside it, both say so, and the `.xmp` counts.
+        fs::write(
+            sidecar(&path),
+            merge_xmp(None, Edit::tags(&BTreeSet::from(["beside".into()]))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_all(&path).unwrap().rating, None);
+        write_mark(&path, Some(Mark::Favorite)).unwrap();
+        let now = read_all(&path).unwrap();
+        assert_eq!(now.rating, Some(4));
+        assert_eq!(now.tags, BTreeSet::from(["beside".to_string()]));
+        fs::remove_file(sidecar(&path)).unwrap();
+        let now = read_all(&path).unwrap();
+        assert_eq!(now.rating, Some(4));
+        assert_eq!(now.tags, BTreeSet::from(["sky".to_string()]));
     }
 }
 
@@ -1343,7 +1736,7 @@ mod streaming_tests {
         file.write_all(b"IDAT").unwrap();
         file.seek(SeekFrom::Start(16 + payload as u64 + 4)).unwrap();
         let tags = BTreeSet::from(["large image".into()]);
-        let xmp = merge_xmp(None, &tags).unwrap();
+        let xmp = merge_xmp(None, Edit::tags(&tags)).unwrap();
         let mut body = XMP_KEY.as_bytes().to_vec();
         body.extend_from_slice(&[0, 0, 0, 0, 0]);
         body.extend_from_slice(&xmp);
@@ -1418,7 +1811,7 @@ mod streaming_tests {
         let mut file = tempfile::tempfile().unwrap();
         let payload = 512 * 1024 * 1024u32;
         let tags = BTreeSet::from(["webp".into()]);
-        let xmp = merge_xmp(None, &tags).unwrap();
+        let xmp = merge_xmp(None, Edit::tags(&tags)).unwrap();
         let padding = xmp.len() % 2;
         file.write_all(b"RIFF").unwrap();
         file.write_all(&(4 + 8 + payload + 8 + xmp.len() as u32 + padding as u32).to_le_bytes())

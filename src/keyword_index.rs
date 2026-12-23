@@ -65,6 +65,8 @@ pub struct CachedKeywords {
     pub stamp: Fingerprint,
     /// Shared words (a million rows hold pointers, not a tree of strings).
     pub tags: crate::model::Tags,
+    /// The image's own rating (`xmp:Rating`).
+    pub rating: Option<i8>,
 }
 /// The image check shared by the viewer and the folder watcher: a stored row
 /// is current for a file whose directory listing shows the state it was read
@@ -74,27 +76,28 @@ pub fn listed_current(listed: Option<&Fingerprint>, row: Option<&CachedKeywords>
 }
 /// Reads a file's keywords and returns its row when the file did not change
 /// during the read (`before` taken just before it).
-pub fn read_verified(
+pub fn read_verified<F: Into<crate::metadata::Found>>(
     path: &Path,
     before: Fingerprint,
-    read: impl FnOnce(&Path) -> Result<BTreeSet<String>>,
+    read: impl FnOnce(&Path) -> Result<F>,
 ) -> Result<Option<CachedKeywords>> {
-    let tags = read(path)?;
+    let found: crate::metadata::Found = read(path)?.into();
     if Fingerprint::capture(path)? != before {
         return Ok(None);
     }
     Ok(Some(CachedKeywords {
         stamp: before,
-        tags: tags.into(),
+        tags: found.tags.into(),
+        rating: found.rating,
     }))
 }
 pub fn key(path: &Path) -> Vec<u8> {
     path.as_os_str().as_encoded_bytes().to_vec()
 }
 /// The metadata reader revision: raised when a reader learns another keyword
-/// field, so unchanged images are read again (also the revision an old
+/// field (4: the rating), so unchanged images are read again (also the revision an old
 /// `keyword-index.sqlite3` must have to be imported).
-pub const READER_REVISION: i64 = 3;
+pub const READER_REVISION: i64 = 4;
 /// The keyword cache. Since 0.1.79 its rows live in the catalog
 /// (`catalog.sqlite3` next to the given path; one row per file, whichever
 /// folder scope stored it). An old `keyword-index.sqlite3` at the given path is
@@ -113,7 +116,7 @@ fn depth(recursive: bool) -> crate::catalog::Depth {
     }
 }
 impl Fingerprint {
-    fn to_entry(&self, tags: crate::model::Tags) -> crate::catalog::Entry {
+    fn to_entry(&self, tags: crate::model::Tags, rating: Option<i8>) -> crate::catalog::Entry {
         let stamp = |s: &FileStamp| crate::catalog::Stamp {
             size: s.len,
             modified_ns: s.modified.as_deref().and_then(|m| m.parse::<i64>().ok()),
@@ -122,6 +125,7 @@ impl Fingerprint {
             image: stamp(&self.image),
             sidecar: self.sidecar.as_ref().map(stamp),
             tags,
+            rating,
         }
     }
     fn from_entry(entry: &crate::catalog::Entry) -> Self {
@@ -139,6 +143,7 @@ fn cached(entry: crate::catalog::Entry) -> CachedKeywords {
     CachedKeywords {
         stamp: Fingerprint::from_entry(&entry),
         tags: entry.tags,
+        rating: entry.rating,
     }
 }
 impl KeywordIndex {
@@ -280,7 +285,7 @@ impl KeywordIndex {
             for (path, row) in rows {
                 pending.push(
                     crate::catalog::path_of(path.clone()),
-                    row.stamp.to_entry(row.tags.clone()),
+                    row.stamp.to_entry(row.tags.clone(), row.rating),
                     now,
                 );
             }
@@ -323,7 +328,7 @@ impl KeywordIndex {
                         size: 0,
                         modified_ns: None,
                     },
-                    |l| l.to_entry(Default::default()).image,
+                    |l| l.to_entry(Default::default(), None).image,
                 );
                 let created = created.get(path).and_then(|t| crate::catalog::nanos(*t));
                 (path.clone(), image, created)
@@ -352,7 +357,7 @@ impl KeywordIndex {
             let Some((identity, stamp)) = stored.get(&key(path)) else {
                 continue;
             };
-            let now = fingerprint.to_entry(Default::default()).image;
+            let now = fingerprint.to_entry(Default::default(), None).image;
             let born = created.get(path).and_then(|t| crate::catalog::nanos(*t));
             if now.modified_ns.is_some()
                 && now == *stamp
@@ -403,6 +408,7 @@ mod tests {
         (
             key(path),
             CachedKeywords {
+                rating: None,
                 stamp: Fingerprint::capture(path).unwrap(),
                 tags: tags.iter().map(|t| t.to_string()).collect(),
             },
@@ -454,6 +460,7 @@ mod tests {
                     &[(
                         key(&image),
                         CachedKeywords {
+                            rating: None,
                             stamp: stamp.clone(),
                             tags: tags.clone().into(),
                         },
@@ -485,9 +492,12 @@ mod tests {
                 path BLOB NOT NULL, stamp TEXT NOT NULL, tags TEXT NOT NULL,
                 PRIMARY KEY(folder,recursive,path)) WITHOUT ROWID;
             CREATE TABLE reader_revision (revision INTEGER NOT NULL);
-            INSERT INTO reader_revision VALUES(3); PRAGMA user_version=1;",
+            PRAGMA user_version=1;",
         )
         .unwrap();
+        // One of an earlier reader (without ratings) is not taken in at all.
+        c.execute("INSERT INTO reader_revision VALUES(?1)", [READER_REVISION])
+            .unwrap();
         for (folder, recursive, path, stamp, tags) in rows {
             let tags: BTreeSet<&str> = tags.iter().copied().collect();
             c.execute(
@@ -589,7 +599,7 @@ mod tests {
             },
         ];
         for stamp in stamps {
-            let back = Fingerprint::from_entry(&stamp.to_entry(Default::default()));
+            let back = Fingerprint::from_entry(&stamp.to_entry(Default::default(), None));
             assert_eq!(back, stamp);
             assert_eq!(back.reusable(), stamp.reusable());
         }
@@ -601,7 +611,7 @@ mod tests {
             },
             sidecar: None,
         };
-        assert!(!Fingerprint::from_entry(&far.to_entry(Default::default())).reusable());
+        assert!(!Fingerprint::from_entry(&far.to_entry(Default::default(), None)).reusable());
     }
     #[test]
     fn stored_rows_are_seen_by_the_next_read_before_they_are_written() {
@@ -642,6 +652,7 @@ mod tests {
                 (
                     key(p),
                     CachedKeywords {
+                        rating: None,
                         stamp: Fingerprint::capture(p).unwrap(),
                         tags: BTreeSet::from(["moss".to_string()]).into(),
                     },

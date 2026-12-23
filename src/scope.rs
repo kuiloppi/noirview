@@ -473,6 +473,7 @@ mod tests {
 
     fn entry(tags: &[&str]) -> Entry {
         Entry {
+            rating: None,
             image: Stamp {
                 size: 1,
                 modified_ns: Some(1),

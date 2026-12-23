@@ -8,6 +8,7 @@ use crate::{
     metadata,
     model::*,
     operations::{self, Conflict, MoveItem},
+    ratings::Mark,
     startup::{Loaded, Startup},
     state::{Notice, StateWriter},
     storage::{self, Store},
@@ -20,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -324,6 +325,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "watch_pace",
         "watch_use_journal",
         "usn_autostart",
+        "marks_in_images",
         "save_note_size",
         "save_note_opacity",
     ],
@@ -397,6 +399,13 @@ enum TagChange {
     Replace,
     /// They are taken off the image.
     Remove,
+    /// No words: Favorite/Elite as the image's rating (none: taken off).
+    Mark(Option<Mark>),
+}
+impl TagChange {
+    fn is_mark(self) -> bool {
+        matches!(self, Self::Mark(_))
+    }
 }
 /// One keyword save: its images and the words, added, replacing the image's
 /// own (from the keyword editor) or taken off it.
@@ -406,6 +415,9 @@ struct TagJob {
     replacing: bool,
     #[serde(default)]
     removing: bool,
+    /// A mark's rating (`TagChange::Mark`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rating: Option<i8>,
     /// Skipped when the saving was cancelled after it was queued.
     #[serde(skip)]
     epoch: u64,
@@ -415,10 +427,28 @@ struct TagJob {
 }
 impl TagJob {
     fn change(&self) -> TagChange {
+        if let Some(rating) = self.rating {
+            return TagChange::Mark(Mark::from_rating(rating));
+        }
         match (self.removing, self.replacing) {
             (true, _) => TagChange::Remove,
             (_, true) => TagChange::Replace,
             _ => TagChange::Add,
+        }
+    }
+}
+/// What a finished keyword save says.
+fn saved_text(report: &TagReport, removed: bool) -> String {
+    let (written, untouched) = (report.written, report.untouched);
+    match (removed, written, untouched) {
+        (false, ..) => format!("Keywords saved to {} image(s)", written + untouched),
+        (true, 0, 1) => "Nothing removed: the image does not have it".to_owned(),
+        (true, 0, _) => format!("Nothing removed: none of the {untouched} images has it"),
+        (true, _, 0) => format!("Keywords removed from {written} image(s)"),
+        (true, ..) => {
+            format!(
+                "Keywords removed from {written} image(s); {untouched} did not have any of them"
+            )
         }
     }
 }
@@ -438,6 +468,7 @@ fn changed_keywords(
         TagChange::Replace if !words.is_empty() => return Ok(Ok(words)),
         TagChange::Replace => true,
         TagChange::Remove => false,
+        TagChange::Mark(_) => anyhow::bail!("Not a change of keywords"),
     };
     let mut now = metadata::read(path)?;
     let before = now.len();
@@ -610,8 +641,51 @@ struct TagControl {
     writing: AtomicBool,
     /// Images written or skipped, ever.
     processed: AtomicU64,
+    marks: Mutex<MarkWrites>,
+}
+/// Marks being written to images that may be moved or deleted at any time.
+#[derive(Default)]
+struct MarkWrites {
+    /// About to be moved or deleted: not written now.
+    held: HashSet<PathBuf>,
+    /// The image whose mark is being written.
+    writing: Option<PathBuf>,
 }
 impl TagControl {
+    /// No mark is written to `paths` until `release_marks`.
+    fn hold_marks(&self, paths: impl Iterator<Item = PathBuf>) {
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.held.extend(paths);
+    }
+    /// Waits (off the UI thread) for a write begun before `hold_marks`.
+    fn wait_held(&self) {
+        loop {
+            {
+                let marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+                if (marks.writing.as_ref()).is_none_or(|p| !marks.held.contains(p)) {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn release_marks(&self) {
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.held.clear();
+    }
+    /// False: the image is held, or gone from its place.
+    fn begin_mark(&self, path: &Path) -> bool {
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        if marks.held.contains(path) || !path.is_file() {
+            return false;
+        }
+        marks.writing = Some(path.to_path_buf());
+        true
+    }
+    fn end_mark(&self) {
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.writing = None;
+    }
     /// Paused between two files: NoirView can close at once, and the rest
     /// is saved when it next starts.
     fn idle(&self) -> bool {
@@ -620,6 +694,8 @@ impl TagControl {
 }
 /// The queued keyword saves, kept on disk while they are written so that
 /// saves paused, cut off or left when NoirView closed go on at the next start.
+/// Favorite/Elite saved to at least so many images is told.
+const MARKS_TOLD: usize = 10;
 const TAG_QUEUE_FILE: &str = "keyword-queue.jsonl";
 const TAG_QUEUE_DONE: &str = "keyword-queue.done";
 /// Held by the window whose keyword saves the queue's files are.
@@ -627,8 +703,32 @@ const TAG_QUEUE_LOCK: &str = "keyword-queue.lock";
 /// A queue written to the end, kept (with the time in its name) until the
 /// marks of its images are saved for their new files.
 const TAG_QUEUE_WRITTEN: &str = "keyword-queue-written-";
+/// An image after a save: what it says, and whether its file was written.
+struct Written {
+    found: metadata::Found,
+    changed: bool,
+}
+impl From<BTreeSet<String>> for Written {
+    fn from(tags: BTreeSet<String>) -> Self {
+        Self {
+            found: tags.into(),
+            changed: true,
+        }
+    }
+}
+/// The save under way so far.
+#[derive(Default)]
+struct TagReport {
+    written: usize,
+    /// Nothing to change in them.
+    untouched: usize,
+    /// Marks whose image is not at its place (or is just being moved).
+    left_out: usize,
+    errors: Vec<String>,
+}
 /// Why an image's keywords were not saved.
 struct TagError {
+    /// Empty: a mark left out (the image is being moved, or is gone).
     message: String,
     /// The image file was replaced all the same (`metadata::ImageReplaced`).
     replaced: bool,
@@ -685,14 +785,15 @@ enum Event {
     /// The background watcher handed over (or another window keeps it).
     WatchOwner(Option<std::fs::File>),
     RestoreChoice(PathBuf),
-    /// Keywords written (or not), as the save goes on; `Some`: the last of
-    /// this save's images, and whether it only removed keywords.
+    /// Keywords or marks written (or not), as the save goes on; `Some`: the
+    /// last of this save's images, and whether it only removed keywords.
     Tagged(
-        Vec<(PathBuf, Result<BTreeSet<String>, TagError>)>,
+        Vec<(PathBuf, Result<Written, TagError>)>,
+        TagChange,
         Option<bool>,
     ),
     /// Images of a cancelled save, left as they were.
-    TagSkipped(Vec<PathBuf>),
+    TagSkipped(Vec<PathBuf>, TagChange),
     /// More keywords written (the count is in `TagControl`).
     TagProgress,
     KeywordsRead {
@@ -2877,6 +2978,21 @@ fn float_lock_button(
     ));
     r.clicked()
 }
+/// The button that takes only the chosen keywords off: the word itself when
+/// there is one, cut when long.
+fn remove_only_label(words: &BTreeSet<String>) -> String {
+    match words.first() {
+        Some(word) if words.len() == 1 => {
+            let word = tag_label(word);
+            let mut short: String = word.chars().take(32).collect();
+            if short.len() < word.len() {
+                short.push('…');
+            }
+            format!("Remove only \"{short}\"")
+        }
+        _ => format!("Remove only these {}", words.len()),
+    }
+}
 fn tag_label(name: &str) -> std::borrow::Cow<'_, str> {
     if name.contains(['\n', '\r', '\t']) {
         name.replace(['\n', '\r', '\t'], " ").into()
@@ -3207,8 +3323,18 @@ pub struct Viewer {
     tag_queue_lock: Option<std::fs::File>,
     /// The saves under way are in the queue's files.
     tag_queue_kept: bool,
-    /// The save under way so far: images written, and what went wrong.
-    tag_report: (usize, Vec<String>),
+    tag_report: TagReport,
+    /// Images with a mark queued or being written (how many times each).
+    mark_pending: HashMap<PathBuf, usize>,
+    /// Those of them being moved or deleted: written after that.
+    marks_held: Vec<PathBuf>,
+    /// The queued saves are marks only, since then (`save_note_text`).
+    marks_only: Option<Instant>,
+    /// Images whose Favorite/Elite is not in the image (Settings), and when
+    /// they were counted.
+    marks_missing: Option<(usize, Instant)>,
+    /// `marks_in_images` when the open list was last read.
+    marks_were_on: bool,
     /// Another NoirView window has the library; said once.
     other_window: bool,
     /// The settings as the library was opened: closing a window that cannot
@@ -3641,7 +3767,12 @@ impl Viewer {
             tag_queue_dir: None,
             tag_queue_lock: None,
             tag_queue_kept: false,
-            tag_report: (0, vec![]),
+            tag_report: TagReport::default(),
+            mark_pending: HashMap::new(),
+            marks_held: vec![],
+            marks_only: None,
+            marks_missing: None,
+            marks_were_on: true,
             other_window: false,
             settings_saved: vec![],
             tag_queue_saved: (0, Instant::now()),
@@ -3884,6 +4015,11 @@ impl Viewer {
         // caches now open, so their entries stay current).
         self.resume_tag_queue();
         if let Some(path) = self.initial_cli.take() {
+            // An image opened from Explorer is shown itself, not a grid page
+            // of its folder.
+            if path.is_file() {
+                self.grid = false;
+            }
             self.open(path);
         } else {
             self.reopen_last();
@@ -5474,32 +5610,46 @@ impl Viewer {
                         *done = now;
                     }
                 }
-                Event::TagSkipped(paths) => {
+                Event::TagSkipped(paths, change) => {
                     let n = paths.len();
                     for p in &paths {
-                        self.release_tag_path(p);
+                        self.release_tag_path(p, change);
                     }
                     self.tag_job_done(n);
-                    self.notify(format!(
-                        "Keyword saving cancelled: {n} image(s) left as they were"
-                    ));
+                    self.notify(if change.is_mark() {
+                        format!("Saving Favorite/Elite cancelled: {n} image(s) left as they were (their marks stay in NoirView)")
+                    } else {
+                        format!("Keyword saving cancelled: {n} image(s) left as they were")
+                    });
                 }
-                Event::Tagged(results, ended) => {
+                Event::Tagged(results, change, ended) => {
                     self.tag_job_done(results.len());
                     for (p, r) in results {
-                        self.release_tag_path(&p);
+                        self.release_tag_path(&p, change);
                         match r {
-                            Ok(tags) => {
-                                self.lib.learn_tags(&tags);
-                                self.lib.rebind_file(&p);
-                                self.lib.photos.set_keywords(p, tags.into());
-                                self.tag_report.0 += 1;
+                            Ok(Written { found, changed }) => {
+                                self.lib.learn_tags(&found.tags);
+                                if changed {
+                                    self.lib.rebind_file(&p);
+                                    self.tag_report.written += 1;
+                                } else {
+                                    self.tag_report.untouched += 1;
+                                }
+                                if change.is_mark() {
+                                    let mark = found.rating.and_then(Mark::from_rating);
+                                    self.lib.ratings.set(&p, mark);
+                                }
+                                self.lib.photos.set_keywords(p, found.tags.into());
                             }
                             Err(e) => {
                                 if e.replaced {
                                     self.lib.rebind_file(&p);
                                 }
-                                self.tag_report.1.push(e.message);
+                                if e.message.is_empty() {
+                                    self.tag_report.left_out += 1;
+                                } else {
+                                    self.tag_report.errors.push(e.message);
+                                }
                             }
                         }
                     }
@@ -5507,15 +5657,16 @@ impl Viewer {
                     let Some(removed) = ended else {
                         continue;
                     };
-                    let (count, errors) = std::mem::take(&mut self.tag_report);
-                    if errors.is_empty() {
-                        self.notify(if removed {
-                            format!("Keywords removed from {count} image(s)")
-                        } else {
-                            format!("Keywords saved to {count} image(s)")
-                        });
+                    let report = std::mem::take(&mut self.tag_report);
+                    if change.is_mark() {
+                        self.marks_missing = None;
+                        self.marks_written(report);
+                        continue;
+                    }
+                    if report.errors.is_empty() {
+                        self.notify(saved_text(&report, removed));
                     } else {
-                        self.dialog = Some(Dialog::Error(errors.join("\n")));
+                        self.dialog = Some(Dialog::Error(report.errors.join("\n")));
                     }
                     if self.filter.active() {
                         // Not rebuild(): the grid page, the Shuffle round
@@ -5525,6 +5676,7 @@ impl Viewer {
                 }
                 Event::Deleted(done, errors) => {
                     self.busy = false;
+                    self.release_marks(&HashMap::new());
                     if !done.is_empty() {
                         // Restore deleted brings these back, with their marks.
                         self.lib.last_deletion = Some(crate::model::Deletion {
@@ -5537,6 +5689,7 @@ impl Viewer {
                     }
                     for p in &done {
                         self.lib.photos.remove(p);
+                        self.lib.ratings.set(p, None);
                     }
                     self.remove_from_view(&done);
                     for p in &done {
@@ -5569,6 +5722,9 @@ impl Viewer {
                     self.busy = false;
                     self.move_control = None;
                     let paths = self.marks_follow(&report.moved);
+                    let to = |p: &Path| crate::model::plain_path(p);
+                    let moved = report.moved.iter().map(|(a, b)| (to(a), to(b)));
+                    self.release_marks(&moved.collect());
                     // What was moved has left the marks or the selection it
                     // was chosen in; what stayed is still there (stopped,
                     // skipped, an error).
@@ -5714,9 +5870,18 @@ impl Viewer {
                             self.identity_token = self.identity_token.wrapping_add(1);
                             self.identity_snapshot = None;
                             self.identity_pending = false;
-                            self.lib = *lib;
+                            let mut before = std::mem::replace(&mut self.lib, *lib);
                             self.lib.settings.initialize_after_load();
                             self.lib.photos.plain_keys();
+                            // The images' own ratings are as they are, whichever
+                            // library is in use (one that could not be read
+                            // knows nothing of them).
+                            let known = self.persist_allowed;
+                            if known {
+                                self.lib
+                                    .ratings
+                                    .take_over(std::mem::take(&mut before.ratings));
+                            }
                             // Backed up with the Move grid (or its settings)
                             // open: the grid's settings back.
                             self.lib.settings.leave_move_grid_settings();
@@ -5735,6 +5900,17 @@ impl Viewer {
                                 self.relist();
                             }
                             self.notify("Backup restored");
+                            if known {
+                                // The images follow the marks the backup changed.
+                                let paths: BTreeSet<&PathBuf> =
+                                    before.photos.keys().chain(self.lib.photos.keys()).collect();
+                                let differ: Vec<PathBuf> = paths
+                                    .into_iter()
+                                    .filter(|p| before.mark(p) != self.lib.mark(p))
+                                    .cloned()
+                                    .collect();
+                                self.save_marks(&differ);
+                            }
                             self.changed();
                         }
                         Err(e) => {
@@ -5810,6 +5986,12 @@ impl Viewer {
                 if let Some(mut meta) = self.lib.photos.remove(&a) {
                     meta.identity = None;
                     self.lib.photos.insert(crate::model::plain_path(b), meta);
+                }
+                if let Some(mark) = self.lib.ratings.get(&a) {
+                    self.lib.ratings.set(&a, None);
+                    self.lib
+                        .ratings
+                        .set(&crate::model::plain_path(b), Some(mark));
                 }
                 a
             })
@@ -5934,7 +6116,11 @@ impl Viewer {
                             }
                             // What is written is known before any wait.
                             if !results.is_empty() {
-                                let _ = tx.send(Event::Tagged(std::mem::take(&mut results), None));
+                                let _ = tx.send(Event::Tagged(
+                                    std::mem::take(&mut results),
+                                    change,
+                                    None,
+                                ));
                                 sent = Instant::now();
                             }
                             control.writing.store(false, Ordering::SeqCst);
@@ -5946,25 +6132,66 @@ impl Viewer {
                             skipped.push(p);
                             continue;
                         }
-                        let r = (|| -> anyhow::Result<_> {
-                            let tags = match changed_keywords(&p, change, tags)? {
-                                Ok(tags) => tags,
-                                // Nothing to remove: the file is not touched.
-                                Err(tags) => return Ok(tags),
-                            };
+                        let rewrite = |write: &dyn Fn() -> anyhow::Result<bool>| {
                             let kept: Vec<_> =
                                 job.caches.iter().map(|c| c.before_rewrite(&p)).collect();
-                            metadata::write(&p, &tags)?;
-                            // Only the keywords changed: the thumbnails and
+                            let written = write()?;
+                            // Only the metadata changed: the thumbnails and
                             // first views made of it stay.
-                            for (cache, before) in job.caches.iter().zip(kept) {
-                                cache.after_rewrite(before);
+                            if written {
+                                for (cache, before) in job.caches.iter().zip(kept) {
+                                    cache.after_rewrite(before);
+                                }
                             }
-                            Ok(tags)
-                        })()
-                        .map_err(|e| TagError {
-                            message: format!("{}: {e:#}", p.display()),
-                            replaced: e.downcast_ref::<metadata::ImageReplaced>().is_some(),
+                            anyhow::Ok(written)
+                        };
+                        let r = if let TagChange::Mark(mark) = change {
+                            if control.begin_mark(&p) {
+                                let found = std::cell::RefCell::default();
+                                let written = rewrite(&|| {
+                                    let (now, written) = metadata::write_mark(&p, mark)?;
+                                    found.replace(now);
+                                    Ok(written)
+                                });
+                                control.end_mark();
+                                written
+                                    .map(|changed| Written {
+                                        found: found.into_inner(),
+                                        changed,
+                                    })
+                                    .map_err(Some)
+                            } else {
+                                Err(None)
+                            }
+                        } else {
+                            (|| {
+                                let tags = match changed_keywords(&p, change, tags)? {
+                                    Ok(tags) => tags,
+                                    // Nothing to remove: the file is not touched.
+                                    Err(tags) => {
+                                        return Ok(Written {
+                                            found: tags.into(),
+                                            changed: false,
+                                        })
+                                    }
+                                };
+                                rewrite(&|| metadata::write(&p, &tags).map(|()| true))?;
+                                Ok(tags.into())
+                            })()
+                            .map_err(Some)
+                        }
+                        .map_err(|e: Option<anyhow::Error>| {
+                            e.map_or(
+                                TagError {
+                                    message: String::new(),
+                                    replaced: false,
+                                },
+                                |e| TagError {
+                                    message: format!("{}: {e:#}", p.display()),
+                                    replaced: (e.downcast_ref::<metadata::ImageReplaced>())
+                                        .is_some(),
+                                },
+                            )
                         });
                         control.processed.fetch_add(1, Ordering::SeqCst);
                         control.writing.store(false, Ordering::SeqCst);
@@ -5973,7 +6200,8 @@ impl Viewer {
                         // The marks follow the new files as the save goes on,
                         // not only once it has ended.
                         if sent.elapsed() >= Duration::from_secs(1) {
-                            let _ = tx.send(Event::Tagged(std::mem::take(&mut results), None));
+                            let _ =
+                                tx.send(Event::Tagged(std::mem::take(&mut results), change, None));
                             sent = Instant::now();
                         }
                         if reported.elapsed() >= Duration::from_millis(100) {
@@ -5982,10 +6210,10 @@ impl Viewer {
                         }
                     }
                     if started {
-                        let _ = tx.send(Event::Tagged(results, Some(removed)));
+                        let _ = tx.send(Event::Tagged(results, change, Some(removed)));
                     }
                     if !skipped.is_empty() {
-                        let _ = tx.send(Event::TagSkipped(skipped));
+                        let _ = tx.send(Event::TagSkipped(skipped, change));
                     }
                 }
             });
@@ -5993,14 +6221,83 @@ impl Viewer {
         })
     }
     /// A path of a save written or skipped: its folder may read it again.
-    fn release_tag_path(&mut self, p: &Path) {
+    fn release_tag_path(&mut self, p: &Path, change: TagChange) {
         self.folders.finish_write(p);
-        if let Some(n) = self.tag_pending.get_mut(p) {
+        let pending = if change.is_mark() {
+            &mut self.mark_pending
+        } else {
+            &mut self.tag_pending
+        };
+        if let Some(n) = pending.get_mut(p) {
             *n -= 1;
             if *n == 0 {
-                self.tag_pending.remove(p);
+                pending.remove(p);
             }
         }
+    }
+    /// The Favorite/Elite of `paths` go into the images too (if set so), in
+    /// the background. Returns how many are written; the rest say so already.
+    fn save_marks(&mut self, paths: &[PathBuf]) -> usize {
+        if !self.lib.settings.marks_in_images {
+            return 0;
+        }
+        let mut by_mark: std::collections::BTreeMap<Option<Mark>, Vec<_>> = Default::default();
+        for path in paths {
+            let mark = self.lib.mark(path);
+            if self.lib.ratings.get(path) != mark || self.mark_pending.contains_key(path) {
+                by_mark
+                    .entry(mark)
+                    .or_default()
+                    .push((path.clone(), BTreeSet::new()));
+            }
+        }
+        let count = by_mark.values().map(Vec::len).sum();
+        for (mark, entries) in by_mark {
+            self.queue_tag_job(entries, TagChange::Mark(mark), true);
+        }
+        count
+    }
+    /// A save of marks ended. That of a few images is not worth a word: their
+    /// marks were told when they were made.
+    fn marks_written(&mut self, report: TagReport) {
+        let saved = report.written + report.untouched;
+        for error in &report.errors {
+            self.log_line(&format!("mark not saved to the image: {error}"));
+        }
+        match report.errors.as_slice() {
+            [] if saved + report.left_out >= MARKS_TOLD => {
+                let mut text = format!("Favorite/Elite saved in {saved} image(s)");
+                if report.left_out > 0 {
+                    text += &format!("; {} image(s) not found", report.left_out);
+                }
+                self.notify(text);
+            }
+            [] => {}
+            [one] => self.notify(format!("The mark is kept in NoirView only: {one}")),
+            [first, rest @ ..] => self.notify(format!(
+                "The marks of {} images are kept in NoirView only: {first}",
+                rest.len() + 1
+            )),
+        }
+    }
+    /// `paths` are about to be moved or deleted: marks not in them yet wait.
+    fn hold_marks<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
+        self.marks_held = paths
+            .filter(|p| self.mark_pending.contains_key(*p))
+            .map(Path::to_path_buf)
+            .collect();
+        self.tag_control.hold_marks(self.marks_held.iter().cloned());
+    }
+    /// Moved (`moved`: from, to) or deleted, or left where they were: the
+    /// marks that waited are written now.
+    fn release_marks(&mut self, moved: &HashMap<PathBuf, PathBuf>) {
+        self.tag_control.release_marks();
+        let held: Vec<PathBuf> = std::mem::take(&mut self.marks_held)
+            .into_iter()
+            .map(|p| moved.get(&p).cloned().unwrap_or(p))
+            .filter(|p| p.is_file())
+            .collect();
+        self.save_marks(&held);
     }
     /// `n` more images of the queued saves are done; the last one ends the
     /// saving (and its files on disk).
@@ -6031,9 +6328,19 @@ impl Viewer {
         change: TagChange,
         keep: bool,
     ) {
+        if self.tag_saving.is_none() {
+            self.marks_only = change.is_mark().then(Instant::now);
+        } else if !change.is_mark() {
+            self.marks_only = None;
+        }
         for (path, _) in &entries {
             self.folders.begin_write(path);
-            *self.tag_pending.entry(path.clone()).or_default() += 1;
+            let pending = if change.is_mark() {
+                &mut self.mark_pending
+            } else {
+                &mut self.tag_pending
+            };
+            *pending.entry(path.clone()).or_default() += 1;
         }
         self.tag_saving = Some(match self.tag_saving {
             Some((done, total)) => (done, total + entries.len()),
@@ -6054,6 +6361,10 @@ impl Viewer {
             entries,
             replacing: change == TagChange::Replace,
             removing: change == TagChange::Remove,
+            rating: match change {
+                TagChange::Mark(mark) => Some(mark.map_or(0, Mark::rating)),
+                _ => None,
+            },
             epoch: self.tag_control.cancel.load(Ordering::SeqCst),
             caches: vec![
                 self.images.disk_cache.clone(),
@@ -6234,8 +6545,13 @@ impl Viewer {
         self.tag_completed = written;
         self.tag_saving = Some((written, written + n));
         self.tag_queue_saved = (written, Instant::now());
+        let what = if self.marks_only.is_some() {
+            "Favorite/Elite marks"
+        } else {
+            "keywords"
+        };
         self.notify(format!(
-            "Saving the keywords left unsaved last time: {n} of {} image(s)",
+            "Saving the {what} left unsaved last time: {n} of {} image(s)",
             written + n
         ));
     }
@@ -6254,10 +6570,24 @@ impl Viewer {
     fn save_note_text(&self) -> Option<String> {
         let (_, total) = self.tag_saving?;
         let done = self.tag_done();
-        Some(if self.tag_control.paused.load(Ordering::SeqCst) {
-            format!("Keyword saving paused {done} / {total}")
+        let paused = self.tag_control.paused.load(Ordering::SeqCst);
+        let what = match self.marks_only {
+            // A mark or two while browsing: nothing to look at.
+            Some(since)
+                if total < MARKS_TOLD
+                    && !paused
+                    && !self.close_when_saved
+                    && since.elapsed() < Duration::from_secs(3) =>
+            {
+                return None
+            }
+            Some(_) => ("Saving Favorite/Elite", "Favorite/Elite saving paused"),
+            None => ("Saving keywords", "Keyword saving paused"),
+        };
+        Some(if paused {
+            format!("{} {done} / {total}", what.1)
         } else {
-            format!("Saving keywords {done} / {total}…")
+            format!("{} {done} / {total}…", what.0)
         })
     }
     /// While keywords are saved: a note that can be moved (where it is
@@ -6367,7 +6697,7 @@ impl Viewer {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("NoirView closes when the keywords are saved")
+                                RichText::new("NoirView closes when what it is saving to the images is ready")
                                     .size(size * 1.15)
                                     .strong(),
                             );
@@ -6545,8 +6875,11 @@ impl Viewer {
         self.busy_what = "Moving to the Recycle Bin…";
         self.deleting_since = chrono::Utc::now().timestamp();
         self.freeze_grid_page(&paths);
+        self.hold_marks(paths.iter().map(PathBuf::as_path));
+        let marks = self.tag_control.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            marks.wait_held();
             let (done, errors) = operations::recycle(&paths);
             let _ = tx.send(Event::Deleted(done, errors));
         });
@@ -6604,6 +6937,12 @@ impl Viewer {
             if deletion.items.is_empty() {
                 self.lib.last_deletion = None;
             }
+            // One marked just before it was deleted may not say so yet.
+            let marked: Vec<PathBuf> = (done.iter())
+                .filter(|p| self.lib.mark(p).is_some())
+                .cloned()
+                .collect();
+            self.save_marks(&marked);
         }
         let mut added = false;
         for p in &done {
@@ -7545,25 +7884,54 @@ impl Viewer {
             self.current.iter().cloned().collect()
         }
     }
+    /// The Tags icon and key: in the grid tag mode, else the palette.
+    fn toggle_tags(&mut self) {
+        if self.grid && self.grid_viewer.is_none() {
+            self.toggle_grid_tags();
+        } else if self.current.is_some() || self.panel == Panel::Tags {
+            self.switch_panel(Panel::Tags);
+        }
+    }
     /// The grid's Tags button (also the toolbar's Tags icon on the grid
     /// page): tag mode with its palette, or back to deleting.
     fn toggle_grid_tags(&mut self) {
         if self.grid_normal {
             self.toggle_grid_normal();
         }
-        self.tag_mode = !self.tag_mode;
-        if !self.tag_mode {
-            self.remember_selection();
-            self.tag_selection.clear();
+        if self.tag_mode && self.panel != Panel::Tags {
+            // Its palette was closed (Esc) or gave way to another panel.
+            self.panel = Panel::Tags;
+            return;
         }
-        self.panel = if self.tag_mode {
-            Panel::Tags
+        if self.tag_mode {
+            self.leave_tag_mode();
         } else {
-            Panel::None
-        };
+            if self.move_mode {
+                // One kind of choosing at a time (Move ends tag mode too).
+                self.toggle_move_mode();
+            }
+            self.tag_mode = true;
+            self.panel = Panel::Tags;
+        }
+    }
+    fn leave_tag_mode(&mut self) {
+        self.tag_mode = false;
+        self.remember_selection();
+        self.tag_selection.clear();
+        self.panel = Panel::None;
     }
     /// The Favorite / Elite choice (tag palette, Favorites panel): Elite
     /// is also a Favorite; Favorite makes an Elite image only a Favorite.
+    /// Exactly these marks for `path` (the info window's boxes).
+    fn set_marks(&mut self, path: &Path, favorite: bool, elite: bool) {
+        let meta = self.lib.photos.entry(path.to_path_buf()).or_default();
+        (meta.favorite, meta.elite) = (favorite || elite, elite);
+        if self.filter.active() {
+            self.refresh_index_filter();
+        }
+        self.changed();
+        self.save_marks(&[path.to_path_buf()]);
+    }
     fn mark_favorite(&mut self, elite: bool) {
         let targets = self.favorite_targets();
         self.mark_paths(&targets, elite, true);
@@ -7584,6 +7952,7 @@ impl Viewer {
             m.elite = elite || (m.elite && !exact);
         }
         self.changed();
+        self.save_marks(targets);
         let what = if elite {
             "Elite and Favorites"
         } else {
@@ -7635,6 +8004,7 @@ impl Viewer {
             m.elite = false;
         }
         self.changed();
+        self.save_marks(paths);
         if self.filter.active() {
             self.refresh_index_filter();
         }
@@ -7656,6 +8026,8 @@ impl Viewer {
     fn put_marks_back(&mut self, asides: &[crate::identity::Aside]) {
         self.lib.put_marks_back(asides);
         self.changed();
+        let paths: Vec<PathBuf> = asides.iter().map(|a| a.path.clone()).collect();
+        self.save_marks(&paths);
         self.refresh_index_filter();
         self.notify(format!("Marks put back to {} image(s)", asides.len()));
     }
@@ -11489,7 +11861,7 @@ impl Viewer {
         if self.move_mode {
             self.grid_normal = false;
             if self.tag_mode {
-                self.toggle_grid_tags();
+                self.leave_tag_mode();
             }
         } else {
             self.move_selection.clear();
@@ -12126,11 +12498,7 @@ impl Viewer {
                     self.panel == Panel::Tags,
                     self.current.is_some() || self.grid,
                 ) {
-                    if self.grid && self.grid_viewer.is_none() {
-                        self.toggle_grid_tags();
-                    } else {
-                        self.switch_panel(Panel::Tags);
-                    }
+                    self.toggle_tags();
                 }
             }
             "floating_trash" => {
@@ -13769,6 +14137,15 @@ impl Viewer {
                 }
                 "usn_install" | "usn_remove" | "usn_test" => self.usn_action(action),
                 "usn_refresh" => self.usn_refresh(),
+                "marks_to_images" => {
+                    // The switch just turned on in this window counts.
+                    let paths = self.lib.marks_not_in_images();
+                    self.marks_missing = None;
+                    match self.save_marks(&paths) {
+                        0 => self.notify("The marks are in the images already"),
+                        n => self.notify(format!("Saving the marks of {n} image(s)")),
+                    }
+                }
                 "show_failures" => self.dialog = Some(Dialog::Failures),
                 "clear_failures" => {
                     crate::failures::clear();
@@ -14235,13 +14612,15 @@ impl Viewer {
                         h.note(ui, "It shows again only for a purposeful move: this far within this time. Nudges with pauses between them, slow drifting and shaking back and forth do not add up. Over the bar, a menu or a window, and while a mouse button is held, it stays.");
                     }
                     h.check(ui, &mut s.pointer_dot, "Pointer as a dot or a ring");
-                    if s.pointer_dot {
-                        h.note(ui, "Over the image and the grid's tiles. Bars, menus, windows and text fields have the ordinary pointer.");
+                    ui.add_enabled_ui(s.pointer_dot, |ui| {
                         h.check(
                             ui,
                             &mut s.pointer_dot_not_grid,
                             "The grid keeps the ordinary pointer",
                         );
+                    });
+                    if s.pointer_dot {
+                        h.note(ui, "Over the image and the grid's tiles. Bars, menus, windows and text fields have the ordinary pointer.");
                         ui.horizontal(|ui| {
                             for (ring, label) in [(false, "Dot"), (true, "Ring")] {
                                 if h.button(ui, label, s.pointer_dot_ring == ring, true, false) {
@@ -15604,6 +15983,9 @@ impl Viewer {
                     &mut s.folder_gone_window,
                     "Say in a window when the open folder is removed or renamed (off: a short notice)",
                 );
+                    if h.button(ui, "Rescan current folder…", false, !self.busy, false) {
+                        actions.push("rescan");
+                    }
                     if self.settings_scroll.take() == Some("favorites") {
                         ui.scroll_to_cursor(Some(egui::Align::TOP));
                     }
@@ -15744,8 +16126,37 @@ impl Viewer {
                     "JPEG: XMP + Windows Tags. PNG/WebP: embedded XMP. Other formats: image.ext.xmp sidecars.",
                 );
                 }
+                if h.section(ui, "Favorite and Elite in the images") {
+                    h.check(
+                        ui,
+                        &mut s.marks_in_images,
+                        "Save Favorite and Elite in the images too",
+                    );
+                    h.note(ui, "As the image's rating, for other programs to read: xmp:Rating 4 = Favorite, 5 = Elite, 0 = taken off. It is written in the background, inside PNG, JPEG and WebP images and in image.ext.xmp beside the others; the date modified stays as it was (a millisecond later). NoirView keeps its own marks as before.");
+                    h.note(ui, "A rating changed by another program is taken from the image: images with 4 or 5 stars are shown as Favorite or Elite, and one whose stars go down no longer is. Restoring a backup writes the marks it changes to the images.");
+                    let due = self
+                        .marks_missing
+                        .is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(3));
+                    if due {
+                        let missing =
+                            crate::ratings::not_in_images(&self.lib.photos, &self.lib.ratings)
+                                .len();
+                        self.marks_missing = Some((missing, Instant::now()));
+                    }
+                    let missing = self.marks_missing.map_or(0, |(n, _)| n);
+                    if h.button(
+                        ui,
+                        format!("Save the marks made so far ({missing})"),
+                        false,
+                        s.marks_in_images && missing > 0 && self.mark_pending.is_empty(),
+                        false,
+                    ) {
+                        actions.push("marks_to_images");
+                    }
+                    h.note(ui, "Marks made before this version, or while the setting was off, go to the images with this button. Images that are not found (moved or deleted by other programs) stay in the number.");
+                }
                 if h.section(ui, "Keyword saving note") {
-                    h.note(ui, "While keywords are saved, a note shows how far it is, with pause and cancel buttons. Closing NoirView meanwhile shows a notice and waits for the saves (or Close now pauses them). Saves left unwritten go on when NoirView next starts. Drag either note to move it; NoirView remembers where.");
+                    h.note(ui, "While keywords are saved, a note shows how far it is, with pause and cancel buttons. So does saving Favorite/Elite marks in many images; a few are saved without a note. Closing NoirView meanwhile shows a notice and waits for the saves (or Close now pauses them). Saves left unwritten go on when NoirView next starts. Drag either note to move it; NoirView remembers where.");
                     h.slider(
                         ui,
                         &mut s.save_note_size,
@@ -15771,9 +16182,6 @@ impl Viewer {
                         false,
                     ) {
                         actions.push("note_places");
-                    }
-                    if h.button(ui, "Rescan current folder…", false, !self.busy, false) {
-                        actions.push("rescan");
                     }
                 }
                 if h.section(ui, "Watched folders") {
@@ -16872,7 +17280,7 @@ impl Viewer {
                         );
                     }
                     h.note(ui, "Primary backups are stored beside the executable. That folder must be writable.");
-                    h.note(ui, "The library and its backups keep the settings, the keyword palette, Favorite / Elite marks and file identities. Keywords are in the images: NoirView reads them for the open folder (through the keyword index).");
+                    h.note(ui, "The library and its backups keep the settings, the keyword palette, Favorite / Elite marks and file identities (the marks are in the images too, see Favorite and Elite in the images). Keywords are in the images: NoirView reads them for the open folder (through the keyword index).");
                     ui.horizontal(|ui| {
                         if h.button(ui, "Back up now", false, !self.backup_busy, false) {
                             actions.push("backup_now");
@@ -16887,7 +17295,7 @@ impl Viewer {
                             actions.push("restore");
                         }
                     });
-                    h.note(ui, "Favorite and Elite marks belong to the image file: a file that takes its place (saved by another program, copied to a new disk) starts without them. The marks are kept aside and can be put back for the images of the open list.");
+                    h.note(ui, "Favorite and Elite marks belong to the image file: a file that takes its place (saved by another program, copied to a new disk) starts without them, unless they are saved in the image too. The marks are kept aside and can be put back for the images of the open list.");
                     if h.button(
                         ui,
                         "Put marks back…",
@@ -17434,7 +17842,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
 ui.label("They are removed from the image files (or their .xmp files). This cannot be undone. Favorite and Elite marks and the palette stay as they are.");
 if !words.is_empty(){ui.label(format!("Chosen: {}{}",words.iter().take(12).map(|t|tag_label(t).into_owned()).collect::<Vec<_>>().join(", "),if words.len()>12{", …"}else{""}));}
 ui.horizontal_wrapped(|ui|{let ready=!self.busy && !self.view_pending;
-if !words.is_empty() && self.hover.button(ui,if words.len()==1{"Remove the chosen one".to_owned()}else{format!("Remove the {} chosen",words.len())},false,ready,true){self.remove_keywords(images.clone(),words.clone());close=true;}
+if !words.is_empty() && self.hover.button(ui,remove_only_label(&words),false,ready,true){self.remove_keywords(images.clone(),words.clone());close=true;}
 if self.hover.button(ui,"Remove all keywords",false,ready,true){self.remove_keywords(images.clone(),BTreeSet::new());close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::RemoveMarks(paths)=>{ui.heading(format!("Remove Favorite and Elite from {} images?",paths.len()));
@@ -17921,6 +18329,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         let control = Arc::new(self.move_control());
         control.total.store(items.len(), Ordering::SeqCst);
         self.move_control = Some(control.clone());
+        self.hold_marks(items.iter().map(|i| i.source.as_path()));
+        let marks = self.tag_control.clone();
         let verify = self.lib.settings.verified_move;
         let tx = self.tx.clone();
         let history = self
@@ -17933,6 +18343,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             self.exit_move_grid();
         }
         std::thread::spawn(move || {
+            marks.wait_held();
             let dir = history.as_ref().map(|(dir, _)| dir.as_path());
             let report = move_noted(dir, items, verify, policy, &control);
             // Kept, so that images moved somewhere unexpected can be found.
@@ -18036,10 +18447,13 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         let total = batches.values().map(Vec::len).sum();
         control.total.store(total, Ordering::SeqCst);
         self.move_control = Some(control.clone());
+        self.hold_marks(batches.values().flatten().map(|i| i.source.as_path()));
+        let marks = self.tag_control.clone();
         let verify = self.lib.settings.verified_move;
         let tx = self.tx.clone();
         let dir = self.tag_queue_dir.clone();
         std::thread::spawn(move || {
+            marks.wait_held();
             let mut report = operations::MoveReport {
                 undo: true,
                 ..Default::default()
@@ -18360,11 +18774,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         m.favorite = true;
                     }
                     if old != (m.favorite, m.elite) {
-                        self.lib.photos.insert(p.clone(), m);
-                        if self.filter.active() {
-                            self.refresh_index_filter();
-                        }
-                        self.changed();
+                        self.set_marks(&p, m.favorite, m.elite);
                     }
                     if self.hover.button(
                         ui,
@@ -18464,7 +18874,7 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
                 "fullscreen" => self.toggle_fullscreen(ctx),
                 "open" => self.pick("open"),
                 "settings" => self.settings = true,
-                "tags" => self.switch_panel(Panel::Tags),
+                "tags" => self.toggle_tags(),
                 "thumbnails" => self.toggle_grid(),
                 "delete" => {
                     let paths = self.delete_key_targets();
@@ -18762,6 +19172,17 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
             self.lib.settings.graphics_backend.clear();
             self.changed();
             self.notify(backend_failed_notice(&failed));
+        }
+    }
+    /// Marks in the images turned on: the open list's ratings are taken in.
+    fn sync_marks_setting(&mut self) {
+        let on = self.lib.settings.marks_in_images;
+        if self.settings || self.marks_were_on == on {
+            return;
+        }
+        self.marks_were_on = on;
+        if on && !self.loading && self.pending_open.is_none() {
+            self.relist();
         }
     }
     /// Startup options that must be known before the window exists.
@@ -19597,6 +20018,7 @@ impl eframe::App for Viewer {
         self.poll_folder(ctx);
         self.sync_watcher(ctx);
         self.sync_display_file();
+        self.sync_marks_setting();
         self.queue_identity(ctx);
         self.poll_view(ctx);
         self.hover.begin(&self.lib.settings);
@@ -20799,10 +21221,16 @@ mod tests {
         // next one goes on from there.
         let done = |n: usize| {
             (0..n)
-                .map(|i| (PathBuf::from(format!("{i}.jpg")), Ok(BTreeSet::new())))
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("{i}.jpg")),
+                        Ok(BTreeSet::new().into()),
+                    )
+                })
                 .collect::<Vec<_>>()
         };
-        v.tx.send(Event::Tagged(done(600), Some(false))).unwrap();
+        v.tx.send(Event::Tagged(done(600), TagChange::Add, Some(false)))
+            .unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, Some((600, 1000)));
         v.tag_control.processed.store(700, Ordering::SeqCst);
@@ -20814,7 +21242,8 @@ mod tests {
             v.save_note_text().as_deref(),
             Some("Keyword saving paused 700 / 1000")
         );
-        v.tx.send(Event::Tagged(done(400), Some(false))).unwrap();
+        v.tx.send(Event::Tagged(done(400), TagChange::Add, Some(false)))
+            .unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, None);
         assert_eq!(v.tag_completed, 0);
@@ -21239,7 +21668,8 @@ mod tests {
         v.grid_start = 30;
         let history = v.nav.history_len();
         v.tx.send(Event::Tagged(
-            vec![(shown.clone(), Ok(BTreeSet::new()))],
+            vec![(shown.clone(), Ok(BTreeSet::new().into()))],
+            TagChange::Add,
             Some(false),
         ))
         .unwrap();
@@ -21406,6 +21836,7 @@ mod tests {
             }
             store.save(&lib).unwrap();
             let line = serde_json::to_string(&TagJob {
+                rating: None,
                 entries: images.iter().map(|p| (p.clone(), word.clone())).collect(),
                 replacing: false,
                 removing: false,
@@ -21490,8 +21921,12 @@ mod tests {
             message: "locked".into(),
             replaced: true,
         };
-        v.tx.send(Event::Tagged(vec![(p.clone(), Err(error))], Some(false)))
-            .unwrap();
+        v.tx.send(Event::Tagged(
+            vec![(p.clone(), Err(error))],
+            TagChange::Add,
+            Some(false),
+        ))
+        .unwrap();
         v.poll(&ctx);
         assert_eq!(v.lib.photos[&p].rebound_from.as_deref(), Some("before"));
         assert!(matches!(&v.dialog, Some(Dialog::Error(e)) if e == "locked"));
@@ -21504,6 +21939,7 @@ mod tests {
         let word = BTreeSet::from(["sky".to_string()]);
         let line = |p: &Path| {
             serde_json::to_string(&TagJob {
+                rating: None,
                 entries: vec![(p.to_path_buf(), word.clone())],
                 replacing: false,
                 removing: false,
@@ -22815,7 +23251,8 @@ mod tests {
         let path = PathBuf::from("edited.jpg");
         let tags = BTreeSet::from(["own".into(), "from image".into()]);
         v.tx.send(Event::Tagged(
-            vec![(path.clone(), Ok(tags.clone()))],
+            vec![(path.clone(), Ok(tags.clone().into()))],
+            TagChange::Add,
             Some(false),
         ))
         .unwrap();
@@ -25456,6 +25893,11 @@ mod tests {
         v.move_selection.insert(v.files[1].clone());
         v.toggle_move_mode();
         assert!(!v.move_mode && v.move_selection.is_empty());
+        // Tags ends it too: the clicks choose images for one thing.
+        v.toggle_move_mode();
+        v.move_selection.insert(v.files[1].clone());
+        v.toggle_tags();
+        assert!(v.tag_mode && !v.move_mode && v.move_selection.is_empty());
     }
     #[test]
     fn the_recycle_bin_dialog_lists_three_names_and_an_ellipsis_beyond_four() {
@@ -25593,7 +26035,7 @@ mod tests {
         assert_eq!(metadata::read(&images[3]).unwrap(), words(&["sky"]));
         assert_eq!(
             v.toast.as_ref().map(|(t, _)| t.as_str()),
-            Some("Keywords removed from 3 image(s)")
+            Some("Keywords removed from 2 image(s); 1 did not have any of them")
         );
         // All of them.
         v.remove_keywords(vec![images[0].clone(), images[3].clone()], BTreeSet::new());
@@ -25601,6 +26043,229 @@ mod tests {
         for path in &images {
             let left = metadata::read(path).unwrap();
             assert_eq!(left.is_empty(), path != &images[2], "{left:?}");
+        }
+    }
+    /// Runs the open folder's reading and the saves until both are done.
+    fn settle(v: &mut Viewer, ctx: &egui::Context) {
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut quiet = 0;
+        while quiet < 40 {
+            v.poll(ctx);
+            v.retire.pump();
+            v.begin_open();
+            v.poll_folder(ctx);
+            v.poll_view(ctx);
+            let still = v.tag_saving.is_none()
+                && v.pending_open.is_none()
+                && v.last_index.is_some()
+                && v.index_progress.is_none()
+                && !v.view_pending
+                && !v.busy;
+            quiet = if still { quiet + 1 } else { 0 };
+            assert!(Instant::now() < end, "did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn stars(path: &Path) -> Option<i8> {
+        metadata::read_all(path).unwrap().rating
+    }
+    #[test]
+    fn marks_go_to_the_images_and_come_from_them() {
+        let ctx = egui::Context::default();
+        let (dir, images) = tagged_images(4);
+        let images: Vec<PathBuf> = images.iter().map(|p| crate::model::real_path(p)).collect();
+        let mut v = viewer(&ctx);
+        v.open(crate::model::real_path(dir.path()));
+        settle(&mut v, &ctx);
+        // Marked here.
+        v.mark_paths(&images[..2], true, true);
+        v.mark_paths(&images[1..2], false, true);
+        assert_eq!(v.save_note_text(), None, "nothing to look at");
+        settle(&mut v, &ctx);
+        assert_eq!((stars(&images[0]), stars(&images[1])), (Some(5), Some(4)));
+        assert!(v.lib.marks_not_in_images().is_empty());
+        assert_eq!(v.lib.mark(&images[1]), Some(Mark::Favorite));
+        // Taken off here; an image never marked is not written.
+        let untouched = std::fs::read(&images[2]).unwrap();
+        v.remove_marks(&[images[1].clone(), images[2].clone()]);
+        settle(&mut v, &ctx);
+        assert_eq!(stars(&images[1]), Some(0));
+        assert_eq!(std::fs::read(&images[2]).unwrap(), untouched);
+        assert_eq!(v.lib.mark(&images[1]), None);
+        // The info window's boxes, one at a time.
+        for (favorite, elite, now) in [
+            (true, false, Some(4)),
+            (true, true, Some(5)),
+            (true, false, Some(4)),
+            (false, false, Some(0)),
+        ] {
+            v.set_marks(&images[1], favorite, elite);
+            settle(&mut v, &ctx);
+            assert_eq!(stars(&images[1]), now);
+        }
+        // By another program: taken in while the folder is open.
+        metadata::write_mark(&images[3], Some(Mark::Elite)).unwrap();
+        metadata::write_mark(&images[0], None).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while v.lib.mark(&images[3]) != Some(Mark::Elite) || v.lib.mark(&images[0]).is_some() {
+            settle(&mut v, &ctx);
+            assert!(Instant::now() < end, "not taken in");
+        }
+        // Off: neither written nor read.
+        v.lib.settings.marks_in_images = false;
+        v.mark_paths(&images[2..3], false, true);
+        v.remove_marks(&images[3..]);
+        settle(&mut v, &ctx);
+        assert_eq!(std::fs::read(&images[2]).unwrap(), untouched);
+        assert_eq!(stars(&images[3]), Some(5));
+        // On again: what was changed meanwhile stays, and is written by the
+        // button.
+        v.lib.settings.marks_in_images = true;
+        v.relist();
+        settle(&mut v, &ctx);
+        assert_eq!(v.lib.mark(&images[2]), Some(Mark::Favorite));
+        assert_eq!(v.lib.mark(&images[3]), None);
+        let missing = v.lib.marks_not_in_images();
+        assert_eq!(missing, [images[2].clone(), images[3].clone()]);
+        assert_eq!(v.save_marks(&missing), 2);
+        settle(&mut v, &ctx);
+        assert_eq!((stars(&images[2]), stars(&images[3])), (Some(4), Some(0)));
+        assert!(v.lib.marks_not_in_images().is_empty());
+        assert_eq!(v.save_marks(&images), 0);
+    }
+    /// Marked and moved at once: the mark is written where the image went.
+    #[test]
+    fn a_mark_made_just_before_a_move_goes_with_the_image() {
+        let ctx = egui::Context::default();
+        let (dir, images) = tagged_images(3);
+        let images: Vec<PathBuf> = images.iter().map(|p| crate::model::real_path(p)).collect();
+        let folder = crate::model::real_path(dir.path());
+        let to = folder.join("kept");
+        std::fs::create_dir(&to).unwrap();
+        let mut v = viewer(&ctx);
+        v.open(folder);
+        settle(&mut v, &ctx);
+        v.pause_tag_saving(true);
+        v.mark_paths(&images, true, true);
+        let items: Vec<MoveItem> = images[..2]
+            .iter()
+            .map(|p| MoveItem {
+                source: p.clone(),
+                target: to.join(p.file_name().unwrap()),
+                done: false,
+            })
+            .collect();
+        let gone = items.iter().map(|i| i.target.clone()).collect::<Vec<_>>();
+        assert!(v.start_move(items, Conflict::Cancel), "nothing to wait for");
+        let end = Instant::now() + Duration::from_secs(20);
+        while v.busy {
+            v.poll(&ctx);
+            assert!(Instant::now() < end, "still moving");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        v.pause_tag_saving(false);
+        settle(&mut v, &ctx);
+        for path in &gone {
+            assert_eq!(stars(path), Some(5), "{}", path.display());
+            assert_eq!(v.lib.mark(path), Some(Mark::Elite));
+        }
+        assert_eq!(stars(&images[2]), Some(5));
+        assert!(!images[0].exists());
+        assert!(v.lib.marks_not_in_images().is_empty());
+        // Moved with its mark: known at the new place.
+        assert_eq!(v.lib.ratings.get(&images[0]), None);
+        assert_eq!(v.lib.ratings.get(&gone[0]), Some(Mark::Elite));
+    }
+    /// A backup's marks replace those made since, in the images too.
+    #[test]
+    fn restoring_a_backup_writes_the_marks_it_changes_to_the_images() {
+        let ctx = egui::Context::default();
+        let (dir, images) = tagged_images(4);
+        let images: Vec<PathBuf> = images.iter().map(|p| crate::model::real_path(p)).collect();
+        let folder = crate::model::real_path(dir.path());
+        let mut v = viewer(&ctx);
+        v.persist_allowed = true;
+        v.open(folder);
+        settle(&mut v, &ctx);
+        v.mark_paths(&images[..2], true, true);
+        settle(&mut v, &ctx);
+        let backup = v.lib.clone();
+        v.remove_marks(&images[..1]);
+        v.mark_paths(&images[1..2], false, true);
+        v.mark_paths(&images[2..3], false, true);
+        settle(&mut v, &ctx);
+        let all = |images: &[PathBuf]| images.iter().map(|p| stars(p)).collect::<Vec<_>>();
+        assert_eq!(all(&images), [Some(0), Some(4), Some(4), None]);
+        v.last_index = None;
+        v.tx.send(Event::State(Notice::Restored(Ok(Box::new(backup)))))
+            .unwrap();
+        v.poll(&ctx);
+        settle(&mut v, &ctx);
+        assert_eq!(all(&images), [Some(5), Some(5), Some(0), None]);
+        let marks: Vec<_> = images.iter().map(|p| v.lib.mark(p)).collect();
+        assert_eq!(marks, [Some(Mark::Elite), Some(Mark::Elite), None, None]);
+        assert!(v.lib.marks_not_in_images().is_empty());
+    }
+    /// An image that cannot be written keeps its mark in the library.
+    #[test]
+    fn a_mark_that_cannot_be_written_stays_in_the_library() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.png");
+        std::fs::write(&path, b"not an image").unwrap();
+        let mut v = viewer(&ctx);
+        v.mark_paths(std::slice::from_ref(&path), false, true);
+        finish_saving(&mut v, &ctx);
+        assert_eq!(v.lib.mark(&path), Some(Mark::Favorite));
+        let said = v.toast.as_ref().map(|(t, _)| t.clone()).unwrap();
+        assert!(said.starts_with("The mark is kept in NoirView only: "));
+        assert!(v.dialog.is_none());
+        assert_eq!(v.lib.marks_not_in_images(), [path]);
+    }
+    #[test]
+    fn a_removal_says_what_was_there_to_remove() {
+        let ctx = egui::Context::default();
+        let (_dir, images) = tagged_images(3);
+        metadata::write(&images[0], &BTreeSet::from(["sky".into()])).unwrap();
+        let mut v = viewer(&ctx);
+        let mut said = |images: &[PathBuf]| {
+            v.remove_keywords(images.to_vec(), BTreeSet::from(["sky".to_string()]));
+            finish_saving(&mut v, &ctx);
+            v.toast.as_ref().map(|(t, _)| t.clone()).unwrap()
+        };
+        assert_eq!(
+            said(&images),
+            "Keywords removed from 1 image(s); 2 did not have any of them"
+        );
+        assert_eq!(
+            said(&images[..1]),
+            "Nothing removed: the image does not have it"
+        );
+        assert_eq!(
+            said(&images),
+            "Nothing removed: none of the 3 images has it"
+        );
+    }
+    /// Closed in the grid and started by opening an image: the image.
+    #[test]
+    fn an_image_opened_from_explorer_is_shown_itself() {
+        let ctx = egui::Context::default();
+        let (dir, images) = tagged_images(3);
+        for (path, grid) in [(images[1].clone(), false), (dir.path().to_path_buf(), true)] {
+            let mut v = viewer(&ctx);
+            v.initial_cli = Some(path);
+            let library = Library {
+                last_grid: true,
+                ..Default::default()
+            };
+            v.install_library(
+                Loaded {
+                    store: None,
+                    library: Ok(library),
+                },
+                &ctx,
+            );
+            assert_eq!(v.grid, grid);
         }
     }
     /// A removal cut off by a close goes on as one; a queue written by an
@@ -25634,6 +26299,51 @@ mod tests {
         v.cancel_tag_saving();
     }
     /// The palette's symbols and the choosers' texts are in the fonts used.
+    #[test]
+    fn the_button_names_the_keyword_it_takes_off() {
+        let label = |words: &[&str]| {
+            remove_only_label(
+                &words
+                    .iter()
+                    .map(|w| (*w).to_owned())
+                    .collect::<BTreeSet<_>>(),
+            )
+        };
+        assert_eq!(label(&["sky"]), "Remove only \"sky\"");
+        assert_eq!(label(&["sky", "summer", "sea"]), "Remove only these 3");
+        // A long one is cut between characters, line breaks are spaces.
+        assert_eq!(
+            label(&["ä".repeat(40).as_str()]),
+            format!("Remove only \"{}…\"", "ä".repeat(32))
+        );
+        assert_eq!(label(&["a\nb"]), "Remove only \"a b\"");
+    }
+    /// The Tags key does what the Tags icon does: in the grid the images
+    /// clicked are chosen for tagging, not for the Recycle Bin. A palette
+    /// closed with Esc comes back, with the selection.
+    #[test]
+    fn the_tags_key_switches_tag_mode_in_the_grid() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let path = PathBuf::from("a.jpg");
+        v.toggle_tags();
+        assert!(v.panel == Panel::None, "no image to tag");
+        v.current = Some(path.clone());
+        v.toggle_tags();
+        assert!(v.panel == Panel::Tags && !v.tag_mode, "single view");
+        v.toggle_tags();
+        assert!(v.panel == Panel::None);
+        v.grid = true;
+        v.toggle_tags();
+        assert!(v.tag_mode && v.panel == Panel::Tags);
+        v.tag_selection.insert(path.clone());
+        v.panel = Panel::None;
+        v.toggle_tags();
+        assert!(v.tag_mode && v.panel == Panel::Tags);
+        assert!(v.tag_selection.contains(&path));
+        v.toggle_tags();
+        assert!(!v.tag_mode && v.panel == Panel::None && v.tag_selection.is_empty());
+    }
     #[test]
     fn the_tag_buttons_have_their_symbols() {
         let ctx = egui::Context::default();

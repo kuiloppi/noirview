@@ -287,3 +287,53 @@ fn the_restricted_reader_plans_like_the_whole_library() {
     fs::write(&a, b"a new file at the old path").unwrap();
     plans_match(&store, snapshot(&[&a, &b, &other]));
 }
+/// An editor saved the image again (a new file) with its rating in it: the
+/// marks stay. Without it, they are kept aside.
+#[test]
+fn an_image_saved_again_with_its_mark_in_it_is_the_same_image() {
+    use crate::ratings::Mark;
+    for (in_images, rated, stays) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let (dir, _store, a, mut lib, _w, _rx) = setup();
+        lib.settings.marks_in_images = in_images;
+        let new = dir.path().join("new.jpg");
+        fs::copy(&a, &new).unwrap();
+        if rated {
+            crate::metadata::write_mark(&new, Some(Mark::Elite)).unwrap();
+        }
+        fs::rename(&new, &a).unwrap();
+        let plan = identity::plan(&lib, snapshot(&[&a]));
+        assert_eq!(plan.replaced, usize::from(!stays));
+        plan.apply(&mut lib).unwrap();
+        assert_eq!(lib.mark(&a), stays.then_some(Mark::Elite));
+        assert_eq!(lib.marks_aside([&a].into_iter()).is_empty(), stays);
+    }
+}
+/// What the images say of themselves is kept with the library, by path.
+#[test]
+fn known_ratings_are_saved_and_reach_a_backup() {
+    use crate::ratings::Mark;
+    let (_dir, store, a, mut lib, mut w, rx) = setup();
+    let gone = a.with_file_name("gone ä.png");
+    lib.ratings.set(&a, Some(Mark::Elite));
+    lib.ratings.set(&gone, Some(Mark::Favorite));
+    flush(&mut w, &mut lib, &rx);
+    lib.ratings.set(&a, Some(Mark::Favorite));
+    lib.ratings.set(&gone, None);
+    flush(&mut w, &mut lib, &rx);
+    w.shutdown();
+    let mut loaded = store.load().unwrap();
+    assert_eq!(loaded.ratings.get(&a), Some(Mark::Favorite));
+    assert_eq!(loaded.ratings.iter().count(), 1);
+    assert!(loaded.ratings.take_changes().is_empty());
+    let backup = store.backup(&loaded).unwrap();
+    loaded.ratings.set(&a, None);
+    store.save(&loaded).unwrap();
+    assert!(store.load().unwrap().ratings.get(&a).is_none());
+    let restored = store.restore(&backup, &loaded).unwrap();
+    assert_eq!(restored.ratings.get(&a), Some(Mark::Favorite));
+    assert_eq!(store.load().unwrap().ratings.get(&a), Some(Mark::Favorite));
+}

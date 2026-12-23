@@ -413,6 +413,8 @@ struct PendingWrite {
 struct PendingWrites {
     jobs: VecDeque<PendingWrite>,
     bytes: usize,
+    /// Taken by the writer and not in the database yet (epoch, key).
+    writing: Vec<(u64, Vec<u8>)>,
 }
 impl PendingWrites {
     fn remove(&mut self, index: usize) -> PendingWrite {
@@ -607,7 +609,12 @@ impl ThumbnailCache {
                         if count > 0 {
                             worker.active.store(true, Ordering::Relaxed);
                         }
-                        (0..count).map(|_| pending.remove(0)).collect()
+                        let jobs: Vec<_> = (0..count).map(|_| pending.remove(0)).collect();
+                        pending.writing = jobs
+                            .iter()
+                            .map(|job| (job.token.epoch, job.token.key.clone()))
+                            .collect();
+                        jobs
                     };
                     if !jobs.is_empty() {
                         let ready: Vec<Ready> = jobs
@@ -656,6 +663,7 @@ impl ThumbnailCache {
                                 }
                             }
                         }
+                        worker.pending.lock().unwrap().writing.clear();
                         worker.active.store(false, Ordering::Relaxed);
                     }
                     if worker.pending.lock().unwrap().jobs.is_empty() {
@@ -1018,6 +1026,21 @@ impl ThumbnailCache {
         token.epoch == self.core.epoch.load(Ordering::Relaxed)
             && self.core.budget.load(Ordering::Relaxed) > 0
             && self.core.contains(token)
+    }
+    /// Whether the entry exists or is on its way to the disk: made already,
+    /// by whichever worker.
+    pub fn made(&self, token: &Token) -> bool {
+        // The queue first: what leaves it is in the database by then.
+        let queued = token.epoch == self.core.epoch.load(Ordering::Relaxed) && {
+            let pending = self.core.pending.lock().unwrap();
+            let same = |epoch: u64, key: &[u8]| epoch == token.epoch && key == token.key;
+            pending
+                .jobs
+                .iter()
+                .any(|job| same(job.token.epoch, &job.token.key))
+                || pending.writing.iter().any(|(epoch, key)| same(*epoch, key))
+        };
+        queued || self.contains(token)
     }
     pub fn stats(&self) -> Stats {
         Stats {
@@ -2371,6 +2394,34 @@ mod tests {
             .unwrap();
         ack.recv_timeout(Duration::from_secs(5)).unwrap();
         release
+    }
+    #[test]
+    fn an_entry_counts_as_made_while_it_waits_for_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("a.png");
+        RgbaImage::from_pixel(40, 30, image::Rgba([1, 2, 3, 255]))
+            .save(&photo)
+            .unwrap();
+        let cache = ThumbnailCache::new(Some(dir.path().join("cache")), 64);
+        let token = cache.token(&photo, Kind::Thumbnail).unwrap();
+        let pixels = RgbaImage::from_pixel(40, 30, image::Rgba([1, 2, 3, 255]));
+        assert!(!cache.made(&token));
+        let release = pause(&cache);
+        let same = cache.token(&photo, Kind::Thumbnail).unwrap();
+        cache.store_when_room(same, &pixels, [40, 30], Duration::ZERO);
+        assert!(!cache.contains(&token));
+        assert!(cache.made(&token), "in the queue");
+        release.send(()).unwrap();
+        // At no moment in between does it look missing.
+        let until = Instant::now() + Duration::from_secs(5);
+        while !cache.contains(&token) {
+            assert!(cache.made(&token));
+            assert!(Instant::now() < until);
+        }
+        cache.clear().unwrap();
+        assert!(!cache.made(&token), "of the cache before it was cleared");
+        let token = cache.token(&photo, Kind::Thumbnail).unwrap();
+        assert!(!cache.made(&token));
     }
     /// The cache's kept totals, and a fresh sum over its table.
     fn totals_match(cache: &ThumbnailCache, root: &Path) {

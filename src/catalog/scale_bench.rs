@@ -36,6 +36,7 @@ fn scale_bench_catalog() {
                 (
                     bench::virtual_path(index),
                     Entry {
+                        rating: None,
                         image: Stamp {
                             size: 1000 + index as u64,
                             modified_ns: Some(1_700_000_000_000_000_000 + index as i64),

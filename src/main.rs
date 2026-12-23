@@ -34,6 +34,7 @@ mod move_history;
 mod operations;
 mod pointer;
 mod pregen;
+mod ratings;
 mod repaint;
 mod resize;
 // Compact lists for large folders; not wired in yet.

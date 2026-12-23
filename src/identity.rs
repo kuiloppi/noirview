@@ -1,5 +1,8 @@
 //! Conservative local-file identity and persistent mark ownership, never content matching.
-use crate::model::{Library, PhotoMeta};
+use crate::{
+    model::{Library, PhotoMeta},
+    ratings::Mark,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -454,6 +457,19 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         meta.favorite = record.favorite;
         meta.elite = record.elite;
     }
+    // Saved again by another program, with the same mark in it: the same
+    // image, no other file in its place.
+    let says = |path: &Path, record: &MarkRecord| {
+        let mark = if record.elite {
+            Mark::Elite
+        } else {
+            Mark::Favorite
+        };
+        original.settings.marks_in_images
+            && (record.elite || record.favorite)
+            && crate::metadata::read_all(path)
+                .is_ok_and(|now| now.rating.and_then(Mark::from_rating) == Some(mark))
+    };
     // A reused path must not display the previous object's marks. Its identity
     // record stays archived even when the original object is outside this scan.
     for (path, o) in &snapshot.paths {
@@ -465,7 +481,8 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
             let by_path = next
                 .tracked_marks
                 .get(&old)
-                .filter(|m| m.by_path && m.path == *path && !found.contains_key(&old))
+                .filter(|m| m.path == *path && !found.contains_key(&old))
+                .filter(|m| m.by_path || says(path, m))
                 .cloned();
             if let Some(mut record) = by_path {
                 // Not readable now: decided when the file is seen.

@@ -271,6 +271,7 @@ fn scale_bench_apply_keywords() {
                         .iter()
                         .enumerate()
                         .map(|(offset, path)| Keywords {
+                            rating: None,
                             path: path.clone(),
                             tags: bench::tags(chunk * BATCH + offset).into(),
                             revision: 0,

@@ -61,6 +61,8 @@ pub struct Entry {
     pub image: Stamp,
     pub sidecar: Option<Stamp>,
     pub tags: crate::model::Tags,
+    /// The image's own rating (`xmp:Rating`).
+    pub rating: Option<i8>,
 }
 impl Entry {
     /// Both timestamps are known, so equality with a fresh stamp proves "unchanged".
@@ -186,6 +188,7 @@ impl Catalog {
                 keywords_current INTEGER NOT NULL DEFAULT 1,
                 tags TEXT NOT NULL,
                 created INTEGER,
+                rating INTEGER,
                 UNIQUE(folder,name));
             CREATE INDEX IF NOT EXISTS images_by_identity ON images(identity)
                 WHERE identity IS NOT NULL;
@@ -204,6 +207,16 @@ impl Catalog {
         if version == 1 {
             // Version 1 had no creation time; its rows stay as they are.
             connection.execute_batch("ALTER TABLE images ADD COLUMN created INTEGER;")?;
+        }
+        // Since 0.1.169, without a new version: earlier NoirView versions can
+        // use the catalog as before (their rows count as unread here).
+        let rated: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('images') WHERE name='rating')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !rated {
+            connection.execute_batch("ALTER TABLE images ADD COLUMN rating INTEGER;")?;
         }
         connection.pragma_update(None, "user_version", SCHEMA)?;
         connection.pragma_update(None, "wal_autocheckpoint", CHECKPOINT_PAGES)?;
@@ -277,14 +290,14 @@ impl Catalog {
             )?;
             let mut folder_id = tx.prepare_cached("SELECT id FROM folders WHERE path=?1")?;
             let mut upsert = tx.prepare_cached(
-                "INSERT INTO images(folder,name,size,modified,sidecar_size,sidecar_modified,keywords_current,tags)
-                VALUES(?1,?2,?3,?4,?5,?6,1,?7)
+                "INSERT INTO images(folder,name,size,modified,sidecar_size,sidecar_modified,keywords_current,tags,rating)
+                VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8)
                 ON CONFLICT(folder,name) DO UPDATE SET
                     identity=CASE WHEN size=excluded.size AND modified IS excluded.modified
                         THEN identity END,
                     size=excluded.size,modified=excluded.modified,
                     sidecar_size=excluded.sidecar_size,sidecar_modified=excluded.sidecar_modified,
-                    keywords_current=1,tags=excluded.tags
+                    keywords_current=1,tags=excluded.tags,rating=excluded.rating
                 RETURNING id",
             )?;
             let mut unlink = tx.prepare_cached("DELETE FROM image_keywords WHERE image=?1")?;
@@ -314,7 +327,8 @@ impl Catalog {
                         entry.image.modified_ns,
                         entry.sidecar.map(|side| as_i64(side.size)),
                         entry.sidecar.and_then(|side| side.modified_ns),
-                        encode_tags(&entry.tags)?
+                        encode_tags(&entry.tags)?,
+                        entry.rating
                     ],
                     |r| r.get(0),
                 )?;
@@ -505,7 +519,7 @@ impl Catalog {
     ) -> Result<()> {
         for (folder_id, folder_path) in self.folders(folder, depth)? {
             let mut query = self.connection.prepare_cached(
-                "SELECT id,name,size,modified,sidecar_size,sidecar_modified,tags,keywords_current
+                "SELECT id,name,size,modified,sidecar_size,sidecar_modified,tags,keywords_current,rating
                 FROM images WHERE folder=?1",
             )?;
             let mut rows = query.query([folder_id])?;
@@ -532,6 +546,7 @@ impl Catalog {
                             None => None,
                         },
                         tags: decode_shared(row.get_ref(6)?.as_str()?)?,
+                        rating: row.get(8)?,
                     },
                 );
             }
@@ -602,7 +617,7 @@ impl Catalog {
         let row = self
             .connection
             .prepare_cached(
-                "SELECT i.size,i.modified,i.sidecar_size,i.sidecar_modified,i.tags
+                "SELECT i.size,i.modified,i.sidecar_size,i.sidecar_modified,i.tags,i.rating
                 FROM images i JOIN folders f ON f.id=i.folder
                 WHERE f.path=?1 AND i.name=?2 AND i.keywords_current=1",
             )?
@@ -613,11 +628,12 @@ impl Catalog {
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, Option<i64>>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, Option<i8>>(5)?,
                 ))
             })
             .optional()?;
         row.map(
-            |(size, modified_ns, sidecar_size, sidecar_modified, tags)| {
+            |(size, modified_ns, sidecar_size, sidecar_modified, tags, rating)| {
                 Ok(Entry {
                     image: Stamp {
                         size: size as u64,
@@ -628,6 +644,7 @@ impl Catalog {
                         modified_ns: sidecar_modified,
                     }),
                     tags: decode_shared(&tags)?,
+                    rating,
                 })
             },
         )
@@ -809,6 +826,7 @@ impl Catalog {
                     continue;
                 };
                 let entry = Entry {
+                    rating: None,
                     image: stamp(fingerprint.image),
                     sidecar: fingerprint.sidecar.map(stamp),
                     tags,
@@ -1040,6 +1058,7 @@ mod tests {
 
     fn entry(size: u64, tags: &[&str]) -> Entry {
         Entry {
+            rating: None,
             image: Stamp {
                 size,
                 modified_ns: Some(1_700_000_000_000_000_000),
@@ -1447,6 +1466,7 @@ mod tests {
             for (scope, recursive) in [(&folder, false), (&dir.path().to_path_buf(), true)] {
                 for p in [&plain, &with_sidecar] {
                     let row = CachedKeywords {
+                        rating: None,
                         stamp: Fingerprint::capture(p).unwrap(),
                         tags: BTreeSet::from(["moss".to_string()]).into(),
                     };

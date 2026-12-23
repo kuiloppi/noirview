@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui;
 use image::{DynamicImage, GenericImageView, ImageDecoder, RgbaImage};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -238,6 +238,32 @@ pub fn generate_thumbnail(
 /// How long the background pass and the folder watcher wait for room in the
 /// cache's write queue before a thumbnail pushes an older one out.
 const BACKGROUND_WAIT: Duration = Duration::from_secs(30);
+/// Images whose thumbnail or first view is being made in the background.
+static MAKING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+static MADE: std::sync::Condvar = std::sync::Condvar::new();
+/// This worker's turn with an image. The pass through the open folder and the
+/// folder watcher go through the same images when the folder is watched: the
+/// second one waits for the first and finds its work done.
+struct Making(PathBuf);
+impl Making {
+    fn turn(path: &std::path::Path) -> Self {
+        let mut making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        while making.contains(path) {
+            making = MADE.wait(making).unwrap_or_else(|e| e.into_inner());
+        }
+        making.insert(path.into());
+        Self(path.into())
+    }
+}
+impl Drop for Making {
+    fn drop(&mut self) {
+        MAKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+        MADE.notify_all();
+    }
+}
 /// The thumbnail, and where `Settings::first_views_for` the path the first
 /// view, of one image, unless the caches have them (one decode for
 /// both). Used by the background pass and the folder watcher.
@@ -248,6 +274,7 @@ pub fn generate_cached(
     settings: &Settings,
 ) -> crate::pregen::Step {
     use crate::pregen::{FirstView, Outcome, Step};
+    let _turn = Making::turn(path);
     let Some(token) = cache.token(path, Kind::Thumbnail) else {
         // No thumbnails are kept (a limit of 0), or the file cannot be read.
         return if cache.budget() == 0 && path.is_file() {
@@ -260,7 +287,7 @@ pub fn generate_cached(
     let mut proxy = None;
     if let Some(p) = proxies.filter(|_| settings.first_views_for(path)) {
         if let Some(t) = p.token(path, Kind::Proxy) {
-            first_view = if p.contains(&t) {
+            first_view = if p.made(&t) {
                 p.claim(&t);
                 FirstView::Present
             } else if cache
@@ -284,7 +311,7 @@ pub fn generate_cached(
         // changed since the settings were taken).
         settings.colour_manage = proxy_token.colour();
         let token = Some(token).filter(|t| t.colour() == settings.colour_manage);
-        let present = token.as_ref().is_some_and(|t| cache.contains(t));
+        let present = token.as_ref().is_some_and(|t| cache.made(t));
         let request = Request {
             key: Key {
                 path: path.into(),
@@ -350,7 +377,7 @@ pub fn generate_cached(
         first_view,
         ..Step::from(outcome)
     };
-    if cache.contains(&token) {
+    if cache.made(&token) {
         cache.claim(&token);
         return step(Outcome::Cached);
     }
@@ -1647,6 +1674,59 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(images.pregen_progress().unwrap().generated, 0);
+    }
+    /// The open folder's pass and the folder watcher in the same folder.
+    #[test]
+    fn two_background_passes_make_each_image_once() {
+        use crate::pregen::{FirstView, Outcome};
+        const IMAGES: u8 = 12;
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..IMAGES)
+            .map(|n| {
+                let path = dir.path().join(format!("{n}.png"));
+                image::RgbImage::from_pixel(900, 700, image::Rgb([n, 8, 7]))
+                    .save(&path)
+                    .unwrap();
+                path
+            })
+            .collect();
+        let cache = Arc::new(ThumbnailCache::new(Some(dir.path().join("thumbs")), 64));
+        let proxies = Arc::new(ThumbnailCache::new(Some(dir.path().join("proxies")), 64));
+        let settings = Settings {
+            loading_mode: crate::model::LoadingMode::Aggressive,
+            first_views_for_all: true,
+            ..Settings::default()
+        };
+        let start = std::sync::Barrier::new(2);
+        let pass = || {
+            start.wait();
+            paths
+                .iter()
+                .map(|path| generate_cached(&cache, Some(&proxies), path, &settings))
+                .collect::<Vec<_>>()
+        };
+        let steps = std::thread::scope(|s| {
+            let other = s.spawn(pass);
+            let mut steps = pass();
+            steps.extend(other.join().unwrap());
+            steps
+        });
+        let count =
+            |f: &dyn Fn(&crate::pregen::Step) -> bool| steps.iter().filter(|step| f(step)).count();
+        let images = usize::from(IMAGES);
+        assert_eq!(count(&|s| s.first_view == FirstView::Made), images);
+        assert_eq!(count(&|s| s.first_view == FirstView::Present), images);
+        assert_eq!(count(&|s| s.outcome == Outcome::Generated), images);
+        assert_eq!(count(&|s| s.decoded), images);
+        for c in [&cache, &proxies] {
+            c.flush();
+            assert_eq!((c.stats().writes, c.stats().entries), (12, 12));
+        }
+        assert!(!MAKING
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with(dir.path())));
     }
     #[test]
     fn first_views_for_all_are_prepared_in_the_background_also_for_small_images() {

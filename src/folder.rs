@@ -17,8 +17,10 @@ use notify::{
     event::{MetadataKind, ModifyKind},
     EventKind, RecursiveMode, Watcher,
 };
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -32,6 +34,8 @@ const BATCH: usize = 64;
 pub struct Keywords {
     pub path: PathBuf,
     pub tags: crate::model::Tags,
+    /// The image's own rating (`xmp:Rating`).
+    pub rating: Option<i8>,
     pub revision: u64,
     pub generation: u64,
 }
@@ -121,6 +125,8 @@ pub struct FolderLoader {
     changes: Option<Arc<ChangeInbox>>,
     epoch: Arc<AtomicU64>,
     revisions: Revisions,
+    /// Images being written (how many writes each has queued).
+    writing: std::cell::RefCell<HashMap<PathBuf, usize>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 impl FolderLoader {
@@ -134,6 +140,7 @@ impl FolderLoader {
             changes: None,
             epoch: Arc::new(AtomicU64::new(0)),
             revisions: Revisions::default(),
+            writing: Default::default(),
             wake: Arc::new(wake),
         }
     }
@@ -144,7 +151,12 @@ impl FolderLoader {
         database: Option<PathBuf>,
         force: bool,
     ) {
-        self.start_roots(vec![(folder, recursive)], database, force, metadata::read);
+        self.start_roots(
+            vec![(folder, recursive)],
+            database,
+            force,
+            metadata::read_all,
+        );
     }
     /// Several folders (each with or without its subfolders) as one list:
     /// the watched folders opened as a library. A folder that cannot be
@@ -155,7 +167,7 @@ impl FolderLoader {
         database: Option<PathBuf>,
         force: bool,
     ) {
-        self.start_roots(roots, database, force, metadata::read);
+        self.start_roots(roots, database, force, metadata::read_all);
     }
     #[cfg(test)]
     fn start_reader(
@@ -168,12 +180,12 @@ impl FolderLoader {
     ) {
         self.start_roots(vec![(folder, recursive)], database, force, read);
     }
-    fn start_roots(
+    fn start_roots<F: Into<metadata::Found>>(
         &mut self,
         roots: Vec<(PathBuf, bool)>,
         database: Option<PathBuf>,
         force: bool,
-        read: impl FnMut(&Path) -> Result<BTreeSet<String>> + Send + 'static,
+        read: impl FnMut(&Path) -> Result<F> + Send + 'static,
     ) {
         self.cancel();
         let token = self.epoch.load(Ordering::Relaxed);
@@ -181,6 +193,10 @@ impl FolderLoader {
         let (tx, rx) = bounded(8);
         self.rx = rx;
         self.revisions = Revisions::default();
+        // Writes under way go on: their images are read once they end.
+        for path in self.writing.borrow().keys() {
+            self.revisions.bump(path);
+        }
         let revisions = self.revisions.clone();
         let wake = self.wake.clone();
         let changes = Arc::new(ChangeInbox::new(revisions.clone(), wake.clone()));
@@ -227,10 +243,28 @@ impl FolderLoader {
             self.changes.as_ref().and_then(|c| c.pixel_delay())
         }
     }
+    /// What is read of `path` counts again once every write begun has
+    /// finished, whichever folder is open then.
     pub fn begin_write(&self, path: &Path) {
-        self.revisions.bump(path);
+        let mut writing = self.writing.borrow_mut();
+        let writes = writing.entry(path.to_path_buf()).or_default();
+        *writes += 1;
+        if *writes == 1 {
+            self.revisions.bump(path);
+        }
     }
     pub fn finish_write(&self, path: &Path) {
+        {
+            let mut writing = self.writing.borrow_mut();
+            match writing.get_mut(path) {
+                Some(writes) if *writes > 1 => {
+                    *writes -= 1;
+                    return;
+                }
+                Some(_) => writing.remove(path),
+                None => return,
+            };
+        }
         self.revisions.bump(path);
         if let Some(changes) = &self.changes {
             changes.internal(path.to_path_buf());
@@ -455,7 +489,7 @@ pub fn in_roots(roots: &[(PathBuf, bool)], path: &Path) -> bool {
     })
 }
 #[allow(clippy::too_many_arguments)]
-fn run_roots(
+fn run_roots<F: Into<metadata::Found>>(
     roots: Vec<(PathBuf, bool)>,
     database: Option<PathBuf>,
     force: bool,
@@ -463,7 +497,7 @@ fn run_roots(
     current: &impl Fn() -> bool,
     revisions: &Revisions,
     changes: Arc<ChangeInbox>,
-    mut read: impl FnMut(&Path) -> Result<BTreeSet<String>>,
+    mut read: impl FnMut(&Path) -> Result<F>,
 ) {
     let Some((folder, recursive)) = roots.first().cloned() else {
         return;
@@ -620,6 +654,7 @@ fn run_roots(
                 cached.get(&keyword_index::key(p)).map(|row| Keywords {
                     path: p.clone(),
                     tags: row.tags.clone(),
+                    rating: row.rating,
                     revision,
                     generation,
                 })
@@ -1061,7 +1096,7 @@ impl IndexWork {
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn index_one(
+fn index_one<F: Into<metadata::Found>>(
     path: &Path,
     listed: Option<&Fingerprint>,
     check: Check,
@@ -1070,7 +1105,7 @@ fn index_one(
     writes: &mut Vec<(Vec<u8>, CachedKeywords)>,
     current: &impl Fn() -> bool,
     revisions: &Revisions,
-    read: &mut impl FnMut(&Path) -> Result<BTreeSet<String>>,
+    read: &mut impl FnMut(&Path) -> Result<F>,
     progress: &mut Progress,
     retries: &mut Retries,
 ) -> Option<Keywords> {
@@ -1086,9 +1121,9 @@ fn index_one(
         Ok(cached
             .get(key)
             .filter(|_| resend)
-            .map(|row| row.tags.clone()))
+            .map(|row| (row.tags.clone(), row.rating)))
     };
-    let result = (|| -> Result<Option<crate::model::Tags>> {
+    let result = (|| -> Result<Option<(crate::model::Tags, Option<i8>)>> {
         if !revision.is_multiple_of(2) {
             return Ok(None);
         }
@@ -1110,11 +1145,11 @@ fn index_one(
         if shared && before.reusable() && cached.get(&key).is_none_or(|row| row.stamp != before) {
             if let Some(row) = catalog.and_then(|c| c.get_stored(path, &before).ok().flatten()) {
                 progress.cached += 1;
-                let tags = row.tags.clone();
+                let found = (row.tags.clone(), row.rating);
                 retries.done(path);
                 crate::failures::resolved(path, crate::failures::What::Keywords);
                 cached.insert(key.clone(), row);
-                return Ok(Some(tags));
+                return Ok(Some(found));
             }
         }
         progress.read += 1;
@@ -1126,17 +1161,18 @@ fn index_one(
         if !current() || revisions.snapshot(path) != (revision, generation) {
             return Ok(None);
         }
-        let tags = row.tags.clone();
+        let found = (row.tags.clone(), row.rating);
         retries.done(path);
         crate::failures::resolved(path, crate::failures::What::Keywords);
         cached.insert(key.clone(), row.clone());
         writes.push((key, row));
-        Ok(Some(tags))
+        Ok(Some(found))
     })();
     match result {
-        Ok(Some(tags)) => Some(Keywords {
+        Ok(Some((tags, rating))) => Some(Keywords {
             path: path.to_path_buf(),
             tags,
+            rating,
             revision,
             generation,
         }),
@@ -1205,6 +1241,9 @@ pub fn apply_keywords(
             continue;
         }
         changed |= lib.learn_words(&item.tags);
+        if lib.settings.marks_in_images {
+            changed |= lib.rating_read(&item.path, item.rating);
+        }
         // For the open list only: not saved with the library.
         changed |= lib.photos.set_keywords(item.path, item.tags);
     }
@@ -1685,6 +1724,7 @@ mod tests {
                 (
                     keyword_index::key(p),
                     CachedKeywords {
+                        rating: None,
                         stamp: keyword_index::Fingerprint::capture(p).unwrap(),
                         tags: BTreeSet::from(["moss".to_string()]).into(),
                     },
@@ -1983,6 +2023,7 @@ mod tests {
             .add_path(path.clone())));
         }
         let old = Keywords {
+            rating: None,
             path: paths[0].clone(),
             tags: BTreeSet::from(["old".into()]).into(),
             revision: 0,
@@ -2290,6 +2331,7 @@ mod tests {
             (
                 keyword_index::key(&path),
                 CachedKeywords {
+                    rating: None,
                     stamp,
                     tags: BTreeSet::from(["k".to_owned()]).into(),
                 },
@@ -2343,6 +2385,7 @@ mod tests {
         let watcher_stores = |file: &Path, tags: &str| {
             let mut index = KeywordIndex::open(&db).unwrap();
             let row = CachedKeywords {
+                rating: None,
                 stamp: Fingerprint::capture(file).unwrap(),
                 tags: BTreeSet::from([tags.to_owned()]).into(),
             };
@@ -2638,6 +2681,7 @@ mod tests {
         let paths = HashSet::from([path.clone()]);
         let mut lib = Library::default();
         let old = Keywords {
+            rating: None,
             path: path.clone(),
             tags: BTreeSet::from(["old".into()]).into(),
             revision: 0,
@@ -2664,6 +2708,7 @@ mod tests {
         ));
         assert!(lib.photos[&path].tags.contains("edited"));
         let fresh = Keywords {
+            rating: None,
             path: path.clone(),
             tags: BTreeSet::from(["external edit".into()]).into(),
             revision: 2,
@@ -2683,6 +2728,35 @@ mod tests {
             vec![fresh]
         ));
         assert!(!lib.photos.contains_key(&path));
+    }
+    /// Two saves queued for an image, and its folder opened again between:
+    /// nothing read of it counts until both are written, then it does.
+    #[test]
+    fn an_image_being_written_is_not_read_until_the_last_save_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bmp");
+        fs::write(&path, []).unwrap();
+        let mut loader = FolderLoader::new(|| {});
+        let row = |loader: &FolderLoader| {
+            let (revision, generation) = loader.revisions.snapshot(&path);
+            Keywords {
+                rating: None,
+                path: path.clone(),
+                tags: Default::default(),
+                revision,
+                generation,
+            }
+        };
+        assert!(loader.accepts(&row(&loader)));
+        loader.begin_write(&path);
+        loader.begin_write(&path);
+        assert!(!loader.accepts(&row(&loader)));
+        loader.start(dir.path().into(), false, None, false);
+        assert!(!loader.accepts(&row(&loader)), "still being written");
+        loader.finish_write(&path);
+        assert!(!loader.accepts(&row(&loader)), "one more");
+        loader.finish_write(&path);
+        assert!(loader.accepts(&row(&loader)));
     }
     #[test]
     fn a_removed_open_folder_is_reported() {

@@ -670,6 +670,9 @@ pub struct Settings {
     pub forget_deletion_on_close: bool,
     /// Ask before Restore deleted moves images back.
     pub confirm_restore: bool,
+    /// Favorite and Elite go into the images too, as their rating (4 and 5
+    /// of `xmp:Rating`), and are read from there.
+    pub marks_in_images: bool,
     /// Folders kept for quick opening (holding Open folder lists them).
     pub favorite_folders: Vec<FavoriteFolder>,
     /// The favorites list: "buttons", "text" (/name) or "icon" (folder icon
@@ -1094,6 +1097,7 @@ impl Default for Settings {
             keep_previous_image: true,
             forget_deletion_on_close: false,
             confirm_restore: true,
+            marks_in_images: true,
             favorite_folders: vec![],
             favorite_style: "buttons".into(),
             round_notice: true,
@@ -1825,6 +1829,8 @@ pub struct Library {
     pub tag_revision: u64,
     pub photos: Photos,
     pub tracked_marks: crate::identity::TrackedMarks,
+    /// The Favorite/Elite each image's own rating was last known to say.
+    pub ratings: crate::ratings::KnownRatings,
     pub last_folder: Option<PathBuf>,
     /// The watched folders open as one list at the last close (their
     /// paths); empty: a folder was open.
@@ -1917,6 +1923,7 @@ pub const PROFILE_EXCLUDED: &[&str] = &[
     "destination",
     "move_expected",
     "verified_move",
+    "marks_in_images",
     "music",
     "model_path",
     "ort_library",
@@ -2131,6 +2138,7 @@ impl Library {
             tag_revision: 0,
             photos: Photos::default(),
             tracked_marks: crate::identity::TrackedMarks::default(),
+            ratings: crate::ratings::KnownRatings::default(),
             last_folder: self.last_folder.clone(),
             last_library: self.last_library.clone(),
             last_image: self.last_image.clone(),

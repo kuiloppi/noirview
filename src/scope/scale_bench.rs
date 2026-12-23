@@ -26,6 +26,7 @@ fn scale_bench_scope() {
                 (
                     path(index),
                     Entry {
+                        rating: None,
                         image: Stamp {
                             size: 1,
                             modified_ns: Some(1),

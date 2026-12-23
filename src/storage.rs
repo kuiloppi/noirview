@@ -245,6 +245,7 @@ impl Store {
         }
         library.photos.clear_changes();
         library.tracked_marks.clear_changes();
+        library.ratings.clear_changes();
         Ok(library)
     }
     pub fn restore(&self, path: &Path, current: &Library) -> Result<Library> {

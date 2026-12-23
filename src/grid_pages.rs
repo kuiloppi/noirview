@@ -6,6 +6,8 @@ use rand::seq::SliceRandom;
 use std::path::PathBuf;
 
 const HISTORY: usize = 200;
+/// The pages on each side whose images are not drawn to a page.
+const NEAR_PAGES: usize = 5;
 
 #[derive(Default)]
 pub struct Pages {
@@ -118,15 +120,44 @@ impl Pages {
             return;
         };
         let page = std::mem::take(page);
-        self.pages[at] = self.draw(visible, count, order, page);
+        self.pages[at] = self.draw(visible, count, order, page, at);
     }
-    /// A page of `count` images: those of `page`, and new ones after them.
+    /// The images (places in the list) of the pages beside page `at`, the
+    /// nearest page's first: those are not drawn to it while others are left.
+    /// An image on two pages in a row looks chosen, marked or moved on both.
+    /// At most half of the list, except for the pages right beside.
+    fn beside(&self, visible: &VisibleFiles, at: usize) -> Vec<usize> {
+        let mut near = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for step in 1..=NEAR_PAGES {
+            if step > 1 && near.len() >= visible.len() / 2 {
+                break;
+            }
+            for page in [at.checked_sub(step), at.checked_add(step)]
+                .into_iter()
+                .flatten()
+                .filter_map(|at| self.pages.get(at))
+            {
+                let mut places: Vec<usize> = page
+                    .iter()
+                    .filter_map(|p| visible.position_of_path(p))
+                    .filter(|p| seen.insert(*p))
+                    .collect();
+                places.shuffle(&mut rand::thread_rng());
+                near.append(&mut places);
+            }
+        }
+        near
+    }
+    /// Page `at` with `count` images: those of `page`, and new ones after
+    /// them.
     fn draw(
         &mut self,
         visible: &VisibleFiles,
         count: usize,
         order: Order,
         mut page: Vec<PathBuf>,
+        at: usize,
     ) -> Vec<PathBuf> {
         let mut rng = rand::thread_rng();
         let missing = count.min(visible.len()).saturating_sub(page.len());
@@ -147,14 +178,23 @@ impl Pages {
                         .iter()
                         .rposition(|p| !on_page.contains(&(*p as usize)));
                     let Some(at) = next else {
-                        // A new round must not repeat images already on this page.
-                        self.left = (0..visible.len() as u32)
-                            .filter(|p| !on_page.contains(&(*p as usize)))
+                        // A new round must not repeat images already on this
+                        // page; those of the pages just seen come last.
+                        let near = self.beside(visible, at);
+                        let last: std::collections::HashSet<usize> = near.iter().copied().collect();
+                        let mut rest: Vec<u32> = (0..visible.len())
+                            .filter(|p| !on_page.contains(p) && !last.contains(p))
+                            .map(|p| p as u32)
+                            .collect();
+                        rest.shuffle(&mut rng);
+                        self.left = (near.into_iter())
+                            .filter(|p| !on_page.contains(p))
+                            .map(|p| p as u32)
+                            .chain(rest)
                             .collect();
                         if self.left.is_empty() {
                             break;
                         }
-                        self.left.shuffle(&mut rng);
                         continue;
                     };
                     let place = self.left.remove(at) as usize;
@@ -163,12 +203,22 @@ impl Pages {
                 }
             }
             _ => {
-                let ask = (missing + on_page.len()).min(visible.len());
+                let near = self.beside(visible, at);
+                let avoid: std::collections::HashSet<usize> =
+                    near.iter().chain(&on_page).copied().collect();
+                let ask = (missing + avoid.len()).min(visible.len());
                 new.extend(
                     rand::seq::index::sample(&mut rng, visible.len(), ask)
                         .into_iter()
-                        .filter(|p| !on_page.contains(p))
+                        .filter(|p| !avoid.contains(p))
                         .take(missing),
+                );
+                // Too few others (a short list): the farthest page's first.
+                let more = missing - new.len();
+                new.extend(
+                    (near.into_iter().rev())
+                        .filter(|p| !on_page.contains(p))
+                        .take(more),
                 );
             }
         }
@@ -177,7 +227,7 @@ impl Pages {
     }
     fn ensure(&mut self, visible: &VisibleFiles, count: usize, order: Order) {
         while self.pages.len() < self.cursor + 2 && !visible.is_empty() {
-            let page = self.draw(visible, count, order, Vec::new());
+            let page = self.draw(visible, count, order, Vec::new(), self.pages.len());
             self.pages.push(page);
         }
         if self.pages.len() > HISTORY {
@@ -273,6 +323,9 @@ impl Pages {
                     }
                 }
             }
+        } else {
+            // Drawn beside another page: drawn again beside this one.
+            self.pages.truncate(self.cursor + 1);
         }
         if !self.stepped && self.cursor == 0 && !self.pages.is_empty() {
             let old = std::mem::replace(&mut self.pages[0], page);
@@ -499,6 +552,47 @@ mod tests {
         assert_eq!(p.current(&v, 4, Order::Shuffle).0, first);
     }
 
+    #[test]
+    fn a_random_page_has_none_of_the_images_of_the_pages_beside_it() {
+        // An image on two pages in a row was seen as chosen on both when one
+        // of them was selected.
+        for order in [Order::Random, Order::Shuffle] {
+            for (images, count) in [(40, 10), (25, 12), (100, 10), (13, 6)] {
+                let v = files(images);
+                let mut p = Pages::default();
+                p.sync(&v, count, order);
+                let (mut before, _) = p.current(&v, count, order);
+                for step in 0..60 {
+                    if step % 9 == 8 {
+                        // A page brought by Show, too.
+                        let chosen = (step * 7) % images;
+                        p.show_with(&v, count, order, chosen);
+                    } else {
+                        p.step(true);
+                    }
+                    let (now, next) = p.current(&v, count, order);
+                    for (a, b) in [(&before, &now), (&now, &next)] {
+                        let both = a.iter().filter(|q| b.contains(q)).count();
+                        if step % 9 != 8 || std::ptr::eq(a, &now) {
+                            assert_eq!(both, 0, "{order:?} {images}/{count} at {step}");
+                        }
+                    }
+                    before = now;
+                }
+            }
+            // Fewer images than two pages: as few again as can be.
+            let v = files(15);
+            let mut p = Pages::default();
+            p.sync(&v, 10, order);
+            for _ in 0..30 {
+                let (now, next) = p.current(&v, 10, order);
+                assert_eq!(next.iter().collect::<HashSet<_>>().len(), 10);
+                let both = now.iter().filter(|q| next.contains(q)).count();
+                assert_eq!(both, 5, "{order:?}");
+                p.step(true);
+            }
+        }
+    }
     #[test]
     fn random_pages_are_distinct_within_a_page_and_keep_it_at_another_size() {
         let v = files(30);
