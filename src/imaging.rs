@@ -317,12 +317,17 @@ pub fn generate_cached(
                     settings.thumbnail_side(),
                 );
                 Step {
-                    outcome: Outcome::Generated,
+                    outcome: if present {
+                        Outcome::Cached
+                    } else {
+                        Outcome::Generated
+                    },
                     first_view: if made {
                         FirstView::Made
                     } else {
                         FirstView::Small
                     },
+                    decoded: true,
                 }
             }
             Err(e) => {
@@ -336,13 +341,14 @@ pub fn generate_cached(
                 Step {
                     outcome: Outcome::Failed,
                     first_view,
+                    decoded: false,
                 }
             }
         };
     }
     let step = |outcome| Step {
-        outcome,
         first_view,
+        ..Step::from(outcome)
     };
     if cache.contains(&token) {
         cache.claim(&token);
@@ -1668,8 +1674,10 @@ mod tests {
         assert_eq!(
             generate_cached(&cache, Some(&proxies), &path, &settings),
             Step {
-                outcome: Outcome::Generated,
-                first_view: FirstView::Made
+                // The thumbnail is there: it does not count as made.
+                outcome: Outcome::Cached,
+                first_view: FirstView::Made,
+                decoded: true
             }
         );
         wait_writes(&proxies, 1);
@@ -1680,7 +1688,8 @@ mod tests {
             generate_cached(&cache, Some(&proxies), &path, &settings),
             Step {
                 outcome: Outcome::Cached,
-                first_view: FirstView::Present
+                first_view: FirstView::Present,
+                decoded: false
             }
         );
         // A small image is known from its thumbnail and not decoded again.
@@ -1692,7 +1701,8 @@ mod tests {
             generate_cached(&cache, Some(&proxies), &tiny, &settings),
             Step {
                 outcome: Outcome::Generated,
-                first_view: FirstView::Small
+                first_view: FirstView::Small,
+                decoded: true
             }
         );
         wait_writes(&cache, 2);
@@ -1700,7 +1710,8 @@ mod tests {
             generate_cached(&cache, Some(&proxies), &tiny, &settings),
             Step {
                 outcome: Outcome::Cached,
-                first_view: FirstView::Small
+                first_view: FirstView::Small,
+                decoded: false
             }
         );
         assert_eq!(proxies.stats().writes, 1);

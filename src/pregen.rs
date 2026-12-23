@@ -37,14 +37,19 @@ pub enum FirstView {
 /// One image's result in a background pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Step {
+    /// The thumbnail's: one there already is `Cached`, also when the image
+    /// was read for its first view.
     pub outcome: Outcome,
     pub first_view: FirstView,
+    /// The image file was read and decoded: a rest is due.
+    pub decoded: bool,
 }
 impl From<Outcome> for Step {
     fn from(outcome: Outcome) -> Self {
         Self {
             outcome,
             first_view: FirstView::NotWanted,
+            decoded: outcome == Outcome::Generated,
         }
     }
 }
@@ -236,7 +241,7 @@ impl Pregen {
             let started = Instant::now();
             let step = work(&path, &settings);
             let outcome = step.outcome;
-            if outcome == Outcome::Generated {
+            if step.decoded {
                 std::thread::sleep(rest(started.elapsed()));
             }
             let mut s = self.state.lock().unwrap();
@@ -368,8 +373,8 @@ mod tests {
                     Outcome::Cached
                 };
                 Step {
-                    outcome,
                     first_view,
+                    ..outcome.into()
                 }
             },
         );

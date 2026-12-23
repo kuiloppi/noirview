@@ -191,6 +191,42 @@ impl Library {
             self.keep_marks_by_path(&path);
         }
     }
+    /// The marks of a library from a backup go where NoirView has moved their
+    /// images since (`moves`: from, to; oldest first). An image no longer
+    /// there, while there is one at its old place, was put back another way.
+    pub fn follow_moves(&mut self, moves: impl IntoIterator<Item = (PathBuf, PathBuf)>) {
+        // Where each marked image is now, and where the backup has it.
+        let mut places: BTreeMap<PathBuf, PathBuf> = self
+            .photos
+            .iter()
+            .filter(|(_, m)| m.favorite || m.elite)
+            .map(|(p, _)| (p.clone(), p.clone()))
+            .collect();
+        for (from, to) in moves {
+            if let Some(marked) = places.remove(&from) {
+                places.insert(to, marked);
+            }
+        }
+        // All leave first: one may have gone where another one was.
+        let moved: Vec<_> = places
+            .into_iter()
+            .filter(|(to, marked)| to != marked && (to.is_file() || !marked.exists()))
+            .filter_map(|(to, marked)| Some((to, self.photos.remove(&marked)?, marked)))
+            .collect();
+        for (to, mut meta, marked) in moved {
+            // Moved by copying: another file, seen when its folder opens.
+            if let Some(id) = meta.identity.take() {
+                if self
+                    .tracked_marks
+                    .get(&id)
+                    .is_some_and(|m| m.path == marked)
+                {
+                    self.tracked_marks.set(id, None);
+                }
+            }
+            self.photos.insert(to, meta);
+        }
+    }
     /// The marks kept for files that `paths` no longer hold: another file is
     /// there now, without marks of its own.
     pub fn marks_aside<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> Vec<Aside> {

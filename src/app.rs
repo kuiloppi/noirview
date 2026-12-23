@@ -80,6 +80,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "pointer_show_px",
         "pointer_show_ms",
         "pointer_dot",
+        "pointer_dot_not_grid",
         "pointer_dot_ring",
         "pointer_dot_color",
         "pointer_dot_size",
@@ -388,18 +389,64 @@ const TAG_YELLOW: Color32 = Color32::from_rgb(245, 202, 83);
 const MUTED: Color32 = Color32::from_rgb(130, 142, 156);
 /// The caching ring's track: light grey.
 const CACHE_RING_TRACK: Color32 = Color32::from_gray(150);
-/// One keyword save: its images and the words, added or (from the keyword
-/// editor) replacing the image's own.
+/// What a keyword save does with its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagChange {
+    Add,
+    /// They take the place of the image's own (none: all are removed).
+    Replace,
+    /// They are taken off the image.
+    Remove,
+}
+/// One keyword save: its images and the words, added, replacing the image's
+/// own (from the keyword editor) or taken off it.
 #[derive(Serialize, Deserialize)]
 struct TagJob {
     entries: Vec<(PathBuf, BTreeSet<String>)>,
     replacing: bool,
+    #[serde(default)]
+    removing: bool,
     /// Skipped when the saving was cancelled after it was queued.
     #[serde(skip)]
     epoch: u64,
     /// The thumbnail caches whose entries of each image stay current.
     #[serde(skip)]
     caches: Vec<Arc<crate::thumbnail_cache::ThumbnailCache>>,
+}
+impl TagJob {
+    fn change(&self) -> TagChange {
+        match (self.removing, self.replacing) {
+            (true, _) => TagChange::Remove,
+            (_, true) => TagChange::Replace,
+            _ => TagChange::Add,
+        }
+    }
+}
+/// The image's keywords after `change` with `words`: to be written, or `Err`
+/// (as they are) when it has none of those to be removed.
+fn changed_keywords(
+    path: &Path,
+    change: TagChange,
+    words: BTreeSet<String>,
+) -> anyhow::Result<Result<BTreeSet<String>, BTreeSet<String>>> {
+    let all = match change {
+        TagChange::Add => {
+            let mut now = metadata::read(path)?;
+            now.extend(words);
+            return Ok(Ok(now));
+        }
+        TagChange::Replace if !words.is_empty() => return Ok(Ok(words)),
+        TagChange::Replace => true,
+        TagChange::Remove => false,
+    };
+    let mut now = metadata::read(path)?;
+    let before = now.len();
+    now.retain(|w| !all && !words.contains(w));
+    Ok(if now.len() == before {
+        Err(now)
+    } else {
+        Ok(now)
+    })
 }
 /// Floating buttons' lock zones: the pointer that enters one is held there;
 /// a left press acts on the image shown, a right press lets go (the zone
@@ -638,9 +685,12 @@ enum Event {
     /// The background watcher handed over (or another window keeps it).
     WatchOwner(Option<std::fs::File>),
     RestoreChoice(PathBuf),
-    /// Keywords written (or not), as the save goes on; `true`: the last of
-    /// this save's images.
-    Tagged(Vec<(PathBuf, Result<BTreeSet<String>, TagError>)>, bool),
+    /// Keywords written (or not), as the save goes on; `Some`: the last of
+    /// this save's images, and whether it only removed keywords.
+    Tagged(
+        Vec<(PathBuf, Result<BTreeSet<String>, TagError>)>,
+        Option<bool>,
+    ),
     /// Images of a cancelled save, left as they were.
     TagSkipped(Vec<PathBuf>),
     /// More keywords written (the count is in `TagControl`).
@@ -797,6 +847,13 @@ enum Popup {
 enum Dialog {
     RemovePreset(usize),
     RemoveTags(BTreeSet<String>),
+    /// Keywords off these images' files: the chosen ones, or all?
+    RemoveKeywords {
+        images: Vec<PathBuf>,
+        words: BTreeSet<String>,
+    },
+    /// Favorite and Elite off these (marked) images?
+    RemoveMarks(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
     /// Restore deleted: these images back from the Recycle Bin?
     RestoreDeleted(Vec<PathBuf>),
@@ -1374,6 +1431,8 @@ type PregenKey = (
     u32,
     bool,
 );
+/// The Favorite / Elite choosers' button that takes the marks off.
+const REMOVE_MARKS: &str = "Remove ♥/★";
 #[derive(Clone, Copy)]
 enum TagAction {
     Create,
@@ -1383,6 +1442,8 @@ enum TagAction {
     Clear,
     Remove,
     Save,
+    /// Keywords off the images' files.
+    RemoveFromImages,
 }
 struct TagControls {
     favorites: bool,
@@ -2891,6 +2952,7 @@ fn tag_picker_ui(
                         3 => (c.locked, true, false),
                         4 => (false, !selected.is_empty(), false),
                         5 => (false, c.enabled && !selected.is_empty(), true),
+                        7 => (false, c.enabled && c.favorites, true),
                         _ => (false, c.enabled && !selected.is_empty(), false),
                     };
                     let tip = match item {
@@ -2909,7 +2971,11 @@ fn tag_picker_ui(
                             .to_owned(),
                         ),
                         4 => Some("Clear the selected tags".to_owned()),
-                        5 => Some("Remove the selected tags from the palette".to_owned()),
+                        5 => Some("Remove the selected tags from the palette (images keep theirs)".to_owned()),
+                        7 => Some(
+                            "Remove from images: takes the selected tags, or all keywords, off the image (the selected images while tagging in the grid). Asks first"
+                                .to_owned(),
+                        ),
                         6 => Some(
                             "Save keywords: the selected tags into the image's keywords (the selected images while tagging in the grid)"
                                 .to_owned(),
@@ -2932,6 +2998,7 @@ fn tag_picker_ui(
                                 TagAction::Clear,
                                 TagAction::Remove,
                                 TagAction::Save,
+                                TagAction::RemoveFromImages,
                             ][item],
                         );
                     }
@@ -3315,6 +3382,8 @@ pub struct Viewer {
     /// The floating Back button's return point, and the one being opened.
     back: Option<BackPoint>,
     back_restore: Option<BackPoint>,
+    /// The grid page to show in the folder being opened (a restart).
+    reopen_page: Option<Vec<PathBuf>>,
     back_area_revision: u64,
     grid: bool,
     tag_mode: bool,
@@ -3365,6 +3434,8 @@ pub struct Viewer {
     preview: Option<PathBuf>,
     preview_close: Option<Instant>,
     sort_request: u64,
+    /// A worker is sorting the list (`Event::Sorted`).
+    sorting: bool,
     /// Selection removed by Normal mode, Clear or Select all: (trash, tags).
     last_selection: Option<(crate::model::Selection, crate::model::Selection)>,
     /// Selection button that flashes as feedback.
@@ -3665,6 +3736,7 @@ impl Viewer {
             grid_jump_page: None,
             back: None,
             back_restore: None,
+            reopen_page: None,
             back_area_revision: 0,
             grid: false,
             tag_mode: false,
@@ -3696,6 +3768,7 @@ impl Viewer {
             preview: None,
             preview_close: None,
             sort_request: 0,
+            sorting: false,
             last_selection: None,
             flash_button: None,
             grid_pages: Default::default(),
@@ -3837,7 +3910,14 @@ impl Viewer {
             }
             _ => None,
         };
+        let page = self.lib.last_page.take();
         let library = self.library_to_reopen();
+        // The watched folders are kept with no folder of their own.
+        let opens = if library.is_empty() {
+            self.lib.last_folder.clone().unwrap_or_default()
+        } else {
+            PathBuf::new()
+        };
         if !library.is_empty() {
             self.open_library(library, self.lib.last_image.clone(), false);
         } else if let Some((folder, image)) = last {
@@ -3853,6 +3933,7 @@ impl Viewer {
         } else {
             return false;
         }
+        self.reopen_page = page.filter(|p| p.folder == opens).map(|p| p.images);
         true
     }
     /// The open list's folders listed again (their listing was stopped).
@@ -4026,6 +4107,7 @@ impl Viewer {
         self.folders.cancel();
         self.pending_library = None;
         self.back_restore = None;
+        self.reopen_page = None;
         self.pending_open = Some((path, force, image));
         self.view_pending = true;
         self.wheel.reset();
@@ -4150,9 +4232,7 @@ impl Viewer {
             self.lib.last_library = roots.iter().map(|(p, _)| p.clone()).collect();
             self.library = Some(roots.clone());
             self.reset_for_open();
-            if let Some(point) = back {
-                self.apply_back(point);
-            }
+            self.show_opened(back);
             let database = self
                 .store
                 .as_ref()
@@ -4212,9 +4292,7 @@ impl Viewer {
         self.lib.last_folder = Some(folder.clone());
         self.lib.last_library.clear();
         self.reset_for_open();
-        if let Some(point) = back {
-            self.apply_back(point);
-        }
+        self.show_opened(back);
         let database = self
             .store
             .as_ref()
@@ -4222,6 +4300,16 @@ impl Viewer {
             .map(|p| p.join("keyword-index.sqlite3"));
         self.folders
             .start(folder, self.lib.settings.recursive, database, force);
+    }
+    /// The place to go back to in what is being opened: the Back button's, or
+    /// the grid page from before a restart.
+    fn show_opened(&mut self, back: Option<BackPoint>) {
+        let page = self.reopen_page.take();
+        if let Some(point) = back {
+            self.apply_back(point);
+        } else if let Some(page) = page.filter(|page| self.grid && !page.is_empty()) {
+            self.show_page_again(page);
+        }
     }
     /// What any opening sets anew: filters, selections, marking, the Move
     /// grid, the keyword index state.
@@ -4255,22 +4343,30 @@ impl Viewer {
         self.images.invalidate();
         self.changed();
     }
+    /// The grid page's images (none: no grid, or the Move grid).
+    fn page_on_screen(&self) -> Vec<PathBuf> {
+        if !self.grid || self.move_grid.is_some() {
+            vec![]
+        } else if self.sequential_pages() {
+            self.visible.page(self.grid_start, self.grid_count())
+        } else {
+            self.grid_pages.page()
+        }
+    }
+    /// The grid shows this page again once the list has it.
+    fn show_page_again(&mut self, page: Vec<PathBuf>) {
+        self.grid_jump_to = page.first().cloned();
+        self.grid_jump_any = true;
+        self.grid_jump_frames = 0;
+        self.grid_jump_page = Some(page);
+    }
     /// Where the view is now, for the Back button (none: nothing open).
     fn back_point(&self) -> Option<BackPoint> {
         if self.folder.is_none() && self.library.is_none() {
             return None;
         }
         let order = self.lib.settings.order;
-        let page = if !self.grid || self.move_grid.is_some() {
-            vec![]
-        } else if self.sequential_pages() {
-            let count = self.grid_count();
-            (self.grid_start..self.grid_start + count)
-                .filter_map(|i| self.visible.path_at(i))
-                .collect()
-        } else {
-            self.grid_pages.page()
-        };
+        let page = self.page_on_screen();
         Some(BackPoint {
             folder: self.folder.clone(),
             library: self.library.clone(),
@@ -4391,10 +4487,7 @@ impl Viewer {
         }
         self.grid_jump_page = None;
         if point.grid && !point.page.is_empty() {
-            self.grid_jump_to = point.page.first().cloned();
-            self.grid_jump_any = true;
-            self.grid_jump_frames = 0;
-            self.grid_jump_page = Some(point.page);
+            self.show_page_again(point.page);
         }
     }
     /// The move history's Show (an image) or Open (a folder): in the open
@@ -5391,7 +5484,7 @@ impl Viewer {
                         "Keyword saving cancelled: {n} image(s) left as they were"
                     ));
                 }
-                Event::Tagged(results, last) => {
+                Event::Tagged(results, ended) => {
                     self.tag_job_done(results.len());
                     for (p, r) in results {
                         self.release_tag_path(&p);
@@ -5411,12 +5504,16 @@ impl Viewer {
                         }
                     }
                     self.changed();
-                    if !last {
+                    let Some(removed) = ended else {
                         continue;
-                    }
+                    };
                     let (count, errors) = std::mem::take(&mut self.tag_report);
                     if errors.is_empty() {
-                        self.notify(format!("Keywords saved to {count} image(s)"));
+                        self.notify(if removed {
+                            format!("Keywords removed from {count} image(s)")
+                        } else {
+                            format!("Keywords saved to {count} image(s)")
+                        });
                     } else {
                         self.dialog = Some(Dialog::Error(errors.join("\n")));
                     }
@@ -5674,6 +5771,7 @@ impl Viewer {
                     });
                 }
                 Event::Sorted(request, files) => {
+                    self.sorting &= request != self.sort_request;
                     if request == self.sort_request && files.len() == self.files.len() {
                         self.files = files;
                         if self.sort_keeps_view {
@@ -5821,6 +5919,10 @@ impl Viewer {
                     let mut sent = Instant::now();
                     let mut started = false;
                     let (mut results, mut skipped) = (vec![], vec![]);
+                    let change = job.change();
+                    let removed = change == TagChange::Remove
+                        || (change == TagChange::Replace
+                            && job.entries.iter().all(|(_, words)| words.is_empty()));
                     let cancelled = || control.cancel.load(Ordering::SeqCst) > job.epoch;
                     for (p, tags) in job.entries {
                         // Marked as writing before pause is looked at, so a
@@ -5832,7 +5934,7 @@ impl Viewer {
                             }
                             // What is written is known before any wait.
                             if !results.is_empty() {
-                                let _ = tx.send(Event::Tagged(std::mem::take(&mut results), false));
+                                let _ = tx.send(Event::Tagged(std::mem::take(&mut results), None));
                                 sent = Instant::now();
                             }
                             control.writing.store(false, Ordering::SeqCst);
@@ -5845,12 +5947,10 @@ impl Viewer {
                             continue;
                         }
                         let r = (|| -> anyhow::Result<_> {
-                            let tags = if job.replacing {
-                                tags
-                            } else {
-                                let mut current = metadata::read(&p)?;
-                                current.extend(tags);
-                                current
+                            let tags = match changed_keywords(&p, change, tags)? {
+                                Ok(tags) => tags,
+                                // Nothing to remove: the file is not touched.
+                                Err(tags) => return Ok(tags),
                             };
                             let kept: Vec<_> =
                                 job.caches.iter().map(|c| c.before_rewrite(&p)).collect();
@@ -5873,7 +5973,7 @@ impl Viewer {
                         // The marks follow the new files as the save goes on,
                         // not only once it has ended.
                         if sent.elapsed() >= Duration::from_secs(1) {
-                            let _ = tx.send(Event::Tagged(std::mem::take(&mut results), false));
+                            let _ = tx.send(Event::Tagged(std::mem::take(&mut results), None));
                             sent = Instant::now();
                         }
                         if reported.elapsed() >= Duration::from_millis(100) {
@@ -5882,7 +5982,7 @@ impl Viewer {
                         }
                     }
                     if started {
-                        let _ = tx.send(Event::Tagged(results, true));
+                        let _ = tx.send(Event::Tagged(results, Some(removed)));
                     }
                     if !skipped.is_empty() {
                         let _ = tx.send(Event::TagSkipped(skipped));
@@ -5928,7 +6028,7 @@ impl Viewer {
     fn queue_tag_job(
         &mut self,
         entries: Vec<(PathBuf, BTreeSet<String>)>,
-        replacing: bool,
+        change: TagChange,
         keep: bool,
     ) {
         for (path, _) in &entries {
@@ -5952,7 +6052,8 @@ impl Viewer {
         self.tag_enqueued += entries.len() as u64;
         let job = TagJob {
             entries,
-            replacing,
+            replacing: change == TagChange::Replace,
+            removing: change == TagChange::Remove,
             epoch: self.tag_control.cancel.load(Ordering::SeqCst),
             caches: vec![
                 self.images.disk_cache.clone(),
@@ -6125,7 +6226,8 @@ impl Viewer {
         // The files stay as they are: the count goes on from where it was.
         let written = done - skip;
         for job in jobs {
-            self.queue_tag_job(job.entries, job.replacing, false);
+            let change = job.change();
+            self.queue_tag_job(job.entries, change, false);
         }
         self.tag_queue_kept = true;
         self.tag_queue_base = written;
@@ -6359,20 +6461,15 @@ impl Viewer {
             self.notify("Wait a moment: keywords can be saved once the view is ready");
             return;
         }
-        let replacing = replace.is_some();
+        let change = if replace.is_some() {
+            TagChange::Replace
+        } else {
+            TagChange::Add
+        };
         let entries = if let Some(e) = replace {
             vec![e]
         } else {
-            let paths: Vec<_> = if self.grid {
-                self.tag_selection
-                    .iter()
-                    .filter(|p| !self.delete_selection.contains(p))
-                    .cloned()
-                    .collect()
-            } else {
-                self.current.iter().cloned().collect()
-            };
-            paths
+            self.tag_targets()
                 .into_iter()
                 .map(|p| (p, self.selected_tags.clone()))
                 .collect()
@@ -6381,7 +6478,46 @@ impl Viewer {
             self.notify("Select at least one image to tag");
             return;
         }
-        self.queue_tag_job(entries, replacing, true);
+        self.queue_tag_job(entries, change, true);
+        self.close_tagging();
+    }
+    /// The images the palette's keywords go to (or are removed from).
+    fn tag_targets(&self) -> Vec<PathBuf> {
+        if self.grid {
+            self.tag_selection
+                .iter()
+                .filter(|p| !self.delete_selection.contains(p))
+                .cloned()
+                .collect()
+        } else {
+            self.current.iter().cloned().collect()
+        }
+    }
+    /// The palette's Remove from images: asks which keywords.
+    fn ask_remove_keywords(&mut self) {
+        if self.busy || self.view_pending {
+            self.notify("Wait a moment: keywords can be removed once the view is ready");
+            return;
+        }
+        let images = self.tag_targets();
+        if images.is_empty() {
+            self.notify("Select at least one image first");
+            return;
+        }
+        self.dialog = Some(Dialog::RemoveKeywords {
+            images,
+            words: self.selected_tags.clone(),
+        });
+    }
+    /// Takes `words` (none: every keyword) off the images' own keywords.
+    fn remove_keywords(&mut self, images: Vec<PathBuf>, words: BTreeSet<String>) {
+        let change = if words.is_empty() {
+            TagChange::Replace
+        } else {
+            TagChange::Remove
+        };
+        let entries = images.into_iter().map(|p| (p, words.clone())).collect();
+        self.queue_tag_job(entries, change, true);
         self.close_tagging();
     }
     fn request_delete(&mut self, paths: Vec<PathBuf>) {
@@ -7192,6 +7328,7 @@ impl Viewer {
             self.lib.last_deletion = None;
         }
         self.keep_round();
+        self.keep_page();
         let writer = self.writer.as_mut().unwrap();
         match writer.flush(&mut self.lib) {
             Ok(()) => {
@@ -7226,6 +7363,19 @@ impl Viewer {
                 seen: self.nav.round_seen(),
             })
             .filter(|r| !r.seen.is_empty());
+    }
+    /// The grid opens at the same page after a restart.
+    fn keep_page(&mut self) {
+        let images = if self.loading || self.view_pending {
+            // Not there yet: the page asked for is.
+            self.grid_jump_page.clone().unwrap_or_default()
+        } else {
+            self.page_on_screen()
+        };
+        self.lib.last_page = (self.folder.clone())
+            .or_else(|| self.library.as_ref().map(|_| PathBuf::new()))
+            .filter(|_| !images.is_empty())
+            .map(|folder| crate::model::LastPage { folder, images });
     }
     fn image_only(&self) -> bool {
         self.fullscreen && self.lib.settings.fullscreen_image_only
@@ -7282,6 +7432,7 @@ impl Viewer {
             && !over_controls
             // The title row and the grid's controls keep the ordinary pointer.
             && self.pictures_area.is_some_and(|area| area.contains(pos))
+            && !(s.pointer_dot_not_grid && self.on_grid_page())
         {
             ctx.set_cursor_icon(egui::CursorIcon::None);
             let painter = ctx.layer_painter(egui::LayerId::new(
@@ -7357,7 +7508,7 @@ impl Viewer {
             self.tag_favorite_popup = None;
             return;
         }
-        let mut choice = None;
+        let (mut choice, mut remove) = (None, false);
         above(ctx, Id::new("tag_favorite_chooser"), anchor, |ui| {
             ui.horizontal(|ui| {
                 let allow = !self.busy && !self.view_pending && !self.favorite_targets().is_empty();
@@ -7367,11 +7518,16 @@ impl Viewer {
                 if self.hover.button(ui, "★ Elite", false, allow, false) {
                     choice = Some(Some(true));
                 }
+                remove = self.hover.button(ui, REMOVE_MARKS, false, allow, true);
                 if self.hover.button(ui, "Cancel", false, true, false) {
                     choice = Some(None);
                 }
             });
         });
+        if remove {
+            self.ask_remove_marks();
+            self.tag_favorite_popup = None;
+        }
         if let Some(choice) = choice {
             if let Some(elite) = choice {
                 self.mark_favorite(elite);
@@ -7455,6 +7611,38 @@ impl Viewer {
             );
         }
         self.notify(text);
+    }
+    /// Favorite and Elite off the images a choice would mark; more than one
+    /// is asked about first (there is no undo).
+    fn ask_remove_marks(&mut self) {
+        let mut paths = self.favorite_targets();
+        let of = paths.len();
+        paths.retain(|p| (self.lib.photos.get(p)).is_some_and(|m| m.favorite || m.elite));
+        match paths.len() {
+            0 => self.notify(if of == 1 {
+                "The image is not a Favorite or Elite"
+            } else {
+                "None of the images is a Favorite or Elite"
+            }),
+            1 => self.remove_marks(&paths),
+            _ => self.dialog = Some(Dialog::RemoveMarks(paths)),
+        }
+    }
+    fn remove_marks(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            let m = self.lib.photos.entry(path.clone()).or_default();
+            m.favorite = false;
+            m.elite = false;
+        }
+        self.changed();
+        if self.filter.active() {
+            self.refresh_index_filter();
+        }
+        self.notify(if paths.len() == 1 {
+            "No longer a Favorite or Elite".to_owned()
+        } else {
+            format!("Favorite and Elite removed from {} images", paths.len())
+        });
     }
     /// Marks whose image was replaced by another file: asked, then put back.
     fn ask_marks_aside(&mut self) {
@@ -8143,6 +8331,8 @@ impl Viewer {
                                 done = false;
                             }
                         }
+                        // The sorted list starts at its first page.
+                        done &= !self.sorting;
                         if done {
                             self.grid_jump_to = None;
                             self.grid_jump_any = false;
@@ -9406,6 +9596,7 @@ impl Viewer {
     /// arrive as Event::Sorted.
     fn sort_files(&mut self) {
         self.sort_request += 1;
+        self.sorting = false;
         self.sort_keeps_view = false;
         let (key, desc) = (
             self.lib.settings.sort_key,
@@ -9421,6 +9612,7 @@ impl Viewer {
         if key.needs_metadata() || self.files.len() > WORKER_SORT_FROM {
             let mut files = self.files.to_vec();
             let (tx, request) = (self.tx.clone(), self.sort_request);
+            self.sorting = true;
             std::thread::spawn(move || {
                 crate::sysinfo::lower_current_thread_priority();
                 crate::sorting::sort(&mut files, key, desc);
@@ -9526,6 +9718,19 @@ impl Viewer {
         // Images marked for deletion cannot receive tags or be moved.
         selection.extend(paths.into_iter().filter(|p| !other || !marked.contains(p)));
         self.keep_marks_apart();
+    }
+    /// Select all (view): the page's images join those selected on other
+    /// pages.
+    fn select_page(&mut self, page: Vec<PathBuf>, button: &'static str) {
+        self.select_paths(page.clone());
+        let selection = self.active_selection();
+        let here = page.iter().filter(|p| selection.contains(p)).count();
+        let all = selection.len();
+        let mut text = format!("Selected {here} images on this page");
+        if all > here {
+            text += &format!(" ({all} in all)");
+        }
+        self.selection_feedback(button, text);
     }
     /// With marks kept apart: Select all for the Recycle Bin leaves out the
     /// images marked or chosen to move.
@@ -10075,6 +10280,10 @@ impl Viewer {
     }
     fn grid_page(&mut self, next: bool) {
         self.preview = None;
+        // Paging on: no page is waited for.
+        self.grid_jump_to = None;
+        self.grid_jump_any = false;
+        self.grid_jump_page = None;
         let count = self.grid_count();
         if self.move_grid_all() {
             // One page going on: a page (or a row) further, sliding.
@@ -10611,17 +10820,14 @@ impl Viewer {
                         self.page_paths().0
                     };
                     self.remember_selection();
-                    self.active_selection().clear();
-                    self.select_paths(paths);
-                    let n = self.active_selection().len();
-                    self.selection_feedback(
-                        "select",
-                        if long {
-                            format!("Selected all {n} images")
-                        } else {
-                            format!("Selected {n} images on this page")
-                        },
-                    );
+                    if long {
+                        self.active_selection().clear();
+                        self.select_paths(paths);
+                        let n = self.active_selection().len();
+                        self.selection_feedback("select", format!("Selected all {n} images"));
+                    } else {
+                        self.select_page(paths, "select");
+                    }
                 }
             }
             Destination => {
@@ -10772,13 +10978,7 @@ impl Viewer {
                 ) {
                     let page = self.page_paths().0;
                     self.remember_selection();
-                    self.active_selection().clear();
-                    self.select_paths(page);
-                    let n = self.active_selection().len();
-                    self.selection_feedback(
-                        "select_view",
-                        format!("Selected {n} images on this page"),
-                    );
+                    self.select_page(page, "select_view");
                 }
             }
             SelectFolder => {
@@ -12378,7 +12578,7 @@ impl Viewer {
                             match self.panel {
                                 Panel::Tags => self.tag_controls(ui, available_tags_height),
                                 Panel::Favorites => {
-                                    let mut choice = None;
+                                    let (mut choice, mut remove) = (None, false);
                                     ui.horizontal(|ui| {
                                         let allow = !self.busy
                                             && !self.view_pending
@@ -12390,10 +12590,16 @@ impl Viewer {
                                         if self.hover.button(ui, "★ Elite", false, allow, false) {
                                             choice = Some(Some(true));
                                         }
+                                        remove =
+                                            self.hover.button(ui, REMOVE_MARKS, false, allow, true);
                                         if self.hover.button(ui, "Cancel", false, true, false) {
                                             choice = Some(None);
                                         }
                                     });
+                                    if remove {
+                                        self.ask_remove_marks();
+                                        self.panel = Panel::None;
+                                    }
                                     if let Some(choice) = choice {
                                         if let Some(elite) = choice {
                                             self.mark_favorite(elite);
@@ -12577,6 +12783,7 @@ impl Viewer {
                         self.save_tags(None);
                     }
                 }
+                TagAction::RemoveFromImages => self.ask_remove_keywords(),
             }
             ui.ctx().request_repaint();
         }
@@ -14030,6 +14237,11 @@ impl Viewer {
                     h.check(ui, &mut s.pointer_dot, "Pointer as a dot or a ring");
                     if s.pointer_dot {
                         h.note(ui, "Over the image and the grid's tiles. Bars, menus, windows and text fields have the ordinary pointer.");
+                        h.check(
+                            ui,
+                            &mut s.pointer_dot_not_grid,
+                            "The grid keeps the ordinary pointer",
+                        );
                         ui.horizontal(|ui| {
                             for (ring, label) in [(false, "Dot"), (true, "Ring")] {
                                 if h.button(ui, label, s.pointer_dot_ring == ring, true, false) {
@@ -14743,7 +14955,7 @@ impl Viewer {
                     h.check(
                         ui,
                         &mut s.tag_symbols,
-                        "Tags: the buttons as symbols (♥/★ Favorite/Elite, •••(number of Additional keywords), 🔒 Lock, × Clear, 🗑 Remove tags, 💾 Save keywords)",
+                        "Tags: the buttons as symbols (♥/★ Favorite/Elite, •••(number of Additional keywords), 🔒 Lock, × Clear, 🗑 Remove tags, 💾 Save keywords, 🏷✖ Remove from images)",
                     );
                     h.slider(
                         ui,
@@ -15526,7 +15738,7 @@ impl Viewer {
                     h.note(ui, "Compares the open folder's images and the keywords NoirView shows with the keyword index, and changes nothing.");
 
                     h.note(ui, "Tags shows My tags by default. Additional includes image keywords with yellow borders. Use + to create your own tags.");
-                    h.note(ui, "Remove tags hides words from the palette; existing image keywords remain unchanged.");
+                    h.note(ui, "Remove tags hides words from the palette; existing image keywords remain unchanged. Remove from images takes the chosen keywords, or all of them, off the selected images.");
                     h.note(
                     ui,
                     "JPEG: XMP + Windows Tags. PNG/WebP: embedded XMP. Other formats: image.ext.xmp sidecars.",
@@ -17218,6 +17430,17 @@ ui.label(tags.iter().take(12).map(|t|tag_label(t).into_owned()).collect::<Vec<_>
 ui.label("Keywords already saved in images are not changed.");
 ui.horizontal(|ui|{if self.hover.button(ui,"Remove",false,true,true){self.lib.hide_palette_tags(&tags);self.selected_tags.retain(|t|!tags.contains(t));self.changed();close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
+            Dialog::RemoveKeywords{images,words}=>{ui.heading(format!("Remove keywords from {} image(s)?",images.len()));
+ui.label("They are removed from the image files (or their .xmp files). This cannot be undone. Favorite and Elite marks and the palette stay as they are.");
+if !words.is_empty(){ui.label(format!("Chosen: {}{}",words.iter().take(12).map(|t|tag_label(t).into_owned()).collect::<Vec<_>>().join(", "),if words.len()>12{", …"}else{""}));}
+ui.horizontal_wrapped(|ui|{let ready=!self.busy && !self.view_pending;
+if !words.is_empty() && self.hover.button(ui,if words.len()==1{"Remove the chosen one".to_owned()}else{format!("Remove the {} chosen",words.len())},false,ready,true){self.remove_keywords(images.clone(),words.clone());close=true;}
+if self.hover.button(ui,"Remove all keywords",false,ready,true){self.remove_keywords(images.clone(),BTreeSet::new());close=true;}
+if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
+            Dialog::RemoveMarks(paths)=>{ui.heading(format!("Remove Favorite and Elite from {} images?",paths.len()));
+ui.label("The images and their keywords are not changed.");
+ui.horizontal(|ui|{if self.hover.button(ui,"Remove",false,true,true){self.remove_marks(&paths);close=true;}
+if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Delete(paths)=>{ui.heading("Move to Recycle Bin?");
 ui.label(format!("{} image(s) and their metadata sidecars will be moved to Recycle Bin.",paths.len()));for line in delete_dialog_lines(&paths){ui.label(line);}ui.horizontal(|ui|{if self.hover.button(ui,"Move to Recycle Bin",false,!self.busy && !self.view_pending,true){self.delete(paths);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){if self.grid_ghosts.as_ref().is_some_and(|g|g.deleted.is_empty()){self.grid_ghosts=None;}close=true;}});},
@@ -17372,7 +17595,7 @@ ui.label("Thumbnails and screen-sized first views are removed from disk and memo
 ui.horizontal(|ui|{if self.hover.button(ui,"Clear thumbnail cache",false,true,true){self.clear_thumbnail_cache(ctx);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::ClearFirstViews=>{ui.heading("Delete the first views?");
-ui.label("The stored first views are removed from disk. Image files and thumbnails are not changed. If first views are in use, they are made again when needed.");
+ui.label("The stored first views are removed from disk. Image files and thumbnails are not changed. While first views are in use, the watched folders and the open folder that have them make them again in the background; turn first views off first to keep the space free.");
 ui.horizontal(|ui|{if self.hover.button(ui,"Delete first views",false,true,true){self.clear_first_views(ctx);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Rescan=>{ui.heading("Rescan the current folder?");
@@ -20579,7 +20802,7 @@ mod tests {
                 .map(|i| (PathBuf::from(format!("{i}.jpg")), Ok(BTreeSet::new())))
                 .collect::<Vec<_>>()
         };
-        v.tx.send(Event::Tagged(done(600), true)).unwrap();
+        v.tx.send(Event::Tagged(done(600), Some(false))).unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, Some((600, 1000)));
         v.tag_control.processed.store(700, Ordering::SeqCst);
@@ -20591,7 +20814,7 @@ mod tests {
             v.save_note_text().as_deref(),
             Some("Keyword saving paused 700 / 1000")
         );
-        v.tx.send(Event::Tagged(done(400), true)).unwrap();
+        v.tx.send(Event::Tagged(done(400), Some(false))).unwrap();
         v.poll(&ctx);
         assert_eq!(v.tag_saving, None);
         assert_eq!(v.tag_completed, 0);
@@ -20867,8 +21090,15 @@ mod tests {
         assert!(dot(&mut v, 500., 300., false));
         assert!(!dot(&mut v, 500., 20., false));
         assert!(!dot(&mut v, 500., 690., false));
+        // The grid without it: its big image still has it.
+        v.lib.settings.pointer_dot_not_grid = true;
+        assert!(!dot(&mut v, 500., 300., false));
+        v.grid_viewer = Some(v.files[0].clone());
+        assert!(dot(&mut v, 500., 350., false));
+        v.grid_viewer = None;
         // Off, or in a window: the ordinary pointer.
         v.grid = false;
+        assert!(dot(&mut v, 500., 350., false));
         v.lib.settings.pointer_dot = false;
         assert!(!dot(&mut v, 500., 350., false));
         v.lib.settings.pointer_dot = true;
@@ -21010,7 +21240,7 @@ mod tests {
         let history = v.nav.history_len();
         v.tx.send(Event::Tagged(
             vec![(shown.clone(), Ok(BTreeSet::new()))],
-            true,
+            Some(false),
         ))
         .unwrap();
         v.poll(&ctx);
@@ -21050,7 +21280,7 @@ mod tests {
         let mut v = viewer(&ctx);
         v.tag_queue_dir = Some(data.path().to_path_buf());
         v.pause_tag_saving(true);
-        v.queue_tag_job(entries, false, true);
+        v.queue_tag_job(entries, TagChange::Add, true);
         assert_eq!(
             v.save_note_text().as_deref(),
             Some("Keyword saving paused 0 / 3")
@@ -21072,7 +21302,11 @@ mod tests {
         assert_eq!(w.tag_saving, None);
         let before = std::fs::read(data.path().join(TAG_QUEUE_FILE)).unwrap();
         let (_other, others) = tagged_images(1);
-        w.queue_tag_job(vec![(others[0].clone(), word.clone())], false, true);
+        w.queue_tag_job(
+            vec![(others[0].clone(), word.clone())],
+            TagChange::Add,
+            true,
+        );
         assert!(!w.tag_queue_kept);
         finish_saving(&mut w, &ctx);
         assert_eq!(metadata::read(&others[0]).unwrap(), word);
@@ -21174,6 +21408,7 @@ mod tests {
             let line = serde_json::to_string(&TagJob {
                 entries: images.iter().map(|p| (p.clone(), word.clone())).collect(),
                 replacing: false,
+                removing: false,
                 epoch: 0,
                 caches: vec![],
             })
@@ -21226,7 +21461,7 @@ mod tests {
         let entries: Vec<_> = images.iter().map(|p| (p.clone(), word.clone())).collect();
         // Paused as the first image is done: its result comes at once.
         v.tag_control.paused.store(true, Ordering::SeqCst);
-        v.queue_tag_job(entries, false, false);
+        v.queue_tag_job(entries, TagChange::Add, false);
         v.tag_control.paused.store(false, Ordering::SeqCst);
         let end = Instant::now() + Duration::from_secs(10);
         while v.tag_control.processed.load(Ordering::SeqCst) == 0 {
@@ -21255,7 +21490,7 @@ mod tests {
             message: "locked".into(),
             replaced: true,
         };
-        v.tx.send(Event::Tagged(vec![(p.clone(), Err(error))], true))
+        v.tx.send(Event::Tagged(vec![(p.clone(), Err(error))], Some(false)))
             .unwrap();
         v.poll(&ctx);
         assert_eq!(v.lib.photos[&p].rebound_from.as_deref(), Some("before"));
@@ -21271,6 +21506,7 @@ mod tests {
             serde_json::to_string(&TagJob {
                 entries: vec![(p.to_path_buf(), word.clone())],
                 replacing: false,
+                removing: false,
                 epoch: 0,
                 caches: vec![],
             })
@@ -21286,7 +21522,11 @@ mod tests {
         v.tag_queue_dir = Some(data.path().to_path_buf());
         v.pause_tag_saving(true);
         v.resume_tag_queue();
-        v.queue_tag_job(vec![(images[2].clone(), word.clone())], false, true);
+        v.queue_tag_job(
+            vec![(images[2].clone(), word.clone())],
+            TagChange::Add,
+            true,
+        );
         v.tag_queue_lock = None;
         let mut w = viewer(&ctx);
         w.tag_queue_dir = Some(data.path().to_path_buf());
@@ -22007,14 +22247,18 @@ mod tests {
                 .iter()
                 .map(|p| (p.clone(), word.clone()))
                 .collect(),
-            false,
+            TagChange::Add,
             true,
         );
         v.close_when_saved = true;
         v.cancel_tag_saving();
         assert!(!v.close_when_saved, "cancelling keeps NoirView open");
         // Queued after the cancel: written.
-        v.queue_tag_job(vec![(images[2].clone(), word.clone())], false, true);
+        v.queue_tag_job(
+            vec![(images[2].clone(), word.clone())],
+            TagChange::Add,
+            true,
+        );
         finish_saving(&mut v, &ctx);
         assert!(metadata::read(&images[0]).unwrap().is_empty());
         assert!(metadata::read(&images[1]).unwrap().is_empty());
@@ -22570,8 +22814,11 @@ mod tests {
         v.lib.create_manual_tag("own".into());
         let path = PathBuf::from("edited.jpg");
         let tags = BTreeSet::from(["own".into(), "from image".into()]);
-        v.tx.send(Event::Tagged(vec![(path.clone(), Ok(tags.clone()))], true))
-            .unwrap();
+        v.tx.send(Event::Tagged(
+            vec![(path.clone(), Ok(tags.clone()))],
+            Some(false),
+        ))
+        .unwrap();
         v.poll(&ctx);
         assert_eq!(v.lib.photos[&path].tags, tags);
         assert!(v.lib.is_manual_tag("own"));
@@ -25223,6 +25470,274 @@ mod tests {
             ["0.jpg", "1.jpg", "2.jpg", "3.jpg"]
         );
         assert_eq!(delete_dialog_lines(&p(9)), ["0.jpg", "1.jpg", "2.jpg", "…"]);
+    }
+    /// Select all (view) page by page: the pages before stay selected, in
+    /// every page order and for each kind of selection.
+    #[test]
+    fn select_all_view_adds_the_page_to_the_selection() {
+        let ctx = egui::Context::default();
+        for order in [
+            crate::model::Order::Sequential,
+            crate::model::Order::Random,
+            crate::model::Order::Shuffle,
+        ] {
+            for mode in ["trash", "tags", "move"] {
+                let mut v = browsing_viewer(&ctx, 40);
+                v.grid = true;
+                v.lib.settings.grid_page_order = order;
+                v.lib.settings.grid_round_full = false;
+                v.lib.settings.thumbnail_count = 5;
+                v.tag_mode = mode == "tags";
+                v.move_mode = mode == "move";
+                let one = v.page_paths().0;
+                v.select_page(one.clone(), "select_view");
+                assert_eq!(v.active_selection().len(), 5);
+                v.grid_page(true);
+                let two = v.page_paths().0;
+                v.select_page(two.clone(), "select_view");
+                v.grid_page(false);
+                assert_eq!(v.page_paths().0, one);
+                let all: HashSet<PathBuf> = one.iter().chain(&two).cloned().collect();
+                assert_eq!(v.active_selection().len(), all.len(), "{order:?} {mode}");
+                assert!(all.iter().all(|p| v.active_selection().contains(p)));
+                let said = v.big_toast.as_ref().map(|(t, _)| t.clone());
+                if v.lib.settings.selection_toast && all.len() > 5 {
+                    assert_eq!(
+                        said.unwrap(),
+                        format!("Selected 5 images on this page ({} in all)", all.len())
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn favorite_and_elite_can_be_taken_off_the_selected_images() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 6);
+        let files: Vec<PathBuf> = v.files.iter().cloned().collect();
+        for (i, elite) in [(0, false), (1, true), (4, true)] {
+            let m = v.lib.photos.entry(files[i].clone()).or_default();
+            m.favorite = true;
+            m.elite = elite;
+            m.identity = Some(format!("id {i}"));
+        }
+        v.lib.sync_marks(None);
+        // The image view: the image shown, at once.
+        v.ask_remove_marks();
+        assert!(v.dialog.is_none());
+        assert!(!v.lib.photos[&files[0]].favorite);
+        // Again: said, and nothing kept of images without marks.
+        v.ask_remove_marks();
+        assert!(v
+            .toast
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("not a Favorite")));
+        // The grid: the selected ones, asked first.
+        v.grid = true;
+        v.tag_mode = true;
+        v.tag_selection = files[1..5].iter().cloned().collect();
+        v.ask_remove_marks();
+        let Some(Dialog::RemoveMarks(paths)) = v.dialog.take() else {
+            panic!("asked");
+        };
+        assert_eq!(paths.len(), 2, "those with marks");
+        assert!(v.lib.photos[&files[1]].elite, "not before the answer");
+        v.remove_marks(&paths);
+        assert!(v.lib.photos.values().all(|m| !m.favorite && !m.elite));
+        assert!(v.lib.photos.get(&files[2]).is_none());
+        assert_eq!(v.tag_selection.len(), 4, "the selection stays");
+        // Not found again by their files either.
+        v.lib.sync_marks(None);
+        assert_eq!(v.lib.tracked_marks.iter().count(), 0);
+    }
+    #[test]
+    fn keywords_are_taken_off_the_selected_images() {
+        let ctx = egui::Context::default();
+        let words = |w: &[&str]| -> BTreeSet<String> { w.iter().map(|w| w.to_string()).collect() };
+        let (_dir, images) = tagged_images(4);
+        for (path, w) in images.iter().zip([
+            words(&["sky", "sea", "sun"]),
+            words(&["sea"]),
+            words(&["sun"]),
+            words(&["sky"]),
+        ]) {
+            metadata::write(path, &w).unwrap();
+        }
+        let mut v = viewer(&ctx);
+        v.files = images.clone().into();
+        v.current = Some(images[0].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.grid = true;
+        v.tag_mode = true;
+        v.ask_remove_keywords();
+        assert!(v.dialog.is_none(), "nothing selected");
+        v.tag_selection = images[..3].iter().cloned().collect();
+        v.selected_tags = words(&["sky", "sea"]);
+        v.ask_remove_keywords();
+        let Some(Dialog::RemoveKeywords {
+            images: of,
+            words: w,
+        }) = v.dialog.take()
+        else {
+            panic!("asked");
+        };
+        let untouched = std::fs::read(&images[2]).unwrap();
+        // The chosen ones: the others stay, an image without them too.
+        v.remove_keywords(of, w);
+        assert!(v.tag_selection.is_empty());
+        finish_saving(&mut v, &ctx);
+        assert_eq!(metadata::read(&images[0]).unwrap(), words(&["sun"]));
+        assert!(metadata::read(&images[1]).unwrap().is_empty());
+        assert_eq!(std::fs::read(&images[2]).unwrap(), untouched);
+        assert_eq!(metadata::read(&images[3]).unwrap(), words(&["sky"]));
+        assert_eq!(
+            v.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Keywords removed from 3 image(s)")
+        );
+        // All of them.
+        v.remove_keywords(vec![images[0].clone(), images[3].clone()], BTreeSet::new());
+        finish_saving(&mut v, &ctx);
+        for path in &images {
+            let left = metadata::read(path).unwrap();
+            assert_eq!(left.is_empty(), path != &images[2], "{left:?}");
+        }
+    }
+    /// A removal cut off by a close goes on as one; a queue written by an
+    /// earlier version still adds.
+    #[test]
+    fn a_queued_removal_stays_a_removal() {
+        let job = |line: &str| serde_json::from_str::<TagJob>(line).unwrap().change();
+        assert_eq!(job(r#"{"entries":[],"replacing":false}"#), TagChange::Add);
+        assert_eq!(
+            job(r#"{"entries":[],"replacing":true}"#),
+            TagChange::Replace
+        );
+        let ctx = egui::Context::default();
+        let data = tempfile::tempdir().unwrap();
+        let (_dir, images) = tagged_images(1);
+        let words = BTreeSet::from(["sky".to_string(), "sea".to_string()]);
+        metadata::write(&images[0], &words).unwrap();
+        let mut v = viewer(&ctx);
+        v.tag_queue_dir = Some(data.path().to_path_buf());
+        v.pause_tag_saving(true);
+        v.remove_keywords(vec![images[0].clone()], BTreeSet::from(["sky".to_string()]));
+        v.tag_queue_lock = None;
+        let mut w = viewer(&ctx);
+        w.tag_queue_dir = Some(data.path().to_path_buf());
+        w.resume_tag_queue();
+        finish_saving(&mut w, &ctx);
+        assert_eq!(
+            metadata::read(&images[0]).unwrap(),
+            BTreeSet::from(["sea".to_string()])
+        );
+        v.cancel_tag_saving();
+    }
+    /// The palette's symbols and the choosers' texts are in the fonts used.
+    #[test]
+    fn the_tag_buttons_have_their_symbols() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let font = egui::FontId::proportional(14.);
+        let texts = crate::tags::control_labels(true, 1, true)
+            .into_iter()
+            .chain([REMOVE_MARKS.to_owned()]);
+        for c in texts.flat_map(|t| t.chars().collect::<Vec<_>>()) {
+            assert!(ctx.fonts(|f| f.has_glyph(&font, c)), "{c}");
+        }
+    }
+    /// The grid page open at the close is there after a restart, whatever
+    /// the page order, also when the list is sorted after it was read.
+    #[test]
+    fn the_grid_page_comes_back_after_a_restart() {
+        use crate::model::Order;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::model::real_path(dir.path());
+        for i in 0..40u64 {
+            let path = folder.join(format!("{i:03}.jpg"));
+            std::fs::write(&path, b"x").unwrap();
+            // By date the other way round than by name.
+            let at = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 - i * 1000);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(at).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let pump = |v: &mut Viewer| {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                v.poll(&ctx);
+                v.retire.pump();
+                v.begin_open();
+                v.poll_folder(&ctx);
+                v.poll_view(&ctx);
+                if v.grid {
+                    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| v.draw_grid(ui));
+                    });
+                }
+                if v.pending_open.is_none()
+                    && v.last_index.is_some()
+                    && !v.view_pending
+                    && !v.sorting
+                    && v.grid_jump_to.is_none()
+                {
+                    break;
+                }
+                assert!(Instant::now() < end, "the folder did not open");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for (order, by_date) in [
+            (Order::Sequential, false),
+            (Order::Sequential, true),
+            (Order::Random, false),
+            (Order::Shuffle, true),
+        ] {
+            let start = |lib: Library| {
+                let mut v = viewer(&ctx);
+                v.lib = lib;
+                v.grid = v.lib.last_grid;
+                assert!(v.reopen_last());
+                pump(&mut v);
+                v
+            };
+            let mut lib = Library {
+                last_folder: Some(folder.clone()),
+                last_grid: true,
+                ..Default::default()
+            };
+            lib.settings.grid_page_order = order;
+            lib.settings.thumbnail_count = 7;
+            lib.settings.grid_round_full = false;
+            if by_date {
+                lib.settings.sort_key = crate::sorting::SortKey::Modified;
+            }
+            let mut v = start(lib);
+            for _ in 0..3 {
+                v.grid_page(true);
+            }
+            let page = v.page_paths().0;
+            assert_eq!(page.len(), 7);
+            if order == Order::Sequential {
+                assert_eq!(page[0], v.visible.path_at(21).unwrap());
+            }
+            v.keep_page();
+            let kept = v.lib.clone();
+            let mut w = start(kept.clone());
+            assert_eq!(w.page_paths().0, page, "{order:?} {by_date}");
+            assert!(w.lib.last_page.is_none(), "used once");
+            // It is this folder's page, and only for the grid.
+            let mut other = kept.clone();
+            other.last_page.as_mut().unwrap().folder = folder.join("other");
+            let mut w = start(other);
+            assert_eq!(w.grid_start, 0);
+            if order == Order::Sequential {
+                assert_ne!(w.page_paths().0, page);
+            }
+            w.toggle_grid();
+            w.keep_page();
+            assert!(w.lib.last_page.is_none());
+        }
     }
     #[test]
     fn clear_selection_for_the_page_keeps_selections_elsewhere() {

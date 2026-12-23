@@ -174,6 +174,7 @@ fn safe_copy(source: &Path, target: &Path, verify: bool) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     let bytes = std::io::copy(&mut input, &mut tmp)?;
     ensure!(bytes == before.len(), "Source size changed during copy");
+    crate::metadata::keep_dates(tmp.as_file(), &before);
     tmp.as_file().sync_all()?;
     let after = fs::metadata(source)?;
     ensure!(
@@ -965,6 +966,50 @@ mod tests {
         assert_eq!(fs::read(dst.join("00000011.JPG")).unwrap(), b"jpeg data");
         assert!(!a.exists());
         assert!(!b.exists());
+    }
+    #[test]
+    fn a_moved_image_and_its_sidecar_keep_their_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.jpg");
+        let target = dir.path().join("to/b.jpg");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let year = std::time::Duration::from_secs(365 * 24 * 60 * 60);
+        let then = std::time::SystemTime::UNIX_EPOCH + year * 50;
+        for path in [source.clone(), crate::metadata::sidecar(&source)] {
+            fs::write(&path, b"x").unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let times = fs::FileTimes::new().set_modified(then);
+            #[cfg(windows)]
+            let times = {
+                use std::os::windows::fs::FileTimesExt;
+                times.set_created(then - year)
+            };
+            file.set_times(times).unwrap();
+        }
+        let dates = |path: &Path| {
+            let m = fs::metadata(path).unwrap();
+            #[cfg(windows)]
+            assert_eq!(m.created().unwrap(), then - year);
+            m.modified().unwrap()
+        };
+        let there = vec![MoveItem {
+            source: source.clone(),
+            target: target.clone(),
+            done: false,
+        }];
+        let report = move_batch(there, true, Conflict::Cancel);
+        assert_eq!((report.moved.len(), report.error), (1, None));
+        assert!(!source.exists());
+        assert_eq!(dates(&target), then);
+        assert_eq!(dates(&crate::metadata::sidecar(&target)), then);
+        // And back again.
+        let back = vec![MoveItem {
+            source: target,
+            target: source.clone(),
+            done: false,
+        }];
+        assert_eq!(move_batch(back, false, Conflict::Cancel).moved.len(), 1);
+        assert_eq!(dates(&source), then);
     }
     #[test]
     fn conflict_never_overwrites_or_removes_source() {

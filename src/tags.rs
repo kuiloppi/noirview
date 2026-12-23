@@ -73,6 +73,7 @@ pub fn control_labels(symbols: bool, additional: usize, locked: bool) -> Vec<Str
             "×".into(),
             "🗑".into(),
             "💾".into(),
+            "🏷✖".into(),
         ]
     } else {
         vec![
@@ -83,6 +84,7 @@ pub fn control_labels(symbols: bool, additional: usize, locked: bool) -> Vec<Str
             "Clear".into(),
             "Remove tags".into(),
             "Save keywords".into(),
+            "Remove from images".into(),
         ]
     }
 }
@@ -381,11 +383,13 @@ mod tests {
                 "Lock",
                 "Clear",
                 "Remove tags",
-                "Save keywords"
+                "Save keywords",
+                "Remove from images"
             ]
         );
         let symbols = control_labels(true, picker.additional_count(), true);
-        assert_eq!(symbols, ["+", "♥/★", "•••(2)", "🔒", "×", "🗑", "💾"]);
+        assert_eq!(symbols.len(), control_labels(false, 2, false).len());
+        assert_eq!(symbols, ["+", "♥/★", "•••(2)", "🔒", "×", "🗑", "💾", "🏷✖"]);
         assert_eq!(control_labels(true, 0, false)[3], "🔓");
         // Changed labels are measured again.
         let style = |controls: Vec<String>| RowStyle {

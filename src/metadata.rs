@@ -803,6 +803,16 @@ fn write_with_check(
         finished
     }
 }
+/// A copy of the file `old` is of has its dates: the modification time and,
+/// where files have one that can be set (Windows), the creation time.
+pub fn keep_dates(new: &fs::File, old: &fs::Metadata) {
+    if let Ok(modified) = old.modified() {
+        // Not every file system keeps it: the copy itself is good.
+        let _ = new.set_times(fs::FileTimes::new().set_modified(modified));
+    }
+    #[cfg(windows)]
+    keep_created(new, old);
+}
 /// `new`, about to replace the file `old` is of, gets its creation time.
 #[cfg(windows)]
 fn keep_created(new: &fs::File, old: &fs::Metadata) {

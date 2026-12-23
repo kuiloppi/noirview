@@ -810,6 +810,8 @@ pub struct Settings {
     pub pointer_show_ms: u64,
     /// In fullscreen the pointer is drawn as a dot (or a ring).
     pub pointer_dot: bool,
+    /// The grid keeps the ordinary pointer.
+    pub pointer_dot_not_grid: bool,
     pub pointer_dot_ring: bool,
     pub pointer_dot_color: [u8; 4],
     pub pointer_dot_size: f32,
@@ -1165,6 +1167,7 @@ impl Default for Settings {
             pointer_show_px: 12.,
             pointer_show_ms: 500,
             pointer_dot: false,
+            pointer_dot_not_grid: false,
             pointer_dot_ring: false,
             pointer_dot_color: [255, 255, 255, 255],
             pointer_dot_size: 12.,
@@ -1834,12 +1837,22 @@ pub struct Library {
     /// The Shuffle round of the folder open when NoirView was closed: the
     /// images already shown, so the round goes on after a restart.
     pub last_round: Option<LastRound>,
+    /// The grid page on screen when NoirView was closed.
+    pub last_page: Option<LastPage>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LastRound {
     pub folder: PathBuf,
     pub seen: Vec<PathBuf>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastPage {
+    /// Empty: the watched folders as one list.
+    pub folder: PathBuf,
+    /// The page's images.
+    pub images: Vec<PathBuf>,
 }
 /// A profile: a name and the display and interaction settings it sets
 /// (settings by their saved names; those not in it stay as they are).
@@ -2061,6 +2074,10 @@ impl Library {
         if let Some(round) = &mut self.last_round {
             round.seen.retain(|p| savable(p));
         }
+        self.last_page = self.last_page.take().filter(|p| savable(&p.folder));
+        if let Some(page) = &mut self.last_page {
+            page.images.retain(|p| savable(p));
+        }
         let s = &mut self.settings;
         for path in [
             &mut s.thumbnail_cache_dir,
@@ -2121,6 +2138,7 @@ impl Library {
             last_backup_slot: self.last_backup_slot.clone(),
             last_deletion: self.last_deletion.clone(),
             last_round: self.last_round.clone(),
+            last_page: self.last_page.clone(),
         }
     }
 }

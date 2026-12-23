@@ -119,6 +119,8 @@ pub struct Status {
     pub first_views_missing: u64,
     pub failed: u64,
     pub cache_full: bool,
+    /// The watched folder whose images are being checked.
+    pub at: Option<PathBuf>,
     /// The work in progress, and the last finished one.
     pub batch: Option<Batch>,
     pub last_batch: Option<Batch>,
@@ -153,6 +155,9 @@ impl Status {
         }
         if let Some(b) = &self.batch {
             text.push_str(&format!("\nWorking: {} so far", b.describe()));
+            if let Some(at) = &self.at {
+                text.push_str(&format!(" · now in {}", crate::model::shown_path(at)));
+            }
         }
         if let Some(b) = &self.last_batch {
             text.push_str(&format!("\nLast batch: {}", b.describe()));
@@ -853,11 +858,9 @@ impl Engine {
         ) {
             crate::failures::resolved(path, crate::failures::What::FirstView);
         }
+        worked |= step.decoded;
         match step.outcome {
-            Outcome::Generated => {
-                worked = true;
-                self.update(|s| s.thumbnails += 1);
-            }
+            Outcome::Generated => self.update(|s| s.thumbnails += 1),
             Outcome::Full => {
                 self.set_short(root, [true, false]);
                 self.update(|s| s.cache_full = true)
@@ -1071,7 +1074,13 @@ impl Engine {
                         [s.checked, s.thumbnails, s.keywords, s.first_views],
                     ));
                 }
-                self.update(|s| s.state = "working".into());
+                let at = &self.setup.folders[root].path;
+                self.update(|s| {
+                    s.state = "working".into();
+                    if s.at.as_ref() != Some(at) {
+                        s.at = Some(at.clone());
+                    }
+                });
                 let started = Instant::now();
                 // A malformed file must not end the watcher (decoders and
                 // metadata readers can panic): it counts as unreadable.
@@ -1549,10 +1558,17 @@ mod tests {
         });
         // The small image needs none.
         assert_eq!(s.first_views, 1);
+        // The first views deleted: they are made again, and only they count.
+        proxies.clear().unwrap();
+        let s = wait_for(&handle.status, "first views again", |s| {
+            s.state == "watching" && s.first_views == 2
+        });
+        assert_eq!(s.thumbnails, 2);
+        assert_eq!(s.at.as_ref(), Some(&root));
         // The thumbnail cache counts as full from now on; first views go on.
         cache.core_budget_for_test(1);
         large(&root.join("new.png"), 3);
-        let s = wait_for(&handle.status, "live file", |s| s.first_views == 2);
+        let s = wait_for(&handle.status, "live file", |s| s.first_views == 3);
         assert!(s.cache_full || s.thumbnails == 3);
         handle.stop();
         proxies.flush();

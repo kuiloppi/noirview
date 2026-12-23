@@ -211,9 +211,11 @@ impl Store {
     }
     /// The library in a backup file, ready to be used: an older backup's
     /// keyword copies are not kept, and the marks stay with their paths (an
-    /// image may have been written again, or copied to a new disk, since).
+    /// image may have been written again, or copied to a new disk, since) or
+    /// follow the images NoirView has moved since (the move history).
     pub fn read_backup(&self, path: &Path) -> Result<Library> {
         let bytes = fs::read(path)?;
+        let mut made = None;
         let mut library = match serde_json::from_slice::<Backup>(&bytes) {
             Ok(backup) => {
                 if backup.format != "noirview-backup"
@@ -222,6 +224,7 @@ impl Store {
                 {
                     bail!("Unsupported backup format");
                 }
+                made = chrono::DateTime::parse_from_rfc3339(&backup.created).ok();
                 backup.library
             }
             // The safety copies of 0.1.164 and earlier are the library alone.
@@ -231,6 +234,15 @@ impl Store {
         };
         library.photos.forget_keywords();
         library.keep_all_marks_by_path();
+        if let (Some(made), Some(data)) = (made, self.path.parent()) {
+            let plain = |p: &PathBuf| crate::model::plain_path(p);
+            library.follow_moves(
+                crate::move_history::read(data)
+                    .iter()
+                    .filter(|r| r.at >= made.timestamp())
+                    .flat_map(|r| r.items.iter().map(|(a, b)| (plain(a), plain(b)))),
+            );
+        }
         library.photos.clear_changes();
         library.tracked_marks.clear_changes();
         Ok(library)
@@ -482,6 +494,90 @@ mod tests {
         let restored = store.restore(&path, &Library::default()).unwrap();
         assert_eq!(restored.tags, lib.tags);
         assert!(restored.settings.hover);
+    }
+    /// Marks restored from a backup are on the images NoirView has moved
+    /// since, not where they were.
+    #[test]
+    fn restored_marks_follow_the_images_moved_since_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let store = Store {
+            path: data.join("library.json"),
+            exe_dir: dir.path().to_path_buf(),
+        };
+        let at = |name: &str| dir.path().join(name);
+        let mut lib = Library {
+            schema: 1,
+            ..Default::default()
+        };
+        for (name, elite) in [
+            ("stays", false),
+            ("moved", true),
+            ("next", false),
+            ("back by hand", false),
+            ("before", false),
+        ] {
+            let m = lib.photos.entry(at(name)).or_default();
+            m.favorite = true;
+            m.elite = elite;
+            m.identity = Some(format!("id of {name}"));
+        }
+        lib.sync_marks(None);
+        assert_eq!(lib.tracked_marks.iter().count(), 5);
+        let now = chrono::Utc::now().timestamp();
+        let moved = |when: i64, items: &[(&str, &str)]| {
+            let record = crate::move_history::Record {
+                at: when,
+                items: items.iter().map(|(a, b)| (at(a), at(b))).collect(),
+            };
+            crate::move_history::add(&data, record, 100).unwrap();
+        };
+        // A move the backup already knows of.
+        moved(now - 100, &[("before", "elsewhere")]);
+        let backup = store.backup(&lib).unwrap();
+        // Twice; to where another marked image was; one moved back since.
+        moved(
+            now + 5,
+            &[("moved", "on the way"), ("back by hand", "gone")],
+        );
+        moved(now + 6, &[("on the way", "end")]);
+        moved(now + 7, &[("next", "moved")]);
+        for name in [
+            "stays",
+            "end",
+            "moved",
+            "back by hand",
+            "before",
+            "elsewhere",
+        ] {
+            fs::write(at(name), b"x").unwrap();
+        }
+        let restored = store.restore(&backup, &lib).unwrap();
+        let marks: Vec<_> = restored
+            .photos
+            .iter()
+            .filter(|(_, m)| m.favorite)
+            .map(|(p, m)| (p.file_name().unwrap().to_str().unwrap(), m.elite))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("back by hand", false),
+                ("before", false),
+                ("end", true),
+                ("moved", false),
+                ("stays", false),
+            ]
+        );
+        // The moved images are other files: found by their path.
+        assert!(restored.photos[&at("end")].identity.is_none());
+        assert!(restored.tracked_marks.get("id of moved").is_none());
+        assert!(restored.tracked_marks.get("id of stays").unwrap().by_path);
+        // Saved so, too.
+        let saved = store.load().unwrap();
+        assert!(saved.photos[&at("end")].elite && !saved.photos[&at("moved")].elite);
+        assert_eq!(saved.photos.values().filter(|m| m.favorite).count(), 5);
     }
     #[test]
     fn safety_copies_can_be_restored_and_only_the_newest_are_kept() {
