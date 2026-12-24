@@ -353,23 +353,25 @@ impl Catalog {
     /// Make the scope's rows match a directory listing (full path, file state
     /// and creation time from the listing): a row for each listed file that has
     /// none, unread (`keywords_current = 0`, so never a cache hit), and no rows
-    /// for files no longer listed. Existing rows keep their id and keywords;
-    /// only a missing creation time is filled in. One transaction. Returns
-    /// (added, removed).
+    /// for files no longer listed. Existing rows keep their id and keywords,
+    /// and a missing creation time is filled in; one listed with another
+    /// creation time is another file now (perhaps of the same size and
+    /// modification time, as a copy marked otherwise is): to be read again.
+    /// One transaction. Returns (added, removed).
     pub fn reconcile_listing(
         &mut self,
         folder: &Path,
         depth: Depth,
         listed: &[(PathBuf, Stamp, Option<i64>)],
     ) -> Result<(usize, usize)> {
-        // What the scope holds: per full path, the row id and whether its
-        // creation time is missing (one query per folder).
+        // What the scope holds: per full path, the row id and its creation
+        // time (one query per folder).
         let scope = self.folders(folder, depth)?;
-        let mut existing: HashMap<Vec<u8>, (i64, bool)> = HashMap::new();
+        let mut existing: HashMap<Vec<u8>, (i64, Option<i64>)> = HashMap::new();
         {
             let mut query = self
                 .connection
-                .prepare_cached("SELECT id,name,created IS NULL FROM images WHERE folder=?1")?;
+                .prepare_cached("SELECT id,name,created FROM images WHERE folder=?1")?;
             for (id, path) in &scope {
                 let mut rows = query.query([id])?;
                 while let Some(row) = rows.next()? {
@@ -392,15 +394,21 @@ impl Catalog {
                 VALUES(?1,?2,?3,?4,0,'[]',?5)",
             )?;
             let mut set_created = tx.prepare_cached("UPDATE images SET created=?2 WHERE id=?1")?;
+            let mut replaced =
+                tx.prepare_cached("UPDATE images SET created=?2,keywords_current=0 WHERE id=?1")?;
             let mut folders: HashMap<Vec<u8>, i64> = HashMap::new();
             for (path, stamp, born) in listed {
                 // Listed: no longer stale.
                 match existing.remove(&key(path)) {
-                    Some((id, missing_created)) => {
-                        if missing_created && born.is_some() {
+                    Some((id, known)) => match (known, born) {
+                        (None, Some(_)) => {
                             set_created.execute(params![id, born])?;
                         }
-                    }
+                        (Some(known), Some(now)) if known != *now => {
+                            replaced.execute(params![id, born])?;
+                        }
+                        _ => {}
+                    },
                     None => {
                         let (parent, name) = split(path)?;
                         let id = match folders.get(&parent) {
@@ -1305,6 +1313,32 @@ mod tests {
         assert_eq!(created("kept.jpg"), Some(111));
         assert_eq!(created("new1.jpg"), Some(222));
         assert_eq!(created("new2.jpg"), None);
+        // Another file in its place (its creation time tells, not its size or
+        // date): the row stays, to be read again.
+        let mut other = listed.clone();
+        other[0].2 = Some(112);
+        let reconcile = |c: &mut Catalog, listed: &[(PathBuf, Stamp, Option<i64>)]| {
+            c.reconcile_listing(&folder, Depth::Children, listed)
+                .unwrap()
+        };
+        assert_eq!(reconcile(&mut c, &other), (0, 0));
+        assert!(c.get(&path("kept.jpg")).unwrap().is_none());
+        c.store(&[(path("kept.jpg"), entry(1, &["a"]))]).unwrap();
+        // The same one, or no creation time told: as it was.
+        assert_eq!(reconcile(&mut c, &other), (0, 0));
+        other[0].2 = None;
+        assert_eq!(reconcile(&mut c, &other), (0, 0));
+        assert!(c.get(&path("kept.jpg")).unwrap().is_some());
+        let created = |n: &str| -> Option<i64> {
+            c.connection
+                .query_row(
+                    "SELECT created FROM images WHERE name=?1",
+                    [n.as_bytes()],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(created("kept.jpg"), Some(112));
         // Reading an unread row's keywords makes it current, same id.
         let new_id = ids
             .iter()

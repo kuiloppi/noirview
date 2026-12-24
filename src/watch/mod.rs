@@ -958,6 +958,15 @@ impl Engine {
                 // checks (thumbnails are still asked one by one).
                 let files = match (&self.index, crate::model::scan(&work.dir, false)) {
                     (Some(index), Ok(scanned)) if scanned.skipped == 0 => {
+                        // Another image in place of one (seen by its creation
+                        // time) is read, though size and date are the same.
+                        let _ = index.reconcile(
+                            &work.dir,
+                            false,
+                            &scanned.paths,
+                            &scanned.listed,
+                            &scanned.created,
+                        );
                         let rows = index.load(&work.dir, false).unwrap_or_default();
                         for path in &scanned.paths {
                             let row = rows.get(&keyword_index::key(path));

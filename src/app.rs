@@ -814,6 +814,8 @@ enum Event {
     FirstViewsCleared(Result<(), String>),
     ThumbnailCacheFlushed,
     Recovered(Vec<(PathBuf, PathBuf)>, Vec<String>),
+    /// Folders a move into was not finished the last time.
+    MovesLeft(Vec<PathBuf>),
     /// Files sorted by a metadata key on a worker: (request, files).
     Sorted(u64, crate::model::Files),
     /// The keyword index check's report (Settings → Folders & tags).
@@ -973,8 +975,9 @@ enum Dialog {
     MoveElsewhere(MovePlan),
     Conflict(Vec<MoveItem>),
     Restore(PathBuf),
-    /// The folders where interrupted moves are looked for.
-    Recover(Vec<PathBuf>),
+    /// The folders where interrupted moves are looked for, and whether one
+    /// was found there when NoirView started.
+    Recover(Vec<PathBuf>, bool),
     ClearThumbnails,
     /// Only the first-view cache.
     ClearFirstViews,
@@ -3337,6 +3340,8 @@ pub struct Viewer {
     /// Marked just before or while they are moved or deleted: written after
     /// that.
     marks_held: HashSet<PathBuf>,
+    /// Unfinished moves found at start, to be told of.
+    moves_left: Vec<PathBuf>,
     /// The queued saves are marks only, since then (`save_note_text`).
     marks_only: Option<Instant>,
     /// Images whose Favorite/Elite is not in the image (Settings), and when
@@ -3783,6 +3788,7 @@ impl Viewer {
             tag_report: TagReport::default(),
             mark_pending: HashMap::new(),
             marks_held: HashSet::new(),
+            moves_left: vec![],
             marks_only: None,
             marks_missing: None,
             marks_left: HashSet::new(),
@@ -4028,6 +4034,7 @@ impl Viewer {
         // Keyword saves left unwritten last time go on (with the thumbnail
         // caches now open, so their entries stay current).
         self.resume_tag_queue();
+        self.find_interrupted_moves(ctx);
         if let Some(path) = self.initial_cli.take() {
             // An image opened from Explorer is shown itself, not a grid page
             // of its folder.
@@ -5396,6 +5403,10 @@ impl Viewer {
         self.changed();
     }
     fn poll(&mut self, ctx: &egui::Context) {
+        if !self.moves_left.is_empty() && self.dialog.is_none() && !self.busy {
+            let folders = std::mem::take(&mut self.moves_left);
+            self.dialog = Some(Dialog::Recover(folders, true));
+        }
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 Event::State(Notice::Identified(result, token)) => {
@@ -5997,6 +6008,7 @@ impl Viewer {
                         }
                     }
                 }
+                Event::MovesLeft(folders) => self.moves_left = folders,
                 Event::Recovered(moved, errors) => {
                     self.busy = false;
                     let paths = self.marks_follow(&moved);
@@ -6023,16 +6035,34 @@ impl Viewer {
             .iter()
             .map(|(a, b)| {
                 let a = crate::model::plain_path(a);
-                if let Some(mut meta) = self.lib.photos.remove(&a) {
-                    meta.identity = None;
-                    self.lib.photos.insert(crate::model::plain_path(b), meta);
+                let b = crate::model::plain_path(b);
+                let known = self.lib.ratings.get(&a);
+                match self.lib.photos.remove(&a) {
+                    Some(mut meta) => {
+                        meta.identity = None;
+                        // Its keywords may have been read there already.
+                        if meta.tags.is_empty() {
+                            if let Some(there) = self.lib.photos.get(&b) {
+                                meta.tags = there.tags.clone();
+                            }
+                        }
+                        self.lib.photos.insert(b.clone(), meta);
+                        self.lib.ratings.set(&b, known);
+                    }
+                    // A mark there is that of an image there before (kept,
+                    // though the image had gone), or this one's own if the
+                    // folder has read it already: the image tells.
+                    None if self.lib.mark(&b).is_some() || self.lib.ratings.get(&b).is_some() => {
+                        let own = (self.lib.settings.marks_in_images)
+                            .then(|| crate::metadata::read_all(&b).ok()?.rating)
+                            .flatten()
+                            .and_then(Mark::from_rating);
+                        self.lib.set_mark(&b, own);
+                        self.lib.ratings.set(&b, own);
+                    }
+                    None => {}
                 }
-                if let Some(mark) = self.lib.ratings.get(&a) {
-                    self.lib.ratings.set(&a, None);
-                    self.lib
-                        .ratings
-                        .set(&crate::model::plain_path(b), Some(mark));
-                }
+                self.lib.ratings.set(&a, None);
                 a
             })
             .collect()
@@ -6649,24 +6679,38 @@ impl Viewer {
         let s = &self.lib.settings;
         let size = s.save_note_size.clamp(8., 48.);
         let opacity = s.save_note_opacity.clamp(0.1, 1.);
-        // Above the bottom bar's buttons at first.
+        let id = Id::new(("save_note", self.note_layout));
+        // Above the bottom bar's buttons at first, and above the tags there.
         let start = s
             .save_note_pos
             .map(|v| Pos2::new(v[0], v[1]))
             .unwrap_or_else(|| {
-                Pos2::new(
+                let at = Pos2::new(
                     ctx.screen_rect().left() + 20.,
                     ctx.screen_rect().bottom() - 140. - size * 2.,
-                )
+                );
+                ctx.memory(|m| {
+                    let own = m
+                        .area_rect(id)
+                        .map_or(Vec2::new(size * 24., size * 3.), |r| r.size());
+                    let mut top = at.y;
+                    for name in ["action_panel", "locked_tags"] {
+                        let layer = egui::LayerId::new(egui::Order::Middle, Id::new(name));
+                        if let Some(panel) = m
+                            .area_rect(layer.id)
+                            .filter(|_| m.areas().is_visible(&layer))
+                        {
+                            if panel.left() < at.x + own.x && panel.top() < top + own.y {
+                                top = panel.top() - own.y - 8.;
+                            }
+                        }
+                    }
+                    Pos2::new(at.x, top)
+                })
             });
         let paused = self.tag_control.paused.load(Ordering::SeqCst);
         let (mut pause, mut cancel) = (false, false);
-        let area = note_area(
-            ctx,
-            Id::new(("save_note", self.note_layout)),
-            start,
-            self.note_dragged == Some(0),
-        )
+        let area = note_area(ctx, id, start, self.note_dragged == Some(0))
         .show(ctx, |ui| {
                 let fill = ui.visuals().window_fill;
                 egui::Frame::popup(ui.style())
@@ -10197,20 +10241,21 @@ impl Viewer {
     /// Right-click menu of a grid tile. Favorite/Elite apply to the active
     /// selection when the clicked image belongs to it, otherwise to that image.
     fn grid_context_menu(&mut self, response: &egui::Response, path: &Path) {
-        let selection = if self.tag_mode {
-            &self.tag_selection
-        } else {
-            &self.delete_selection
-        };
-        let targets: Vec<PathBuf> = if selection.contains(path) {
-            selection.iter().cloned().collect()
-        } else {
-            vec![path.to_path_buf()]
-        };
-        let suffix = if targets.len() > 1 {
-            format!(" ({})", targets.len())
+        // Called for every tile of every frame: the selection (a whole
+        // folder, maybe) is only counted here, and read at a click.
+        let selection = self.active_selection();
+        let selected = selection.contains(path);
+        let suffix = if selected && selection.len() > 1 {
+            format!(" ({})", selection.len())
         } else {
             String::new()
+        };
+        let targets = |v: &mut Self| -> Vec<PathBuf> {
+            if selected {
+                v.active_selection().iter().cloned().collect()
+            } else {
+                vec![path.to_path_buf()]
+            }
         };
         let idle = !self.busy && !self.view_pending;
         response.context_menu(|ui| {
@@ -10252,6 +10297,7 @@ impl Viewer {
                 idle,
                 false,
             ) {
+                let targets = targets(self);
                 self.mark_paths(&targets, false, false);
                 ui.close_menu();
             }
@@ -10259,6 +10305,7 @@ impl Viewer {
                 .hover
                 .button(ui, format!("★ Add to Elite{suffix}"), false, idle, false)
             {
+                let targets = targets(self);
                 self.mark_paths(&targets, true, false);
                 ui.close_menu();
             }
@@ -14230,7 +14277,7 @@ impl Viewer {
                 "remake_folder" => self.remake_open_folder(),
                 "remake_stop" => self.images.disk_cache.stop_remake(),
                 "remake_forget" => self.images.disk_cache.forget_remake(),
-                "recover" => self.dialog = Some(Dialog::Recover(self.recover_folders())),
+                "recover" => self.dialog = Some(Dialog::Recover(self.recover_folders(), false)),
                 "backup_now" => self.backup(None),
                 "marks_aside" => self.ask_marks_aside(),
                 other => self.pick(other),
@@ -18055,12 +18102,13 @@ ui.label(path_label(ui,"",&path,true,&self.lib.settings.path_tail_other,None));
 ui.label("Current settings and library will be replaced after a safety copy is saved. Image files are unchanged.");
 ui.horizontal(|ui|{if self.hover.button(ui,"Restore",false,!self.busy && !self.backup_busy,true){self.restore_backup(path);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
-            Dialog::Recover(folders)=>{ui.heading("Recover interrupted moves?");
-ui.label("Recovery verifies copied files before removing any remaining source copies. Each destination folder is locked for the duration of recovery.");
+            Dialog::Recover(folders,found)=>{ui.heading("Recover interrupted moves?");
+if found {ui.label("NoirView was closed in the middle of a move. No image is lost: those not moved yet are where they were.");}
+ui.label("Recovery moves the images that were left, and verifies copied files before removing any remaining source copies. Each destination folder is locked for the duration of recovery.");
 for folder in &folders{ui.label(path_label(ui,"",folder,false,&self.lib.settings.path_tail_other,None));}
 if folders.is_empty(){ui.label("No interrupted moves are known.");}
 ui.horizontal(|ui|{if self.hover.button(ui,"Recover moves",false,!folders.is_empty() && !self.busy && !self.view_pending,true){self.recover_moves(folders);close=true;}
-if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
+if self.hover.button(ui,if found {"Not now"} else {"Cancel"},false,true,false){close=true;}});},
             Dialog::ClearThumbnails=>{ui.heading("Clear the thumbnail cache?");
 ui.label("Thumbnails and screen-sized first views are removed from disk and memory and made again when needed. Watched folders are checked again.");
 ui.horizontal(|ui|{if self.hover.button(ui,"Clear thumbnail cache",false,true,true){self.clear_thumbnail_cache(ctx);close=true;}
@@ -18462,11 +18510,29 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         }
         folders
     }
+    /// At start: a move NoirView did not finish (it, or the computer, was
+    /// shut down in the middle) is told of. Looked for on a thread: the
+    /// folder may be on a disk that is asleep.
+    fn find_interrupted_moves(&self, ctx: &egui::Context) {
+        let Some(dir) = self.tag_queue_dir.clone() else {
+            return;
+        };
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut folders = crate::move_history::under_way(&dir);
+            folders.retain(|folder| operations::interrupted(folder));
+            if !folders.is_empty() {
+                let _ = tx.send(Event::MovesLeft(folders));
+                ctx.request_repaint();
+            }
+        });
+    }
     fn recover_moves(&mut self, folders: Vec<PathBuf>) {
         self.busy = true;
         self.busy_what = "Recovering moves…";
         let tx = self.tx.clone();
         let dir = self.tag_queue_dir.clone();
+        let keep = self.lib.settings.move_history_keep;
         std::thread::spawn(move || {
             let mut moved = vec![];
             let mut errors = vec![];
@@ -18479,6 +18545,25 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     }
                 }
                 errors.extend(failed);
+            }
+            // A move like any other from now on: it can be undone. (Those
+            // moved before an error are in the history already.)
+            if let Some(dir) = &dir {
+                let known: HashSet<_> = crate::move_history::read(dir)
+                    .into_iter()
+                    .flat_map(|record| record.items)
+                    .collect();
+                let mut items = moved.clone();
+                items.retain(|item| !known.contains(item));
+                let record = crate::move_history::Record {
+                    at: chrono::Utc::now().timestamp(),
+                    items,
+                };
+                if !record.items.is_empty() {
+                    if let Err(e) = crate::move_history::add(dir, record, keep) {
+                        eprintln!("noirview: move history not kept: {e:#}");
+                    }
+                }
             }
             let _ = tx.send(Event::Recovered(moved, errors));
         });
@@ -20070,9 +20155,10 @@ impl eframe::App for Viewer {
                 });
             }
         }
-        if std::env::var_os("NOIRVIEW_FRAME_TRACE").is_some() {
+        let _slow = std::env::var_os("NOIRVIEW_FRAME_TRACE").map(|_| {
             eprintln!("noirview frame");
-        }
+            FrameTime(Instant::now())
+        });
         if self.startup_frame(ctx) {
             return;
         }
@@ -22249,6 +22335,98 @@ mod tests {
         assert_eq!(frame(1600., 900.), Pos2::new(700., 500.));
     }
     #[test]
+    fn the_saving_note_does_not_cover_the_open_tags_until_it_is_moved() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.tag_saving = Some((0, 10));
+        let id = Id::new(("save_note", v.note_layout));
+        let mut frame = |tags: Option<Rect>, v: &mut Viewer| {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                ..Default::default()
+            });
+            if let Some(tags) = tags {
+                egui::Area::new(Id::new("action_panel"))
+                    .fixed_pos(tags.min)
+                    .order(egui::Order::Middle)
+                    .show(&ctx, |ui| ui.allocate_space(tags.size()));
+            }
+            v.draw_save_note(&ctx);
+            let _ = ctx.end_pass();
+            ctx.memory(|m| m.area_rect(id)).unwrap()
+        };
+        frame(None, &mut v);
+        let usual = frame(None, &mut v);
+        let tags = Rect::from_min_size(Pos2::new(178., 650.), Vec2::new(566., 98.));
+        frame(Some(tags), &mut v);
+        let above = frame(Some(tags), &mut v);
+        assert!(above.bottom() <= tags.top(), "{above} {tags}");
+        // Tags farther right, or closed: where it always is.
+        let right = tags.translate(Vec2::new(500., 0.));
+        frame(Some(right), &mut v);
+        assert_eq!(frame(Some(right), &mut v).min, usual.min);
+        frame(None, &mut v);
+        assert_eq!(frame(None, &mut v).min, usual.min);
+        // Where it was put, whatever is there.
+        v.lib.settings.save_note_pos = Some([200., 660.]);
+        frame(Some(tags), &mut v);
+        assert_eq!(frame(Some(tags), &mut v).min, Pos2::new(200., 660.));
+    }
+    #[test]
+    fn an_unfinished_move_is_told_of_at_start_and_finished() {
+        let ctx = egui::Context::default();
+        let data = tempfile::tempdir().unwrap();
+        let (dir, images) = tagged_images(3);
+        let dest = dir.path().join("kept");
+        std::fs::create_dir(&dest).unwrap();
+        let items = operations::plan_names(&images, &dest, true, 4, false).unwrap();
+        crate::move_history::set_under_way(data.path(), &dest, true).unwrap();
+        let start = |wanted: bool| {
+            let mut v = viewer(&ctx);
+            v.tag_queue_dir = Some(data.path().to_path_buf());
+            v.find_interrupted_moves(&ctx);
+            let end = Instant::now() + Duration::from_millis(if wanted { 9000 } else { 300 });
+            while v.dialog.is_none() && Instant::now() < end {
+                v.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            v
+        };
+        // Noted, but ended well: nothing to tell.
+        assert!(start(false).dialog.is_none());
+        let journal = serde_json::json!({ "version": 2, "items": items });
+        std::fs::write(dest.join(".noirview-move-1.json"), journal.to_string()).unwrap();
+        let mut v = start(true);
+        let Some(Dialog::Recover(folders, true)) = v.dialog.take() else {
+            panic!("not told of");
+        };
+        assert_eq!(folders, std::slice::from_ref(&dest));
+        v.recover_moves(folders);
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.busy {
+            v.poll(&ctx);
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(items
+            .iter()
+            .all(|i| i.target.exists() && !i.source.exists()));
+        assert!(start(false).dialog.is_none());
+        // It can be undone like any other; what is there already stays once.
+        let history = crate::move_history::read(data.path());
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].items.len(), 3);
+        std::fs::write(dest.join(".noirview-move-2.json"), journal.to_string()).unwrap();
+        let mut v = start(false);
+        v.recover_moves(vec![dest.clone()]);
+        while v.busy {
+            v.poll(&ctx);
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(crate::move_history::read(data.path()), history);
+    }
+    #[test]
     fn a_move_is_kept_in_the_move_history_with_its_folders_and_names() {
         let ctx = egui::Context::default();
         let data = tempfile::tempdir().unwrap();
@@ -23961,6 +24139,31 @@ mod tests {
         pump(&mut v, &|v| !v.view_pending);
         assert_eq!(v.visible.as_slice(), std::slice::from_ref(&m1));
         v.writer.take().unwrap().shutdown();
+    }
+    /// The mark of an image that is gone from there is not the next one's.
+    #[test]
+    fn an_image_moved_to_the_place_of_a_marked_one_takes_no_mark_from_it() {
+        use crate::ratings::Mark;
+        let mut v = viewer(&egui::Context::default());
+        let (from, to) = (PathBuf::from("/photos/a.png"), PathBuf::from("/kept/a.png"));
+        let moved = [(from.clone(), to.clone())];
+        v.lib.set_mark(&to, Some(Mark::Favorite));
+        v.lib.ratings.set(&to, Some(Mark::Favorite));
+        // The folder may have read the image before the move was told of.
+        let words: crate::model::Tags = std::collections::BTreeSet::from(["sky".to_owned()]).into();
+        v.lib.photos.set_keywords(to.clone(), words.clone());
+        v.marks_follow(&moved);
+        assert_eq!((v.lib.mark(&to), v.lib.ratings.get(&to)), (None, None));
+        assert_eq!(v.lib.photos.get(&to).unwrap().tags, words);
+        // Its own go along.
+        v.lib.set_mark(&to, Some(Mark::Favorite));
+        v.lib.set_mark(&from, Some(Mark::Elite));
+        v.lib.ratings.set(&from, Some(Mark::Elite));
+        v.marks_follow(&moved);
+        let elite = Some(Mark::Elite);
+        assert_eq!((v.lib.mark(&to), v.lib.ratings.get(&to)), (elite, elite));
+        assert_eq!(v.lib.photos.get(&to).unwrap().tags, words);
+        assert_eq!((v.lib.mark(&from), v.lib.ratings.get(&from)), (None, None));
     }
     #[test]
     fn marks_follow_a_move_to_the_path_the_folder_lists() {
@@ -27009,5 +27212,16 @@ mod tests {
         assert!(v.loading && v.view_pending);
         assert_eq!(v.current, Some("chosen.jpg".into()));
         assert_eq!(v.nav.history_limit(), 24);
+    }
+}
+
+/// `NOIRVIEW_FRAME_TRACE`: a frame that took long to prepare is told of.
+struct FrameTime(Instant);
+impl Drop for FrameTime {
+    fn drop(&mut self) {
+        let took = self.0.elapsed().as_millis();
+        if took >= 30 {
+            eprintln!("noirview slow frame: {took} ms");
+        }
     }
 }

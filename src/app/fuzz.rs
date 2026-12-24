@@ -44,6 +44,9 @@ struct World {
     log: std::collections::VecDeque<String>,
     /// Every image made, by its colour; false: deleted from outside.
     made: std::collections::BTreeMap<u32, bool>,
+    /// Deleted from outside while images were being moved: perhaps after it
+    /// was copied (then the copy is the image).
+    either: BTreeSet<u32>,
     errors: std::collections::BTreeMap<String, usize>,
     seen: std::collections::BTreeMap<PathBuf, String>,
     /// Its own files are broken each time it is closed.
@@ -84,6 +87,21 @@ impl World {
         let dest = dir.path().join("dest");
         let mut rng = StdRng::seed_from_u64(seed);
         let (recursive, confirm) = (rng.gen(), rng.gen());
+        // Watched too, by this process: thumbnails, first views and keywords
+        // are made while everything else goes on.
+        std::env::set_var("NOIRVIEW_WATCH_CONTROL", dir.path().join("control"));
+        let watched = if rng.gen_ratio(1, 2) {
+            vec![crate::model::WatchedFolder {
+                path: dir.path().join("photos"),
+                subfolders: rng.gen(),
+                thumbnail_mb: 64,
+                first_view_mb: 64,
+                remove_oldest: rng.gen(),
+            }]
+        } else {
+            vec![]
+        };
+        let first_views = rng.gen();
         let startup = Startup::with_reader(
             move || {
                 let mut library = Library::default();
@@ -91,6 +109,12 @@ impl World {
                 library.settings.confirm_delete = confirm;
                 library.settings.confirm_restore = confirm;
                 library.settings.destination = dest;
+                library.settings.watch_folders = !watched.is_empty();
+                library.settings.watched_folders = watched;
+                library.settings.watch_while_active = true;
+                if first_views {
+                    library.settings.loading_mode = crate::model::LoadingMode::Aggressive;
+                }
                 library.create_manual_tag("sky".into());
                 library.create_manual_tag("sea".into());
                 Loaded {
@@ -117,6 +141,7 @@ impl World {
             texts: vec![],
             log: Default::default(),
             made: Default::default(),
+            either: Default::default(),
             errors: Default::default(),
             seen: Default::default(),
             said: Default::default(),
@@ -255,7 +280,8 @@ impl World {
         }
         let after = serde_json::to_value(&self.v.lib.settings).unwrap();
         for (name, value) in before.as_object().unwrap() {
-            if after.get(name) != Some(value) {
+            let now = after.get(name);
+            if !now.is_some_and(|now| crate::model::same_value(now, value)) {
                 return Err(format!("{name} was {value}, now {:?}", after.get(name)));
             }
         }
@@ -594,6 +620,68 @@ impl World {
                 self.v.pause_tag_saving(pause);
                 return;
             }
+            60..=61 => {
+                let mut filter = crate::model::Filter::default();
+                match self.rng.gen_range(0..6) {
+                    0 | 1 => filter.favorite = true,
+                    2 => filter.elite = true,
+                    3 => {
+                        let word = ["sky", "sea", "w1", "w2"][self.rng.gen_range(0..4)];
+                        filter.tags.insert(word.into());
+                        filter.mode = [FilterMode::All, FilterMode::Any, FilterMode::Exclude]
+                            [self.rng.gen_range(0..3)];
+                    }
+                    _ => {}
+                }
+                self.note(format!(
+                    "filter {:?} {} favorite {} elite {}",
+                    filter.tags, filter.mode as u8, filter.favorite, filter.elite
+                ));
+                self.v.filter = filter;
+                self.v.rebuild();
+                self.run(vec![]);
+                return;
+            }
+            62 => {
+                use crate::sorting::SortKey;
+                let key = SortKey::ALL[self.rng.gen_range(0..5)];
+                let desc = self.rng.gen();
+                self.note(format!("sort {key:?} descending {desc}"));
+                self.v.set_sort(key, desc);
+                self.run(vec![]);
+                return;
+            }
+            63 => {
+                // A backup, or one of them back in use: the marks (in the
+                // images too) are those of the backup.
+                let kept = std::fs::read_dir(self.dir.path().join("backups"));
+                let mut backups: Vec<_> = (kept.into_iter().flatten())
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                backups.sort();
+                if backups.is_empty() || self.rng.gen() {
+                    self.note("backup".into());
+                    self.v.backup(None);
+                } else if !self.v.busy {
+                    let path = backups.choose(&mut self.rng).unwrap().clone();
+                    self.note(format!("restore {:?}", path.file_name().unwrap()));
+                    self.v.restore_backup(path);
+                }
+                self.run(vec![]);
+                return;
+            }
+            64 => {
+                let name = ["one", "two"][self.rng.gen_range(0..2)];
+                let save = self.rng.gen();
+                self.note(format!("profile {name}, saved {save}"));
+                if save {
+                    self.v.save_profile(name);
+                } else {
+                    self.v.apply_profile(name);
+                }
+                self.run(vec![]);
+                return;
+            }
             59 => {
                 self.note("tags".into());
                 self.v.toggle_tags();
@@ -678,6 +766,9 @@ impl World {
                         std::fs::remove_file(&path).unwrap();
                         let _ = std::fs::remove_file(metadata::sidecar(&path));
                         self.made.insert(id, false);
+                        if self.v.move_control.is_some() {
+                            self.either.insert(id);
+                        }
                     }
                 }
             }
@@ -826,6 +917,25 @@ impl World {
                 return Err(format!("{path:?} is Elite but no Favorite"));
             }
         }
+        // The images shown: those the filter lets through, in the list's
+        // order (the single view's Random and Shuffle go through them).
+        let shown = v.visible.all();
+        let through: Vec<_> = (v.files.iter())
+            .filter(|p| v.filter.matches(v.lib.photos.get(*p).unwrap_or(&kept)))
+            .map(|p| p.to_path_buf())
+            .collect();
+        if !(v.filter.marked || v.filter.chosen || v.filter.trash) && shown != through {
+            return Err(format!(
+                "shown {} of {} the filter lets through (another order: {})",
+                shown.len(),
+                through.len(),
+                shown.iter().collect::<BTreeSet<_>>() == through.iter().collect()
+            ));
+        }
+        let (key, desc) = (v.lib.settings.sort_key, v.lib.settings.sort_descending);
+        if !key.needs_metadata() && !crate::sorting::is_sorted(&v.files, key, desc) {
+            return Err(format!("not in order by {key:?}, descending {desc}"));
+        }
         for (name, selection) in [
             ("trash", &v.delete_selection),
             ("tags", &v.tag_selection),
@@ -844,6 +954,37 @@ impl World {
         if v.current.is_none() && !v.visible.is_empty() {
             return Err("no image is shown though there are some".into());
         }
+        if let Some(p) = (v.current.as_ref()).filter(|p| v.visible.position_of_path(p).is_none()) {
+            return Err(format!("the image shown is not let through: {p:?}"));
+        }
+        // The page in the grid: images there are, each once, and a page's
+        // worth of them (the last one can be shorter).
+        if v.grid && !v.visible.is_empty() {
+            let page = self.v.page_paths().0;
+            let v = &self.v;
+            let once: BTreeSet<_> = page.iter().collect();
+            if once.len() != page.len() || page.iter().any(|p| !p.is_file()) {
+                return Err(format!("the page: {page:?}"));
+            }
+            if page.is_empty() {
+                return Err(format!(
+                    "an empty page: start {} count {} of {}",
+                    v.grid_start,
+                    v.grid_count(),
+                    v.visible.len()
+                ));
+            }
+        }
+        let v = &self.v;
+        let how = format!(
+            "(checked: watched {}, filter {}, {:?}, grid {}, pages {:?})",
+            v.watch.handle.is_some(),
+            v.filter.active(),
+            v.lib.settings.sort_key,
+            v.grid,
+            v.lib.settings.grid_page_order
+        );
+        *self.said.entry(how).or_default() += 1;
         // No image is lost (the Recycle Bin has some), and none is there twice.
         let mut seen = std::collections::BTreeMap::<u32, Vec<PathBuf>>::new();
         for path in self.images(self.dir.path(), true) {
@@ -857,7 +998,7 @@ impl World {
         }
         for (id, kept) in &self.made {
             let places = seen.get(id).map_or(0, Vec::len);
-            if places != usize::from(*kept) {
+            if places != usize::from(*kept) && !(places == 1 && self.either.contains(id)) {
                 return Err(format!(
                     "image {id} is in {places} places: {:?}",
                     seen.get(id)
@@ -909,9 +1050,20 @@ fn use_at_random(settings: bool, damage: bool) {
                     .and_then(|p| Path::new(p).file_name());
                 let name = name.map(|n| n.to_string_lossy().into_owned());
                 let last = w.log.len().saturating_sub(25);
+                let (mut step, mut told) = (0, 0);
                 for (n, line) in w.log.iter().enumerate() {
+                    if !line.starts_with("    ") {
+                        step = n;
+                    }
                     if n >= last || name.as_ref().is_some_and(|name| line.contains(name)) {
+                        // With the steps that led to it.
+                        for before in step.saturating_sub(4).max(told)..n {
+                            if !w.log[before].starts_with("    ") {
+                                println!("  {before} {}", w.log[before]);
+                            }
+                        }
                         println!("  {n} {line}");
+                        told = n + 1;
                     }
                 }
                 panic!("seed {seed}, after {steps} steps: {error}");

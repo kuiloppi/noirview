@@ -36,6 +36,10 @@ pub struct Keywords {
     pub tags: crate::model::Tags,
     /// The image's own rating (`xmp:Rating`).
     pub rating: Option<i8>,
+    /// Known to be of the file as it is now. Not so: the catalog's row, not
+    /// yet compared with the file; its keywords are shown meanwhile, but its
+    /// rating changes no mark.
+    pub current: bool,
     pub revision: u64,
     pub generation: u64,
 }
@@ -668,6 +672,7 @@ fn run_roots<F: Into<metadata::Found>>(
                     path: p.clone(),
                     tags: row.tags.clone(),
                     rating: row.rating,
+                    current: keyword_index::listed_current(listed.get(p), Some(row)),
                     revision,
                     generation,
                 })
@@ -1140,10 +1145,10 @@ fn index_one<F: Into<metadata::Found>>(
     let (revision, generation) = revisions.snapshot(path);
     let key = keyword_index::key(path);
     // Unchanged: its known keywords again when asked (else nothing).
-    let known = |cached: &HashMap<Vec<u8>, CachedKeywords>, key: &[u8]| {
+    let known = |cached: &HashMap<Vec<u8>, CachedKeywords>, key: &[u8], send: bool| {
         Ok(cached
             .get(key)
-            .filter(|_| resend)
+            .filter(|_| send)
             .map(|row| (row.tags.clone(), row.rating)))
     };
     let result = (|| -> Result<Option<(crate::model::Tags, Option<i8>)>> {
@@ -1154,12 +1159,13 @@ fn index_one<F: Into<metadata::Found>>(
         // (The stored value is always one read from the file itself.)
         if !force && keyword_index::listed_current(listed, cached.get(&key)) {
             progress.cached += 1;
-            return known(cached, &key);
+            return known(cached, &key, resend);
         }
         let before = Fingerprint::capture(path)?;
         if !force && before.reusable() && cached.get(&key).is_some_and(|row| row.stamp == before) {
+            // Sent as the catalog's word only: now it is the file's.
             progress.cached += 1;
-            return known(cached, &key);
+            return known(cached, &key, true);
         }
         // Reported changed, and the folder watcher has read it in the state
         // it is in now, one this reader has not read: its row is used, as
@@ -1196,6 +1202,7 @@ fn index_one<F: Into<metadata::Found>>(
             path: path.to_path_buf(),
             tags,
             rating,
+            current: true,
             revision,
             generation,
         }),
@@ -1264,7 +1271,7 @@ pub fn apply_keywords(
             continue;
         }
         changed |= lib.learn_words(&item.tags);
-        if lib.settings.marks_in_images {
+        if lib.settings.marks_in_images && item.current {
             changed |= lib.rating_read(&item.path, item.rating);
         }
         // For the open list only: not saved with the library.
@@ -1724,6 +1731,107 @@ mod tests {
         assert_eq!(reopen(&[&paths[1]]).0.read, 1);
         assert_eq!(reopen(&[]).1, 0);
     }
+    /// Until a stored row has been compared with the file, it says nothing of
+    /// the image's marks.
+    #[test]
+    fn a_rating_stored_for_an_earlier_state_of_the_file_changes_no_mark() {
+        use crate::ratings::Mark;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("photos");
+        fs::create_dir_all(&folder).unwrap();
+        let paths = [folder.join("a.bmp"), folder.join("b.bmp")];
+        for p in &paths {
+            fs::write(p, b"picture").unwrap();
+        }
+        let database = dir.path().join("index.sqlite3");
+        let before = keyword_index::Fingerprint::capture(&paths[0]).unwrap();
+        let row = |rating| CachedKeywords {
+            stamp: before.clone(),
+            tags: Default::default(),
+            rating,
+        };
+        KeywordIndex::open(&database)
+            .unwrap()
+            .store(
+                &folder,
+                false,
+                &[(keyword_index::key(&paths[0]), row(Some(5)))],
+            )
+            .unwrap();
+        // Written since: now a Favorite, as the library knows.
+        fs::write(&paths[0], b"another picture").unwrap();
+        let mut lib = Library::default();
+        lib.set_mark(&paths[0], Some(Mark::Favorite));
+        lib.ratings.set(&paths[0], Some(Mark::Favorite));
+        let read = |p: &Path| {
+            Ok(metadata::Found {
+                rating: (p == paths[0]).then_some(4),
+                ..Default::default()
+            })
+        };
+        let loader = FolderLoader::new(|| {});
+        let active = AtomicBool::new(true);
+        let updates = Mutex::new(vec![]);
+        let revisions = Revisions::default();
+        run_roots(
+            vec![(folder.clone(), false)],
+            Some(database.clone()),
+            false,
+            &|u| {
+                active.fetch_and(!matches!(u, Update::Complete(_)), Ordering::Relaxed);
+                updates.lock().unwrap().push(u);
+                true
+            },
+            &|| active.load(Ordering::Relaxed),
+            &revisions,
+            Arc::new(ChangeInbox::new(revisions.clone(), Arc::new(|| {}))),
+            read,
+        );
+        let open: model::Files = paths.to_vec().into();
+        let mut rows = 0;
+        for update in updates.into_inner().unwrap() {
+            if let Update::Keywords(entries) = update {
+                rows += entries.iter().filter(|e| e.path == paths[0]).count();
+                apply_keywords(&mut lib, &open, &loader, entries);
+                assert_eq!(lib.mark(&paths[0]), Some(Mark::Favorite));
+            }
+        }
+        assert_eq!(rows, 2, "the stored one, then the one read");
+    }
+    /// Another image in place of one, with its size and date (a copy of it
+    /// marked otherwise, moved there while the folder was not open).
+    #[cfg(unix)]
+    #[test]
+    fn an_image_in_place_of_another_of_the_same_size_and_date_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("photos");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("a.bmp");
+        fs::write(&path, b"one").unwrap();
+        let date = fs::metadata(&path).unwrap().modified().unwrap();
+        let database = dir.path().join("index.sqlite3");
+        let read = |p: &Path| Ok(BTreeSet::from([fs::read_to_string(p)?]));
+        assert_eq!(run_once(&folder, &database, read).1.read, 1);
+        assert_eq!(run_once(&folder, &database, read).1.read, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        let other = dir.path().join("a.bmp");
+        fs::write(&other, b"two").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(date)
+            .unwrap();
+        fs::rename(&other, &path).unwrap();
+        let (updates, progress) = run_once(&folder, &database, read);
+        assert_eq!(progress.read, 1);
+        for update in updates {
+            if let Update::Keywords(entries) = update {
+                assert!(entries.iter().all(|e| e.tags.contains("two")));
+            }
+        }
+        assert_eq!(run_once(&folder, &database, read).1.read, 0);
+    }
     #[test]
     fn keywords_indexed_by_the_folder_watcher_with_subfolders_are_reused() {
         let dir = tempfile::tempdir().unwrap();
@@ -2047,6 +2155,7 @@ mod tests {
         }
         let old = Keywords {
             rating: None,
+            current: true,
             path: paths[0].clone(),
             tags: BTreeSet::from(["old".into()]).into(),
             revision: 0,
@@ -2705,6 +2814,7 @@ mod tests {
         let mut lib = Library::default();
         let old = Keywords {
             rating: None,
+            current: true,
             path: path.clone(),
             tags: BTreeSet::from(["old".into()]).into(),
             revision: 0,
@@ -2732,6 +2842,7 @@ mod tests {
         assert!(lib.photos[&path].tags.contains("edited"));
         let fresh = Keywords {
             rating: None,
+            current: true,
             path: path.clone(),
             tags: BTreeSet::from(["external edit".into()]).into(),
             revision: 2,
@@ -2764,6 +2875,7 @@ mod tests {
             let (revision, generation) = loader.revisions.snapshot(&path);
             Keywords {
                 rating: None,
+                current: true,
                 path: path.clone(),
                 tags: Default::default(),
                 revision,

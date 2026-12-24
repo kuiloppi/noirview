@@ -273,6 +273,7 @@ mod tests {
         assert!(inbox.pixels.lock().unwrap().paths.is_empty());
         assert!(!revisions.accepts(&super::super::Keywords {
             rating: None,
+            current: true,
             path: photo,
             tags: Default::default(),
             revision: 0,
@@ -294,6 +295,7 @@ mod tests {
         let (revision, generation) = revisions.snapshot(&path);
         assert!(revisions.accepts(&super::super::Keywords {
             rating: None,
+            current: true,
             path,
             tags: Default::default(),
             revision,

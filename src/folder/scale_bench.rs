@@ -202,7 +202,7 @@ fn scale_bench_folder_open() {
         report(NAME, count, "warm_worker_peak_heap", mib(warm.peak), "MiB");
 
         {
-            let mut index = KeywordIndex::open(&database).unwrap();
+            let index = KeywordIndex::open(&database).unwrap();
             // The folder worker's step after a scan (C1: reconcile the listing;
             // before, pruning), with nothing changed.
             let scanned = model::scan(&tree, true).unwrap();
@@ -272,6 +272,7 @@ fn scale_bench_apply_keywords() {
                         .enumerate()
                         .map(|(offset, path)| Keywords {
                             rating: None,
+                            current: true,
                             path: path.clone(),
                             tags: bench::tags(chunk * BATCH + offset).into(),
                             revision: 0,

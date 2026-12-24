@@ -318,7 +318,7 @@ impl KeywordIndex {
     /// and drop the rows of files no longer listed; replaces `prune` for the
     /// folder worker. Returns (added, removed).
     pub fn reconcile(
-        &mut self,
+        &self,
         folder: &Path,
         recursive: bool,
         paths: &[std::path::PathBuf],

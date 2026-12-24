@@ -48,10 +48,94 @@ pub struct MoveReport {
     /// Moved back (Undo in the move history).
     pub undo: bool,
 }
+/// A move under way, kept at the destination: what is to be moved where, and
+/// after it a `Step` a line for what has become of the images (version 1 was
+/// written anew for every image, which made large moves slow).
 #[derive(Serialize, Deserialize)]
 struct Journal {
     version: u32,
     items: Vec<MoveItem>,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Step {
+    /// Which of the items.
+    at: usize,
+    /// Goes under this name instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<PathBuf>,
+    /// Moved, or left where it is (Skip).
+    done: bool,
+    /// Was not in its folder any more.
+    gone: bool,
+}
+struct JournalFile {
+    path: PathBuf,
+    file: fs::File,
+}
+impl JournalFile {
+    fn create(path: PathBuf, items: &[MoveItem]) -> Result<Self> {
+        let mut bytes = serde_json::to_vec(&Journal {
+            version: 2,
+            items: items.to_vec(),
+        })?;
+        bytes.push(b'\n');
+        crate::storage::atomic_write(&path, &bytes)?;
+        let file = fs::OpenOptions::new().append(true).open(&path)?;
+        Ok(Self { path, file })
+    }
+    /// `needed`: on the disk before the move goes on. (That an image has been
+    /// moved is seen from the files too.)
+    fn add(&mut self, step: Step, needed: bool) -> Result<()> {
+        use std::io::Write;
+        let mut line = serde_json::to_vec(&step)?;
+        line.push(b'\n');
+        self.file.write_all(&line)?;
+        if needed {
+            self.file.sync_data()?;
+        }
+        Ok(())
+    }
+    fn remove(self) -> Result<()> {
+        drop(self.file);
+        Ok(fs::remove_file(self.path)?)
+    }
+    /// The items as the last step left them.
+    fn read(path: &Path) -> Result<Vec<MoveItem>> {
+        let bytes = fs::read(path)?;
+        // The end of a file being written when the power went may be zeros.
+        let end = bytes.iter().rposition(|b| *b != 0).map_or(0, |n| n + 1);
+        let mut values =
+            serde_json::Deserializer::from_slice(&bytes[..end]).into_iter::<serde_json::Value>();
+        let first = values.next().context("The move journal is empty")??;
+        let mut journal: Journal = serde_json::from_value(first)?;
+        ensure!(
+            matches!(journal.version, 1 | 2),
+            "Unknown move journal version"
+        );
+        let mut gone = std::collections::BTreeSet::new();
+        for step in values {
+            let step: Step = match step {
+                Ok(step) => serde_json::from_value(step)?,
+                // The last one, not written to its end.
+                Err(e) if e.is_eof() => break,
+                Err(e) => return Err(e.into()),
+            };
+            let item = (journal.items.get_mut(step.at)).context("Unknown image in a journal")?;
+            if let Some(target) = step.target {
+                item.target = target;
+            }
+            item.done |= step.done;
+            if step.gone {
+                gone.insert(step.at);
+            }
+        }
+        let mut at = 0..;
+        journal
+            .items
+            .retain(|_| !gone.contains(&at.next().unwrap()));
+        Ok(journal.items)
+    }
 }
 #[cfg(test)]
 pub fn plan(files: &[PathBuf], dest: &Path) -> Result<Vec<MoveItem>> {
@@ -168,12 +252,17 @@ pub fn hash(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(hasher.finalize().to_vec())
 }
+/// An image being copied, before it has its name (`.tmp…`: not the folder's
+/// watcher's business).
+const COPYING: &str = ".tmp-noirview-move-";
 fn safe_copy(source: &Path, target: &Path, verify: bool) -> Result<()> {
     let before = fs::metadata(source)?;
     ensure!(before.is_file(), "Source is not a file");
     let parent = target.parent().context("Target has no parent")?;
     let mut input = fs::File::open(source)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(COPYING)
+        .tempfile_in(parent)?;
     let bytes = std::io::copy(&mut input, &mut tmp)?;
     ensure!(bytes == before.len(), "Source size changed during copy");
     crate::metadata::keep_dates(tmp.as_file(), &before);
@@ -281,20 +370,17 @@ pub fn move_batch_with(
                 "Name conflict: no files were moved. Choose Skip or Rename in the conflict dialog"
             );
         }
-        let journal = folder.join(format!(
-            ".noirview-move-{}.json",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
+        let mut journal = None;
         if verify {
-            crate::storage::atomic_write(
-                &journal,
-                &serde_json::to_vec(&Journal {
-                    version: 1,
-                    items: items.clone(),
-                })?,
-            )?;
+            let name = format!(
+                ".noirview-move-{}.json",
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            journal = Some(JournalFile::create(folder.join(name), &items)?);
         }
         let count = items.len();
+        // The items' places in the journal: images gone leave `items`.
+        let mut places: Vec<usize> = (0..count).collect();
         let mut idx = 0;
         while idx < items.len() {
             // Between two images: each is moved whole or not at all.
@@ -313,6 +399,15 @@ pub fn move_batch_with(
             {
                 report.missing += 1;
                 items.remove(idx);
+                let at = places.remove(idx);
+                if let Some(journal) = &mut journal {
+                    let step = Step {
+                        at,
+                        gone: true,
+                        ..Default::default()
+                    };
+                    journal.add(step, false)?;
+                }
                 continue;
             }
             if items[idx].target.exists() || crate::metadata::sidecar(&items[idx].target).exists() {
@@ -320,14 +415,13 @@ pub fn move_batch_with(
                     Conflict::Skip => {
                         report.skipped += 1;
                         items[idx].done = true;
-                        if verify {
-                            crate::storage::atomic_write(
-                                &journal,
-                                &serde_json::to_vec(&Journal {
-                                    version: 1,
-                                    items: items.clone(),
-                                })?,
-                            )?;
+                        if let Some(journal) = &mut journal {
+                            let step = Step {
+                                at: places[idx],
+                                done: true,
+                                ..Default::default()
+                            };
+                            journal.add(step, true)?;
                         }
                         idx += 1;
                         continue;
@@ -341,6 +435,14 @@ pub fn move_batch_with(
                         {
                             target = next_name(&target)?;
                         }
+                        if let Some(journal) = &mut journal {
+                            let step = Step {
+                                at: places[idx],
+                                target: Some(target.clone()),
+                                ..Default::default()
+                            };
+                            journal.add(step, true)?;
+                        }
                         items[idx].target = target;
                     }
                     Conflict::Cancel => {
@@ -350,15 +452,6 @@ pub fn move_batch_with(
                         );
                     }
                 }
-            }
-            if verify {
-                crate::storage::atomic_write(
-                    &journal,
-                    &serde_json::to_vec(&Journal {
-                        version: 1,
-                        items: items.clone(),
-                    })?,
-                )?;
             }
             let i = &items[idx];
             if let Err(e) = safe_copy(&i.source, &i.target, verify) {
@@ -389,7 +482,17 @@ pub fn move_batch_with(
             if let Some(copied) = &control.copied {
                 copied(&i.source, &i.target);
             }
-            if let Err(e) = fs::remove_file(&i.source) {
+            // Removed by another program since it was copied (its folder is
+            // there, so the drive is too): the copy is the image now.
+            let gone = |e: &std::io::Error| {
+                e.kind() == std::io::ErrorKind::NotFound
+                    && i.source.parent().is_some_and(Path::is_dir)
+            };
+            let removed = match fs::remove_file(&i.source) {
+                Err(e) if gone(&e) => Ok(()),
+                other => other,
+            };
+            if let Err(e) = removed {
                 if i.source.exists() {
                     // Not moved (open in another program): no second copy
                     // is left at the destination.
@@ -408,7 +511,7 @@ pub fn move_batch_with(
             }
             // Moved from here on, whatever happens to the keyword file.
             report.moved.push((i.source.clone(), i.target.clone()));
-            if has_side {
+            if has_side && source_side.exists() {
                 fs::remove_file(&source_side).with_context(|| {
                     format!(
                         "The image was moved, but its keyword file (.xmp) could not be removed from {}",
@@ -417,19 +520,18 @@ pub fn move_batch_with(
                 })?;
             }
             items[idx].done = true;
-            if verify {
-                crate::storage::atomic_write(
-                    &journal,
-                    &serde_json::to_vec(&Journal {
-                        version: 1,
-                        items: items.clone(),
-                    })?,
-                )?;
+            if let Some(journal) = &mut journal {
+                let step = Step {
+                    at: places[idx],
+                    done: true,
+                    ..Default::default()
+                };
+                journal.add(step, false)?;
             }
             idx += 1;
         }
-        if verify {
-            fs::remove_file(journal)?;
+        if let Some(journal) = journal {
+            journal.remove()?;
         }
         if report.stopped == 0 {
             control.done.store(base + count, Ordering::SeqCst);
@@ -485,6 +587,12 @@ pub fn recover(folder: &Path) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
                 errors.push(format!("{e:#}"));
             }
         }
+        // The copy that was not finished: nobody else copies here now.
+        for entry in fs::read_dir(folder)?.flatten() {
+            if (entry.file_name().to_str()).is_some_and(|n| n.starts_with(COPYING)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
         Ok(())
     };
     if let Err(e) = all() {
@@ -508,13 +616,17 @@ pub fn journals(folder: &Path) -> Result<Vec<PathBuf>> {
     found.sort();
     Ok(found)
 }
+/// Whether a move into `folder` was cut short: its journal is there, and
+/// nobody is moving images there now.
+pub fn interrupted(folder: &Path) -> bool {
+    journals(folder).is_ok_and(|found| !found.is_empty()) && folder_lock(folder).is_ok()
+}
 fn recover_journal(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
-    let journal: Journal = serde_json::from_slice(&fs::read(path)?)?;
-    ensure!(journal.version == 1, "Unknown move journal version");
+    let items = JournalFile::read(path)?;
     // In neither place any more: nothing to recover, and no reason to hold
     // back the others or to ask again at every start.
     let mut gone = vec![];
-    for i in &journal.items {
+    for i in &items {
         if i.done {
             // Moved before the interruption (one left out by Skip still has
             // its source).
@@ -810,6 +922,34 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_image_removed_elsewhere_right_after_it_was_copied_is_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let files: Vec<_> = ["a.jpg", "b.jpg"].map(|n| dir.path().join(n)).into();
+        for file in &files {
+            fs::write(file, file.file_name().unwrap().as_encoded_bytes()).unwrap();
+            fs::write(crate::metadata::sidecar(file), b"<x/>").unwrap();
+        }
+        let control = MoveControl {
+            copied: Some(Box::new(|from: &Path, _: &Path| {
+                if from.ends_with("a.jpg") {
+                    fs::remove_file(from).unwrap();
+                    fs::remove_file(crate::metadata::sidecar(from)).unwrap();
+                }
+            })),
+            ..Default::default()
+        };
+        let items = plan(&files, &dest).unwrap();
+        let report = move_batch_with(items.clone(), true, Conflict::Cancel, &control);
+        assert_eq!((report.error, report.moved.len()), (None, 2));
+        for (item, name) in items.iter().zip(["a.jpg", "b.jpg"]) {
+            assert_eq!(fs::read(&item.target).unwrap(), name.as_bytes());
+            assert!(!item.source.exists());
+        }
+        assert!(journals(&dest).unwrap().is_empty());
+    }
     #[test]
     fn an_image_gone_before_its_turn_does_not_stop_the_move() {
         for verify in [false, true] {
@@ -1172,6 +1312,62 @@ mod tests {
             names(plan_names(&files[..1], empty.path(), false, 3, true).unwrap()),
             ["001.png"]
         );
+    }
+    /// NoirView ended in the middle of a move: the journal, a line for each
+    /// image after the list, tells how far it was.
+    #[test]
+    fn a_move_cut_short_is_finished_from_its_journal() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, to) = (d.path().join("from"), d.path().join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let files: Vec<_> = names.map(|n| from.join(format!("{n}.jpg"))).into();
+        for file in &files {
+            fs::write(file, file.file_name().unwrap().as_encoded_bytes()).unwrap();
+        }
+        // The first goes under another name, the second is gone.
+        fs::write(to.join("a.jpg"), b"another").unwrap();
+        let items = plan_names(&files, &to, true, 1, false).unwrap();
+        fs::remove_file(&files[1]).unwrap();
+        let sizes = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (folder, seen) = (to.clone(), sizes.clone());
+        let control = MoveControl {
+            copied: Some(Box::new(move |from: &Path, _: &Path| {
+                let journal = journals(&folder).unwrap().remove(0);
+                seen.lock()
+                    .unwrap()
+                    .push(fs::metadata(journal).unwrap().len());
+                // Copied, not yet removed from where it was.
+                assert!(!from.ends_with("d.jpg"), "the power goes");
+            })),
+            ..Default::default()
+        };
+        let cut = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            move_batch_with(items, true, Conflict::Rename, &control)
+        }));
+        assert!(cut.is_err());
+        assert!(files[3].exists() && to.join("d.jpg").exists());
+        // Not the whole list again for each image.
+        let sizes = sizes.lock().unwrap().clone();
+        assert!(sizes[2] - sizes[1] < 80, "{sizes:?}");
+        // The line being written then, and what the file system made of it.
+        let journal = journals(&to).unwrap().remove(0);
+        let mut bytes = fs::read(&journal).unwrap();
+        bytes.extend(b"{\"at\":3,\"do\0\0\0\0");
+        fs::write(&journal, bytes).unwrap();
+        fs::write(to.join(format!("{COPYING}1")), b"half").unwrap();
+        let (moved, errors) = recover(&to);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(moved.len(), 5);
+        assert_eq!(moved[0].1, to.join("a (2).jpg"));
+        assert_eq!(fs::read_dir(&from).unwrap().count(), 0);
+        // Each image once, the other a.jpg, and no journal.
+        assert_eq!(fs::read_dir(&to).unwrap().count(), 6);
+        for (source, target) in &moved {
+            let name = source.file_name().unwrap().as_encoded_bytes();
+            assert_eq!(fs::read(target).unwrap(), name);
+        }
     }
     #[test]
     fn recovery_tells_of_images_moved_before_the_interruption() {

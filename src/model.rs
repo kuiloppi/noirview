@@ -1946,7 +1946,7 @@ pub const PROFILE_EXCLUDED: &[&str] = &[
 
 /// Equal settings values, numbers by value at f32 precision (60 and 60.0
 /// alike; a saved and read back 0.92 is not exactly the f32 0.92).
-fn same_value(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+pub(crate) fn same_value(a: &serde_json::Value, b: &serde_json::Value) -> bool {
     use serde_json::Value;
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
