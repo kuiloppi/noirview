@@ -2192,6 +2192,69 @@ mod tests {
         assert_eq!(fresh, Some(["new"].into_iter().collect()));
     }
     #[test]
+    fn a_new_image_in_a_subfolder_is_listed() {
+        // Wine tells nothing of what happens in a subfolder that was there
+        // before the watching began.
+        if std::env::var_os("WINEPREFIX").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("a").join("b");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("1.png"), b"one").unwrap();
+        let mut loader = FolderLoader::new(|| {});
+        loader.start_reader(
+            dir.path().into(),
+            true,
+            None,
+            false,
+            |_| Ok(BTreeSet::new()),
+        );
+        while !matches!(
+            next_update(&loader, Duration::from_secs(8)),
+            Update::Complete(_)
+        ) {}
+        let new = sub.join("2.png");
+        fs::write(&new, b"two").unwrap();
+        loop {
+            if let Update::Files(list) = next_update(&loader, Duration::from_secs(8)) {
+                if list.files.contains(&new) {
+                    break;
+                }
+            }
+        }
+    }
+    #[test]
+    fn leaving_a_folder_that_is_changing_stops_nothing() {
+        // On Windows, the watching library (notify 8.2.1) could read on with
+        // the number of a folder it had closed: a thread that had got the
+        // same number for a folder of its own then waited for ever.
+        for round in 0..60 {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("sub")).unwrap();
+            fs::write(dir.path().join("1.png"), b"one").unwrap();
+            let mut loader = FolderLoader::new(|| {});
+            loader.start_reader(
+                dir.path().into(),
+                true,
+                None,
+                false,
+                |_| Ok(BTreeSet::new()),
+            );
+            while !matches!(
+                next_update(&loader, Duration::from_secs(8)),
+                Update::Complete(_)
+            ) {}
+            fs::write(dir.path().join(format!("new{round}.png")), b"new").unwrap();
+            if round % 2 == 0 {
+                fs::remove_file(dir.path().join("1.png")).unwrap();
+            }
+            drop(loader);
+            // (Whether all of it goes at once is not the matter here.)
+            let _ = dir.close();
+        }
+    }
+    #[test]
     fn overflow_reconciles_files_and_keywords_after_a_blocked_initial_read() {
         let dir = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();

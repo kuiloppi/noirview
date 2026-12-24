@@ -12,7 +12,9 @@ chrono = { version = "0.4", features = ["serde"] }
 crc32fast = "1"
 fs2 = "0.4"
 crossbeam-channel = "0.5"
-notify = "8.2"
+# 8.2.1 could freeze a thread on Windows when a folder changed just as its
+# watching ended.
+notify = "8.2.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 directories = "6"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "wgpu", "glow", "x11", "wayland", "persistence"] }

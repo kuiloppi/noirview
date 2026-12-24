@@ -60,6 +60,9 @@ struct World {
     seen: std::collections::BTreeMap<PathBuf, String>,
     /// Its own files are broken each time it is closed.
     damage: bool,
+    /// The stored thumbnails were among them: one can have wrong colours
+    /// since (it opens, and nothing tells).
+    spoiled: bool,
     /// The window is asked to close in the next frame.
     close: bool,
     /// The notices shown.
@@ -222,6 +225,7 @@ impl World {
             pictures: vec![],
             close: false,
             damage: false,
+            spoiled: false,
             settings,
         };
         for i in 0..40 {
@@ -262,6 +266,7 @@ impl World {
         }
         std::fs::write(path, data).unwrap();
         self.note(format!("damaged {name:?}"));
+        self.spoiled |= name.to_string_lossy().contains("thumbnails");
         let kind: String = (name.to_string_lossy().chars())
             .filter(|c| !c.is_ascii_digit())
             .collect();
@@ -1149,8 +1154,14 @@ impl World {
                 .filter_map(|(_, texture)| self.pixels.get(texture))
                 .collect();
             let wanted = colour(id);
-            let right = |pixel: &&&[u8; 3]| (0..3).all(|i| pixel[i].abs_diff(wanted[i]) <= 6);
-            if !there.iter().any(|p| right(&p)) {
+            let alike = |pixel: &[u8; 3], colour: image::Rgb<u8>| {
+                (0..3).all(|i| pixel[i].abs_diff(colour[i]) <= 6)
+            };
+            if !there.iter().any(|p| alike(p, wanted)) {
+                let other = |p: &&[u8; 3]| (0..200).any(|i| alike(p, colour(i)));
+                if self.spoiled && !there.is_empty() && !there.iter().any(other) {
+                    continue;
+                }
                 let v = &self.v;
                 let key = v.images.key(path.clone(), v.grid);
                 let kept = (v.grid_ghosts.as_ref())

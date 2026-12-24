@@ -5750,6 +5750,7 @@ impl Viewer {
                 }
                 Event::Tagged(results, change, ended) => {
                     self.tag_job_done(results.len());
+                    let mut words = false;
                     for (p, r) in results {
                         self.release_tag_path(&p, change);
                         match r {
@@ -5767,7 +5768,7 @@ impl Viewer {
                                     let mark = found.rating.and_then(Mark::from_rating);
                                     self.lib.ratings.set(&p, mark);
                                 }
-                                self.lib.photos.set_keywords(p, found.tags.into());
+                                words |= self.lib.photos.set_keywords(p, found.tags.into());
                             }
                             Err(e) => {
                                 if e.replaced {
@@ -5783,6 +5784,11 @@ impl Viewer {
                         }
                     }
                     self.changed();
+                    // Another program had changed the keywords of an image a
+                    // mark went into (reading it again later tells nothing new).
+                    if words && change.is_mark() && self.filter.active() {
+                        self.refresh_index_filter();
+                    }
                     let Some(removed) = ended else {
                         continue;
                     };
@@ -22235,6 +22241,34 @@ mod tests {
             })
             .collect();
         (dir, paths)
+    }
+    #[test]
+    fn keywords_a_mark_found_changed_in_the_image_reach_the_filter() {
+        // Another program took the word off the image; the mark's save was
+        // the first to read it. Reading it again later tells nothing new,
+        // so the filtered view would have kept the image.
+        let ctx = egui::Context::default();
+        let (_dir, images) = tagged_images(3);
+        let mut v = viewer(&ctx);
+        v.files = images.clone().into();
+        for p in &images {
+            v.lib.photos.entry(p.clone()).or_default().tags = ["sea"].into_iter().collect();
+        }
+        v.filter.tags = BTreeSet::from(["sea".to_string()]);
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.visible.len(), 3);
+        let mark = TagChange::Mark(Some(Mark::Favorite));
+        let written = Written::new(BTreeSet::new(), Wrote::Image);
+        v.tx.send(Event::Tagged(
+            vec![(images[1].clone(), Ok(written))],
+            mark,
+            None,
+        ))
+        .unwrap();
+        v.poll(&ctx);
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.visible.all(), [images[0].clone(), images[2].clone()]);
     }
     #[test]
     fn paused_keyword_saves_are_kept_on_disk_and_go_on_at_the_next_start() {
