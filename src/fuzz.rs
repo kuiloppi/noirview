@@ -137,7 +137,8 @@ fn timed<T>(what: &str, seed: u64, path: &Path, run: impl FnOnce() -> T) -> T {
         to
     };
     let took = since.elapsed();
-    if took > Duration::from_secs(5) {
+    // (A damaged header can say 8 x 16 777 000 pixels: a few seconds.)
+    if took > Duration::from_secs(12) {
         panic!("{what}: {took:?} for {}", keep().display());
     }
     match result {

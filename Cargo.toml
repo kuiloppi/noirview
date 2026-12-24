@@ -1,6 +1,6 @@
 [package]
 name = "noirview"
-version = "0.1.175"
+version = "0.1.176"
 edition = "2021"
 rust-version = "1.89"
 description = "A quiet, GPU-rendered image viewer for Windows"
@@ -15,7 +15,7 @@ crossbeam-channel = "0.5"
 # 8.2.1 could freeze a thread on Windows when a folder changed just as its
 # watching ended.
 notify = "8.2.2"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 directories = "6"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "wgpu", "glow", "x11", "wayland", "persistence"] }
 # "glow": OpenGL as an alternative renderer (Settings → Display → Graphics
@@ -31,7 +31,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
-trash = "5"
+# 5.3 deleted an image for good, and said nothing, where Windows has no Recycle
+# Bin (network drives).
+trash = "5.4.2"
 walkdir = "2"
 xmltree = "0.11"
 quick-xml = "0.41"

@@ -741,8 +741,21 @@ fn with_sidecars(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 fn recycle_one(p: &Path, done: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
     let p = p.to_path_buf();
+    let there = p.exists();
     match trash::delete_all(with_sidecars(std::slice::from_ref(&p))) {
         Ok(_) => done.push(p),
+        // The image went, its keyword file did not.
+        Err(e) if there && !p.exists() => {
+            let side = crate::metadata::sidecar(&p);
+            if side.exists() {
+                errors.push(format!(
+                    "{}: not moved to the Recycle Bin: {}",
+                    side.display(),
+                    bin_reason(&e, &side)
+                ));
+            }
+            done.push(p);
+        }
         Err(_) if !p.exists() => errors.push(format!(
             "The image is no longer in its folder: {}",
             p.display()
@@ -1257,6 +1270,39 @@ mod tests {
             restore_from_bins(std::slice::from_ref(&bin), std::slice::from_ref(&a), 990);
         assert!(done.is_empty() && rest == [a.clone()]);
         assert_eq!(fs::read(&a).unwrap(), b"new");
+    }
+    /// A network drive has no Recycle Bin: the image must stay, not be
+    /// deleted for good. (This computer's own drive over the network, where
+    /// that is allowed.)
+    #[cfg(windows)]
+    #[test]
+    fn an_image_on_a_network_drive_is_not_deleted_for_good() {
+        let d = tempfile::tempdir().unwrap();
+        let local = d.path().join("a.jpg");
+        fs::write(&local, b"image").unwrap();
+        let text = crate::model::plain_path(&local)
+            .to_string_lossy()
+            .into_owned();
+        let Some((drive, rest)) = text.split_once(":\\") else {
+            panic!("{text}")
+        };
+        let shared = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+        if !shared.exists() {
+            println!("skipped: {} cannot be reached", shared.display());
+            return;
+        }
+        let two = shared.with_file_name("b.jpg");
+        fs::write(&two, b"another").unwrap();
+        for some in [vec![shared.clone()], vec![shared.clone(), two.clone()]] {
+            let (done, errors) = recycle(&some);
+            println!("{errors:?}");
+            assert_eq!((done.len(), errors.len()), (0, some.len()), "{errors:?}");
+            assert!(errors
+                .iter()
+                .all(|e| e.contains("not moved to the Recycle Bin")));
+        }
+        assert_eq!(fs::read(&local).unwrap(), b"image");
+        assert_eq!(fs::read(&two).unwrap(), b"another");
     }
     #[test]
     fn a_recycle_bin_error_is_told_in_words() {
