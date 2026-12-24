@@ -894,7 +894,7 @@ impl ViewTimer {
 /// The notice after a graphics choice did not start last time.
 fn backend_failed_notice(failed: &str) -> String {
     if failed.contains("OpenGL") {
-        format!("{failed} did not start; NoirView now uses Vulkan / DirectX 12. Choose OpenGL in Settings > Display to try it again.")
+        format!("{failed} did not start; NoirView now uses Vulkan / DirectX 12. Choose OpenGL in Settings > Performance > Display to try it again.")
     } else {
         format!(
             "The graphics backend \"{failed}\" did not start; NoirView uses the automatic choice."
@@ -16853,7 +16853,7 @@ impl Viewer {
                             h.note(ui, format!("Last opened image: {summary}"));
                         }
                         if !s.jpeg_preview {
-                            h.note(ui, RichText::new("First views are not shown: Settings > Display > \"Show a quick preview while the image loads\" is off.").color(RED));
+                            h.note(ui, RichText::new("First views are not shown: Settings > Image view > \"Show a quick preview while the image loads\" is off.").color(RED));
                         }
                     }
                     if proxies.entries > 0 {
@@ -26057,6 +26057,23 @@ mod tests {
         assert_eq!(marks_chosen(favorite, elite), elite);
         assert_eq!(marks_chosen(elite, favorite), favorite);
         assert_eq!(marks_chosen(elite, (false, true)), favorite);
+    }
+    #[test]
+    fn texts_name_settings_pages_that_exist() {
+        let sources = [
+            include_str!("app.rs"),
+            include_str!("imaging.rs"),
+            include_str!("animation.rs"),
+        ];
+        // (Not written whole here: this file is read too.)
+        let start = ["Settings", "> "].join(" ");
+        let mut found = 0;
+        for text in sources.iter().flat_map(|s| s.split(&start).skip(1)) {
+            let named = SETTINGS_PAGES.iter().any(|page| text.starts_with(page));
+            assert!(named, "{}", text.lines().next().unwrap());
+            found += 1;
+        }
+        assert!(found > 10, "{found}");
     }
     #[test]
     fn the_buttons_of_settings_are_in_view_in_the_smallest_window() {

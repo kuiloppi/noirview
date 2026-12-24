@@ -21,7 +21,28 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --locked
+        shell: pwsh
+        run: |
+          cargo test --locked --no-run
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          # Stuck tests are ended, after telling where each thread is.
+          function Watched([string]$what, [int]$minutes) {
+            $run = Start-Process cargo -ArgumentList $what -NoNewWindow -PassThru
+            $null = $run.Handle
+            if ($run.WaitForExit($minutes * 60000)) { return $run.ExitCode }
+            $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+            foreach ($stuck in Get-Process noirview*) {
+              if (Test-Path $cdb) { & $cdb -p $stuck.Id -lines -c "~*kn 80;qd" | Out-Host }
+              Stop-Process -Id $stuck.Id -Force
+            }
+            return 124
+          }
+          if ((Watched "test --locked" 10) -ne 0) { throw "tests failed or got stuck" }
+          # The window's tests again and again: one got stuck once.
+          for ($i = 1; $i -le 30; $i++) {
+            $code = Watched "test --locked --bin noirview -q -- app::tests" 3
+            if ($code -ne 0) { throw "round ${i}: $code" }
+          }
       - name: USN service install, probe and removal
         shell: pwsh
         run: |

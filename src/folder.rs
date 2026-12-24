@@ -626,7 +626,18 @@ fn run_roots<F: Into<metadata::Found>>(
             if shown.is_some() {
                 send(Update::Files(FileSnapshot::new(&model::Files::default())));
             }
-            send(Update::Error(format!("{e:#}")));
+            let missing = |path: &Path| {
+                std::fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            };
+            send(Update::Error(if missing(&folder) {
+                format!(
+                    "This image or folder was not found:\n{}\n\nIt has been moved, renamed or deleted, or its drive is not connected.",
+                    folder.display()
+                )
+            } else {
+                format!("{e:#}")
+            }));
             return;
         }
     };
@@ -1344,6 +1355,26 @@ mod tests {
         assert!(retries.again(&young, false));
         retries.done(&young);
         assert!(!retries.tried.contains_key(&young));
+    }
+    #[test]
+    fn a_folder_that_is_not_there_is_told_of_in_plain_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let mut loader = FolderLoader::new(|| {});
+        loader.start(gone.clone(), true, None, false);
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        let told = loop {
+            match loader.try_recv() {
+                Ok(Update::Error(told)) => break told,
+                Ok(_) => {}
+                Err(_) => {
+                    assert!(std::time::Instant::now() < end, "nothing told");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        let expected = format!("This image or folder was not found:\n{}\n", gone.display());
+        assert!(told.starts_with(&expected), "{told}");
     }
     #[test]
     fn skipped_entries_are_reported_once_and_again_only_when_their_number_changes() {

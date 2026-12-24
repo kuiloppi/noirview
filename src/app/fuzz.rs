@@ -46,6 +46,8 @@ struct World {
     made: std::collections::BTreeMap<u32, bool>,
     /// The next one is written little by little.
     slowly: bool,
+    /// Every second seed: names hard to handle.
+    odd_names: bool,
     /// Those made in the place of another.
     replacing: BTreeSet<u32>,
     /// A backup was restored: its marks go by the place, also to an image
@@ -72,6 +74,26 @@ struct World {
     pixels: std::collections::HashMap<egui::TextureId, [u8; 3]>,
     pictures: Vec<(Rect, egui::TextureId)>,
     settings: bool,
+}
+/// Names that are hard for one part of the program or another.
+fn odd_name(id: u32, ext: &str) -> String {
+    let i = format!("i{id:04}");
+    match id % 14 {
+        0 => format!("{i} #1 100%25.{ext}"),
+        1 => format!("{i} \u{e4}\u{f6} e\u{301}.{ext}"),
+        2 => format!("{i} \u{1f600}\u{200d}\u{65e5}\u{672c}.{ext}"),
+        3 => format!("{i}{}.{ext}", "x".repeat(230)),
+        4 => format!("{i}.{}", ext.to_uppercase()),
+        5 => format!("{i}.jpg.{ext}"),
+        6 => format!("{i}..{ext}"),
+        7 => format!(".{i}.{ext}"),
+        8 => format!("{i} 'a' & b;$(c) [d]{{e}}.{ext}"),
+        9 => format!("{i} \u{5e9}\u{5dc}\u{5d5}\u{5dd}.{ext}"),
+        10 => format!("{i} .{ext}"),
+        11 => format!("{i} (2).{ext}"),
+        12 => format!(".tmp{i}.{ext}"),
+        _ => format!("{i}.{ext}"),
+    }
 }
 fn colour(id: u32) -> image::Rgb<u8> {
     let [_, r, g, b] = (id * 2654435 % (1 << 24)).to_be_bytes();
@@ -171,6 +193,7 @@ impl World {
             log: Default::default(),
             made: Default::default(),
             slowly: false,
+            odd_names: !seed.is_multiple_of(2),
             replacing: Default::default(),
             restored: false,
             either: Default::default(),
@@ -358,11 +381,16 @@ impl World {
     fn make(&mut self, folder: &str) {
         let id = self.made.len() as u32 + 1;
         let ext = ["png", "webp", "bmp", "jpg", "jpeg"][id as usize % 5];
-        let path = self.dir.path().join(folder).join(format!("i{id:04}.{ext}"));
+        let name = match self.odd_names {
+            true => odd_name(id, ext),
+            false => format!("i{id:04}.{ext}"),
+        };
+        let path = self.dir.path().join(folder).join(name);
         self.make_at(id, &path);
     }
     fn make_at(&mut self, id: u32, path: &Path) {
-        let ext = path.extension().unwrap().to_str().unwrap().to_owned();
+        let ext = path.extension().unwrap().to_str().unwrap();
+        let ext = ext.to_ascii_lowercase();
         let side = 40 + id % 30;
         // Written whole, as a copy ends.
         let part = self.dir.path().join(format!("part.{ext}"));
@@ -568,7 +596,7 @@ impl World {
                 }
             } else if [".png", ".webp", ".bmp", ".jpg", ".jpeg"]
                 .iter()
-                .any(|e| path.to_string_lossy().contains(e))
+                .any(|e| path.to_string_lossy().to_ascii_lowercase().contains(e))
                 && !path.to_string_lossy().contains(".xmp")
                 && !path.starts_with(self.dir.path().join("home/Trash/info"))
             {
@@ -1164,10 +1192,12 @@ impl World {
             }
         }
         // An image is marked at its own place only, not where it once was:
-        // that mark would come back later.
+        // that mark would come back later. (Put right once the library can
+        // be saved: a damaged one waits for its restoring.)
         let mut at = std::collections::BTreeMap::<&String, &PathBuf>::new();
         for (path, meta) in v.lib.photos.iter() {
-            let Some(id) = meta.identity.as_ref().filter(|_| meta.favorite) else {
+            let Some(id) = (meta.identity.as_ref()).filter(|_| meta.favorite && v.persist_allowed)
+            else {
                 continue;
             };
             if let Some(other) = at.insert(id, path) {
