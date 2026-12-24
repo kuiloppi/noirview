@@ -364,6 +364,7 @@ const SETTINGS_RESET: [&[&str]; 12] = [
         "backup_hour",
         "backup_minute",
         "backup_keep",
+        "restore_keeps_marks",
     ],
     &[
         "shortcuts",
@@ -3741,6 +3742,7 @@ pub struct Viewer {
 impl Viewer {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         set_app_style(&cc.egui_ctx);
+        crate::fonts::install(&cc.egui_ctx);
         let startup = Startup::new({
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
@@ -4316,6 +4318,16 @@ impl Viewer {
     }
     fn open(&mut self, path: PathBuf) {
         self.open_indexed(path, false);
+    }
+    /// An image dropped on the window is shown itself, as one opened from
+    /// Explorer; a folder opens in the view in use.
+    fn open_dropped(&mut self, path: PathBuf) {
+        let image = crate::model::supported(&path) && path.is_file();
+        // (The Move grid closes when anything opens.)
+        if self.grid && self.move_grid.is_none() && !self.busy && image {
+            self.toggle_grid();
+        }
+        self.open(path);
     }
     fn open_indexed(&mut self, path: PathBuf, force: bool) {
         self.open_request(path, force, None);
@@ -17611,6 +17623,12 @@ impl Viewer {
                         "Backups to keep per location",
                     );
                     h.note(ui, "Missed schedules run at the next launch. Restore makes a safety copy of the current state first.");
+                    h.check(
+                        ui,
+                        &mut s.restore_keeps_marks,
+                        "Restoring a backup keeps the marks made after it",
+                    );
+                    h.note(ui, "Off: Favorite and Elite go back to exactly what they were in the backup. On: images marked after the backup keep their marks, and marks taken off after it come back. The same choice is in the window that restores a backup.");
                     h.note(ui, "Backups contain settings, tags, favorites and view state, not the image or music files.");
                 }
             }
@@ -18250,7 +18268,13 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Restore(path)=>{ui.heading("Restore this backup?");
 ui.label(path_label(ui,"",&path,true,&self.lib.settings.path_tail_other,None));
 ui.label("Current settings and library will be replaced after a safety copy is saved.");
-ui.label("Favorite and Elite go back to what they were in the backup: marks made after it are taken off. When they are kept in the images too, they change there as well. Nothing else in the image files changes.");
+// (Nothing to keep from a library that cannot be read.)
+let keep=self.persist_allowed && {let mut keep=self.lib.settings.restore_keeps_marks;
+self.hover.check(ui,&mut keep,"Keep the Favorite and Elite marks made after the backup");
+if keep!=self.lib.settings.restore_keeps_marks {self.lib.settings.restore_keeps_marks=keep;self.changed();}
+keep};
+ui.label(if keep {"Images marked after the backup keep their marks, and marks taken off after it come back."} else {"Favorite and Elite go back to what they were in the backup: marks made after it are taken off."});
+ui.label("When the marks are kept in the images too, they change there as well. Nothing else in the image files changes.");
 ui.horizontal(|ui|{if self.hover.button(ui,"Restore",false,!self.busy && !self.backup_busy,true){self.restore_backup(path);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Recover(folders,found)=>{ui.heading("Recover interrupted moves?");
@@ -20389,7 +20413,7 @@ impl eframe::App for Viewer {
         self.keyboard(ctx);
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
         if let Some(p) = dropped {
-            self.open(p);
+            self.open_dropped(p);
         }
         self.music.configure(
             &self.lib.settings.music,
@@ -24748,9 +24772,10 @@ mod tests {
             (1.5, false),
             (3.0, false),
             (3.38, true),
+            // (Windows' own limit is 0.5 s, and longer when set so.)
             (5.0, true),
-            (5.5, true),
-            (5.65, false),
+            (11.0, true),
+            (11.15, false),
         ];
         for (time, fullscreen) in clicks {
             for (pressed, time) in [(true, time - 0.05), (false, time)] {
@@ -24773,7 +24798,7 @@ mod tests {
         };
         frame(
             &mut v,
-            9.,
+            20.,
             vec![pair(true), pair(false), pair(true), pair(false)],
         );
         assert!(v.fullscreen);
@@ -27338,6 +27363,42 @@ mod tests {
                 &ctx,
             );
             assert_eq!(v.grid, grid);
+        }
+    }
+    /// An image dropped on the grid is shown itself; a folder (or another
+    /// kind of file) opens in the grid.
+    #[test]
+    fn an_image_dropped_on_the_grid_is_shown_itself() {
+        let ctx = egui::Context::default();
+        let (dir, images) = tagged_images(3);
+        let images: Vec<PathBuf> = images.iter().map(|p| crate::model::real_path(p)).collect();
+        let folder = crate::model::real_path(dir.path());
+        let note = folder.join("note.txt");
+        std::fs::write(&note, b"x").unwrap();
+        for (path, grid) in [
+            (images[1].clone(), false),
+            (folder.clone(), true),
+            (note, true),
+        ] {
+            let mut v = viewer(&ctx);
+            v.open(folder.clone());
+            settle(&mut v, &ctx);
+            v.toggle_grid();
+            // The larger image in the grid.
+            v.grid_viewer = Some(images[2].clone());
+            v.tag_mode = true;
+            v.open_dropped(path.clone());
+            settle(&mut v, &ctx);
+            assert_eq!(v.grid, grid, "{path:?}");
+            assert_eq!(v.lib.last_grid, grid);
+            if !grid {
+                assert_eq!(v.current, Some(path));
+                assert!(v.grid_viewer.is_none() && !v.tag_mode);
+                // The next one goes on in the single view.
+                v.open_dropped(images[0].clone());
+                settle(&mut v, &ctx);
+                assert!(!v.grid && v.current.as_ref() == Some(&images[0]));
+            }
         }
     }
     /// A removal cut off by a close goes on as one; a queue written by an

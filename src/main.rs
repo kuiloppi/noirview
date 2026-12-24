@@ -15,6 +15,7 @@ mod dialog_place;
 mod disk;
 mod failures;
 mod folder;
+mod fonts;
 #[cfg(test)]
 mod fuzz;
 mod gesture;

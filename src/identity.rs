@@ -230,6 +230,38 @@ impl Library {
             self.photos.insert(to, meta);
         }
     }
+    /// A library from a backup keeps the marks made after it: those that the
+    /// library in use (`now`) has. Marks taken off since come back.
+    pub fn keep_newer_marks(&mut self, now: &Library) {
+        let marked = |m: &PhotoMeta| m.favorite || m.elite;
+        // Images that the backup has under another name (renamed since by
+        // another program): the mark is where the image is now.
+        let places: BTreeMap<String, PathBuf> = (self.photos.iter())
+            .filter_map(|(path, meta)| Some((meta.identity.clone()?, path.clone())))
+            .collect();
+        for (path, meta) in now.photos.iter().filter(|(_, m)| marked(m)) {
+            let place = meta.identity.as_ref().and_then(|id| places.get(id));
+            if let Some(place) = place.filter(|place| *place != path) {
+                self.photos.remove(place);
+            }
+        }
+        for (path, meta) in now.photos.iter().filter(|(_, m)| marked(m)) {
+            self.photos.remove(path);
+            let mut meta = meta.clone();
+            meta.tags = Default::default();
+            self.photos.insert(path.clone(), meta);
+        }
+        self.sync_marks(None);
+        // As they are tied to their files now, and those kept aside.
+        for (id, record) in now.tracked_marks.iter() {
+            let meta = self.photos.get(&record.path).filter(|m| marked(m));
+            if meta.is_none_or(|m| m.identity.as_ref() == Some(id)) {
+                self.tracked_marks.set(id.clone(), Some(record.clone()));
+            }
+        }
+        self.photos.clear_changes();
+        self.tracked_marks.clear_changes();
+    }
     /// The marks kept for files that `paths` no longer hold: another file is
     /// there now, without marks of its own.
     pub fn marks_aside<'a>(&self, paths: impl Iterator<Item = &'a PathBuf>) -> Vec<Aside> {

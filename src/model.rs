@@ -1008,6 +1008,8 @@ pub struct Settings {
     pub backup_schedule: bool,
     pub backup_exit: bool,
     pub backup_keep: usize,
+    /// Restoring a backup keeps the marks made after it.
+    pub restore_keeps_marks: bool,
     pub shortcuts: BTreeMap<String, String>,
 }
 impl Default for Settings {
@@ -1348,6 +1350,7 @@ impl Default for Settings {
             backup_schedule: false,
             backup_exit: false,
             backup_keep: 14,
+            restore_keeps_marks: false,
             shortcuts: [
                 ("next", "ArrowRight"),
                 ("previous", "ArrowLeft"),
@@ -1936,6 +1939,7 @@ pub const PROFILE_EXCLUDED: &[&str] = &[
     "backup_schedule",
     "backup_exit",
     "backup_keep",
+    "restore_keeps_marks",
     "graphics_backend",
     "low_latency_display",
     "remember_window",

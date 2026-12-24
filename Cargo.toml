@@ -1,6 +1,6 @@
 [package]
 name = "noirview"
-version = "0.1.177"
+version = "0.1.178"
 edition = "2021"
 rust-version = "1.89"
 description = "A quiet, GPU-rendered image viewer for Windows"
@@ -44,6 +44,10 @@ fast_image_resize = "6.1.0"
 flate2 = "1"
 # Embedded colour profiles (ICC) to sRGB (`src/colour.rs`).
 qcms = "0.3"
+# The fonts of Windows for characters the program's own do not have
+# (`src/fonts.rs`); the same libraries egui and its window use.
+ab_glyph = "0.2"
+memmap2 = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["directml"] }

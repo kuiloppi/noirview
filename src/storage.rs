@@ -249,7 +249,12 @@ impl Store {
         Ok(library)
     }
     pub fn restore(&self, path: &Path, current: &Library) -> Result<Library> {
-        let library = self.read_backup(path)?;
+        let mut library = self.read_backup(path)?;
+        // How backups are restored is chosen now, not by the backup.
+        library.settings.restore_keeps_marks = current.settings.restore_keeps_marks;
+        if library.settings.restore_keeps_marks {
+            library.keep_newer_marks(current);
+        }
         // A verified safety copy is written before changing any active state.
         let safety = self.path.with_file_name(format!(
             "before-restore-{}.json",
@@ -387,6 +392,8 @@ pub fn due_slot(lib: &Library, now: chrono::DateTime<Local>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ratings::Mark;
+    use std::collections::BTreeMap;
     #[test]
     fn palette_provenance_and_legacy_mixed_tags_survive_backup_restore() {
         let dir = tempfile::tempdir().unwrap();
@@ -579,6 +586,117 @@ mod tests {
         let saved = store.load().unwrap();
         assert!(saved.photos[&at("end")].elite && !saved.photos[&at("moved")].elite);
         assert_eq!(saved.photos.values().filter(|m| m.favorite).count(), 5);
+    }
+    /// Settings → Backup: marks made after the backup stay, those taken off
+    /// after it come back.
+    #[test]
+    fn a_restored_backup_can_keep_the_marks_made_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        let store = Store {
+            path: data.join("library.json"),
+            exe_dir: dir.path().to_path_buf(),
+        };
+        let at = |name: &str| dir.path().join(name);
+        let mark = |lib: &mut Library, name: &str, id: &str, mark| {
+            lib.set_mark(&at(name), mark);
+            lib.photos.entry(at(name)).or_default().identity = Some(id.into());
+        };
+        let (favorite, elite) = (Some(Mark::Favorite), Some(Mark::Elite));
+        let mut lib = Library {
+            schema: 1,
+            ..Default::default()
+        };
+        lib.settings.prefetch_ahead = 17;
+        mark(&mut lib, "same", "1", favorite);
+        mark(&mut lib, "raised", "2", favorite);
+        mark(&mut lib, "taken off", "3", elite);
+        mark(&mut lib, "renamed", "4", favorite);
+        mark(&mut lib, "written again", "5", favorite);
+        mark(&mut lib, "moved", "6", elite);
+        lib.sync_marks(None);
+        let backup = store.backup(&lib).unwrap();
+        // What has happened since.
+        lib.settings.prefetch_ahead = 3;
+        mark(&mut lib, "raised", "2", elite);
+        mark(&mut lib, "taken off", "3", None);
+        lib.photos.remove(&at("renamed"));
+        lib.sync_marks(None);
+        mark(&mut lib, "new name", "4", favorite);
+        lib.photos.remove(&at("written again"));
+        lib.sync_marks(None);
+        mark(&mut lib, "written again", "7", favorite);
+        // Another image with the old name of the renamed one.
+        mark(&mut lib, "renamed", "8", elite);
+        lib.photos.remove(&at("moved"));
+        mark(&mut lib, "moved to", "9", favorite);
+        let record = crate::move_history::Record {
+            at: chrono::Utc::now().timestamp() + 5,
+            items: vec![(at("moved"), at("moved to"))],
+        };
+        crate::move_history::add(&data, record, 100).unwrap();
+        mark(&mut lib, "new", "10", favorite);
+        lib.sync_marks(None);
+        // Replaced by another file: its mark is kept aside.
+        let aside = crate::identity::MarkRecord {
+            path: at("replaced"),
+            favorite: true,
+            elite: false,
+            by_path: false,
+        };
+        lib.tracked_marks.set("11".into(), Some(aside.clone()));
+        store.save(&lib).unwrap();
+        let marks = |lib: &Library| {
+            let marks = lib.photos.iter().filter_map(|(path, meta)| {
+                let name = path.file_name()?.to_str()?.to_string();
+                Some((name, Mark::of(meta)?, meta.identity.clone()?))
+            });
+            marks.collect::<Vec<_>>()
+        };
+        let row = |name: &str, mark: Option<Mark>, id: &str| {
+            (name.to_string(), mark.unwrap(), id.to_string())
+        };
+        // Off: as in the backup (the moved image is seen when it is opened).
+        let restored = store.restore(&backup, &lib).unwrap();
+        let old = [
+            row("raised", favorite, "2"),
+            row("renamed", favorite, "4"),
+            row("same", favorite, "1"),
+            row("taken off", elite, "3"),
+            row("written again", favorite, "5"),
+        ];
+        assert_eq!(marks(&restored), old);
+        assert_eq!(restored.mark(&at("moved to")), elite);
+        assert!(!restored.settings.restore_keeps_marks);
+
+        lib.settings.restore_keeps_marks = true;
+        let restored = store.restore(&backup, &lib).unwrap();
+        let kept = [
+            row("moved to", favorite, "9"),
+            row("new", favorite, "10"),
+            row("new name", favorite, "4"),
+            row("raised", elite, "2"),
+            row("renamed", elite, "8"),
+            row("same", favorite, "1"),
+            row("taken off", elite, "3"),
+            row("written again", favorite, "7"),
+        ];
+        assert_eq!(marks(&restored), kept);
+        // The settings are the backup's, but for this one.
+        assert_eq!(restored.settings.prefetch_ahead, 17);
+        assert!(restored.settings.restore_keeps_marks);
+        // Saved so; each mark is tied to one file.
+        let saved = store.load().unwrap();
+        assert_eq!(marks(&saved), kept);
+        let tied: BTreeMap<_, _> = (saved.tracked_marks.iter())
+            .map(|(id, record)| (record.path.clone(), id.clone()))
+            .collect();
+        for (name, _, id) in kept {
+            assert_eq!(tied[&at(&name)], id, "{name}");
+        }
+        assert_eq!(saved.tracked_marks.get("11"), Some(&aside));
+        assert_eq!(saved.tracked_marks.iter().count(), 9);
     }
     #[test]
     fn safety_copies_can_be_restored_and_only_the_newest_are_kept() {

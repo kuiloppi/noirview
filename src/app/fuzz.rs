@@ -53,6 +53,8 @@ struct World {
     /// A backup was restored: its marks go by the place, also to an image
     /// made there since (in the library only).
     restored: bool,
+    /// The marks when a backup was asked for that keeps them.
+    keeps: Option<Vec<(PathBuf, crate::ratings::Mark)>>,
     /// Deleted from outside while images were being moved: perhaps after it
     /// was copied (then the copy is the image).
     either: BTreeSet<u32>,
@@ -213,6 +215,7 @@ impl World {
             odd_names: !seed.is_multiple_of(2),
             replacing: Default::default(),
             restored: false,
+            keeps: None,
             either: Default::default(),
             errors: Default::default(),
             seen: Default::default(),
@@ -513,7 +516,13 @@ impl World {
             // A mark from a backup went after its renamed image: in the
             // library only, until "Save the marks made so far".
             self.cancelled |= text.starts_with("Preserved marks for");
-            self.restored |= text.starts_with("Backup restored");
+            if text.starts_with("Backup restored") {
+                self.restored = true;
+                for (path, mark) in self.keeps.take().into_iter().flatten() {
+                    let now = self.v.lib.mark(&path);
+                    assert_eq!(now, Some(mark), "{path:?} after a restored backup");
+                }
+            }
             *self.said.entry(kind).or_default() += 1;
         }
         if let Some(Dialog::Error(e)) = &self.v.dialog {
@@ -866,8 +875,18 @@ impl World {
                     self.v.backup(None);
                 } else if !self.v.busy {
                     let path = backups.choose(&mut self.rng).unwrap().clone();
-                    self.note(format!("restore {:?}", path.file_name().unwrap()));
+                    let keep = self.rng.gen();
+                    self.v.lib.settings.restore_keeps_marks = keep;
+                    let name = path.file_name().unwrap();
+                    self.note(format!("restore {name:?}, marks kept {keep}"));
+                    let marks = self.v.lib.photos.iter();
+                    let marks =
+                        marks.filter_map(|(p, m)| Some((p.clone(), crate::ratings::Mark::of(m)?)));
+                    self.keeps = keep.then(|| marks.collect());
                     self.v.restore_backup(path);
+                    if !self.v.busy {
+                        self.keeps = None;
+                    }
                 }
                 self.run(vec![]);
                 return;
@@ -1041,8 +1060,17 @@ impl World {
             }
             93..=94 => {
                 let folder = ["photos", "other", "dest", "photos/sub"][self.rng.gen_range(0..4)];
-                self.note(format!("open {folder}"));
-                self.v.open(self.dir.path().join(folder));
+                let path = self.dir.path().join(folder);
+                match self.some_image().filter(|_| self.rng.gen_ratio(1, 4)) {
+                    Some(image) => {
+                        self.note(format!("dropped on the window: {}", image.display()));
+                        self.v.open_dropped(image);
+                    }
+                    None => {
+                        self.note(format!("open {folder}"));
+                        self.v.open(path);
+                    }
+                }
             }
             _ => {
                 let n = self.rng.gen_range(1..12);

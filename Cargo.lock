@@ -2317,8 +2317,9 @@ checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "noirview"
-version = "0.1.177"
+version = "0.1.178"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "arboard",
  "chrono",
@@ -2333,6 +2334,7 @@ dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",
  "md5",
+ "memmap2",
  "notify",
  "ort",
  "png",
