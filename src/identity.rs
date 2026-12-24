@@ -273,7 +273,10 @@ impl Library {
             meta.elite |= aside.elite;
         }
     }
-    pub fn rebind_file(&mut self, path: &Path) {
+    /// NoirView wrote the file at `path` again: the marks are the new file's,
+    /// `now` as its writer saw it. (None: whatever is there when the library
+    /// is saved.)
+    pub fn rebind_file(&mut self, path: &Path, now: Option<String>) {
         if let Some(old) = self.photos.get(path).and_then(|m| m.identity.clone()) {
             if self.tracked_marks.get(&old).is_some_and(|m| m.path == path) {
                 self.tracked_marks.set(old, None);
@@ -286,8 +289,9 @@ impl Library {
         {
             let meta = self.photos.entry(path.into()).or_default();
             // (Saved again before the library was: the first one is kept.)
-            let before = meta.identity.take().or(meta.rebound_from.take());
+            let before = meta.rebound_from.take().or(meta.identity.take());
             meta.rebound_from = Some(before.unwrap_or_default());
+            meta.identity = now;
         }
     }
     pub fn sync_marks(&mut self, snapshot: Option<&Snapshot>) {

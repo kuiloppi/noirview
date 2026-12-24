@@ -5,7 +5,7 @@
 //! player switches to them once a second frame exists. Grid thumbnails keep
 //! the first frame.
 use eframe::egui;
-use image::AnimationDecoder;
+use image::{AnimationDecoder, ImageDecoder};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -71,6 +71,15 @@ pub fn decode_frames(
     budget: usize,
     colour: bool,
     cancel: &AtomicBool,
+    frame: impl FnMut(egui::ColorImage, Duration) -> bool,
+) -> anyhow::Result<Decoded> {
+    crate::failures::guarded(|| frames_of(path, budget, colour, cancel, frame))
+}
+fn frames_of(
+    path: &Path,
+    budget: usize,
+    colour: bool,
+    cancel: &AtomicBool,
     mut frame: impl FnMut(egui::ColorImage, Duration) -> bool,
 ) -> anyhow::Result<Decoded> {
     let Some(kind) = kind(path) else {
@@ -124,7 +133,9 @@ pub fn decode_frames(
             admit(&mut decoder, budget)?;
             let conversion = conversion(colour, &mut decoder);
             let plays = plays(decoder.loop_count(), kind);
-            let frames = decoder.into_frames();
+            let source = std::io::BufReader::new(std::fs::File::open(path)?);
+            let frames = crate::webp_animation::Frames::new(source, decoder.dimensions())?;
+            let frames = image::Frames::new(Box::new(frames));
             play_frames(frames, plays, conversion, budget, cancel, &mut frame)
         }
     }

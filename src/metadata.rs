@@ -700,7 +700,7 @@ pub fn again<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
     }
     work()
 }
-pub fn write(path: &Path, tags: &BTreeSet<String>) -> Result<()> {
+pub fn write(path: &Path, tags: &BTreeSet<String>) -> Result<Wrote> {
     ensure!(
         tags.iter().all(|t| !t.is_empty()
             && t.trim() == t
@@ -711,27 +711,36 @@ pub fn write(path: &Path, tags: &BTreeSet<String>) -> Result<()> {
     );
     write_with_check(path, Edit::tags(tags), || {})
 }
+/// What a save wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrote {
+    Nothing,
+    /// The `.xmp` beside the image only: the image is the file it was.
+    Beside,
+    /// The image itself (a new file in its place).
+    Image,
+}
 /// Favorite/Elite as the image's rating (`xmp:Rating`; none: 0, if the image
 /// has one of those). What the image says then, and whether it was written:
 /// one that says so already is not touched.
-pub fn write_mark(path: &Path, mark: Option<crate::ratings::Mark>) -> Result<(Found, bool)> {
+pub fn write_mark(path: &Path, mark: Option<crate::ratings::Mark>) -> Result<(Found, Wrote)> {
     let now = read_all(path)?;
     let marked = (now.rating).is_some_and(|r| crate::ratings::Mark::from_rating(r).is_some());
     let rating = match mark {
         Some(mark) => mark.rating(),
         None if marked => 0,
-        None => return Ok((now, false)),
+        None => return Ok((now, Wrote::Nothing)),
     };
     if now.rating == Some(rating) {
-        return Ok((now, false));
+        return Ok((now, Wrote::Nothing));
     }
     let edit = Edit {
         tags: None,
         rating: Some(rating),
     };
-    write_with_check(path, edit, || {})?;
+    let wrote = write_with_check(path, edit, || {})?;
     let rating = Some(rating);
-    Ok((Found { rating, ..now }, true))
+    Ok((Found { rating, ..now }, wrote))
 }
 /// The parts of an image file that are not XMP.
 fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
@@ -767,7 +776,10 @@ fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
         }
     })
 }
-fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Result<()> {
+fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Result<Wrote> {
+    crate::failures::guarded(|| write_checked(path, edit, before_commit))
+}
+fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Result<Wrote> {
     use std::io::{Read, Write};
     let mut source = fs::File::open(path)?;
     let before = source.metadata()?;
@@ -1093,10 +1105,11 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
         Ok(())
     })();
     if replaced {
-        finished.context(ImageReplaced)
-    } else {
-        finished
+        finished.context(ImageReplaced)?;
+        return Ok(Wrote::Image);
     }
+    finished?;
+    Ok(Wrote::Beside)
 }
 /// A copy of the file `old` is of has its dates: the modification time and,
 /// where files have one that can be set (Windows), the creation time.
@@ -1442,6 +1455,31 @@ mod tests {
         assert!(read(&path).unwrap().is_empty());
     }
     #[test]
+    fn an_image_a_decoder_stops_at_is_an_error_and_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.webp");
+        // An animation whose frame is larger than its transparency.
+        let plain = crate::webp_animation::tests::LOSSY_WEBP;
+        let mut data = b"RIFF\0\0\0\0WEBP".to_vec();
+        data.extend(b"VP8X\x0a\0\0\0\x12\0\0\0\x3c\0\0\x2a\0\0");
+        data.extend(b"ANIM\x06\0\0\0\0\0\0\0\0\0ANMF");
+        let alpha = 1 + 61 * 20;
+        data.extend((16 + 8 + alpha + 1 + plain.len() as u32 - 12).to_le_bytes());
+        data.extend(b"\0\0\0\0\0\0\x3c\0\0\x13\0\0\x32\0\0\0ALPH");
+        data.extend(alpha.to_le_bytes());
+        data.extend(vec![0; alpha as usize + 1]);
+        data.extend(&plain[12..]);
+        let len = data.len() as u32 - 8;
+        data[4..8].copy_from_slice(&len.to_le_bytes());
+        fs::write(&path, &data).unwrap();
+        let read = std::panic::catch_unwind(|| image::load_from_memory(&data).is_ok());
+        assert!(read.is_err(), "not needed");
+        let words = BTreeSet::from(["sky".to_string()]);
+        let error = write(&path, &words).unwrap_err();
+        assert_eq!(error.to_string(), "The image is damaged");
+        assert_eq!(fs::read(&path).unwrap(), data);
+    }
+    #[test]
     fn ambiguous_malformed_duplicate_and_oversized_iptc_preserve_image_and_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("iptc.jpg");
@@ -1569,7 +1607,7 @@ mod tests {
                 for text in [
                     error(read_all(&path).map(drop)),
                     error(write_mark(&path, Some(crate::ratings::Mark::Elite)).map(drop)),
-                    error(write(&path, &words)),
+                    error(write(&path, &words).map(drop)),
                 ] {
                     assert!(!text.contains("buffer"), "{ext} {end}: {text}");
                     assert_eq!(text == EMPTY, end == 0, "{ext} {end}: {text}");
@@ -1825,7 +1863,7 @@ mod tests {
                 let picture = image::open(&path).unwrap().to_rgba8();
                 let bytes = fs::read(&path).unwrap();
                 // Not marked: nothing to take off, nothing written.
-                assert!(!write_mark(&path, None).unwrap().1);
+                assert_eq!(write_mark(&path, None).unwrap().1, Wrote::Nothing);
                 assert_eq!(fs::read(&path).unwrap(), bytes);
                 for (mark, rating) in [
                     (Some(Mark::Favorite), 4),
@@ -1834,15 +1872,19 @@ mod tests {
                     (Some(Mark::Favorite), 4),
                 ] {
                     let (now, written) = write_mark(&path, mark).unwrap();
-                    assert!(written, "{ext}");
+                    let beside = matches!(ext, "bmp" | "gif" | "tiff");
+                    assert_eq!(
+                        written,
+                        if beside { Wrote::Beside } else { Wrote::Image },
+                        "{ext}"
+                    );
                     assert_eq!(now.rating, Some(rating), "{ext}");
                     assert_eq!(read_all(&path).unwrap(), now, "{ext}");
                     assert_eq!(now.tags, expected, "{ext}");
-                    assert!(!write_mark(&path, mark).unwrap().1, "already so");
+                    assert_eq!(write_mark(&path, mark).unwrap().1, Wrote::Nothing);
                     assert_eq!(image::open(&path).unwrap().to_rgba8(), picture);
                     let modified = fs::metadata(&path).unwrap().modified().unwrap();
                     assert!(modified.duration_since(day).unwrap().as_secs() < 3);
-                    let beside = matches!(ext, "bmp" | "gif" | "tiff");
                     assert_eq!(modified > day, !beside, "{ext}: seen as changed");
                     assert_eq!(sidecar(&path).exists(), beside);
                 }
@@ -1870,7 +1912,11 @@ mod tests {
                 assert_eq!(read_all(&path).unwrap(), Found::default(), "{what}");
                 let picture = image::load_from_memory(&fs::read(&path).unwrap()).unwrap();
                 write(&path, &words).unwrap();
-                assert!(write_mark(&path, Some(Mark::Elite)).unwrap().1, "{what}");
+                assert_ne!(
+                    write_mark(&path, Some(Mark::Elite)).unwrap().1,
+                    Wrote::Nothing,
+                    "{what}"
+                );
                 let now = read_all(&path).unwrap();
                 assert_eq!((now.rating, &now.tags), (Some(5), &words), "{what}");
                 let bytes = fs::read(&path).unwrap();
@@ -1893,11 +1939,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(400));
             drop(open);
         });
-        assert!(
-            write_mark(&path, Some(crate::ratings::Mark::Elite))
-                .unwrap()
-                .1
-        );
+        let (_, wrote) = write_mark(&path, Some(crate::ratings::Mark::Elite)).unwrap();
+        assert_eq!(wrote, Wrote::Image);
         assert_eq!(read_all(&path).unwrap().rating, Some(5));
         reader.join().unwrap();
     }
@@ -1961,7 +2004,10 @@ mod tests {
             (parts.len(), other)
         };
         let before = parts(&path);
-        assert!(write_mark(&path, Some(Mark::Elite)).unwrap().1);
+        assert_eq!(
+            write_mark(&path, Some(Mark::Elite)).unwrap().1,
+            Wrote::Image
+        );
         assert_eq!(parts(&path), before);
         // With an `.xmp` beside it, both say so, and the `.xmp` counts.
         fs::write(

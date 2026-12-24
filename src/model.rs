@@ -92,7 +92,8 @@ pub struct PhotoMeta {
     pub elite: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
-    /// Explicit NoirView replacement/move; bind the resulting object on the writer.
+    /// NoirView wrote the file again: the one known before. `identity` is the
+    /// new one's, or None: it is seen when the library is saved.
     #[serde(skip)]
     pub rebound_from: Option<String>,
 }

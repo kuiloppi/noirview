@@ -96,6 +96,16 @@ fn seeds(dir: &Path) -> Vec<(String, Vec<u8>)> {
             seeds.push((ext.to_owned(), fs::read(&path).unwrap()));
         }
     }
+    let made = crate::rare::tests::palette_tiff(true, 61, |i| [i as u16 * 257; 3]);
+    seeds.push(("tif".to_owned(), made));
+    let png = crate::rare::tests::png(48, [200, 90, 30]);
+    let made = crate::rare::tests::icon(&[(48, 32, png)]);
+    seeds.push(("ico".to_owned(), made));
+    let part = |x, flags| (x, 2, 4, [90, 30, 200, 130], flags);
+    let made = crate::webp_animation::tests::animation(&[part(0, 1), part(4, 0), part(2, 3)]);
+    seeds.push(("webp".to_owned(), made));
+    let made = crate::webp_animation::tests::LOSSY_WEBP.to_vec();
+    seeds.push(("webp".to_owned(), made));
     for fixture in [
         "tests/fixtures/iptc-keywords.jpg",
         "docs/test-images/gradient.png",
@@ -194,7 +204,7 @@ fn damaged_images_neither_crash_nor_hang_and_are_not_made_worse() {
                         [rng.gen_range(0..3)];
                     let beside = fs::read(metadata::sidecar(&path)).ok();
                     match timed("mark", seed, &path, || metadata::write_mark(&path, mark)) {
-                        Ok((now, true)) => {
+                        Ok((now, wrote)) if wrote != metadata::Wrote::Nothing => {
                             written += 1;
                             assert_eq!(now.rating, Some(mark.map_or(0, Mark::rating)));
                             let read = metadata::read_all(&path).unwrap();
@@ -202,7 +212,10 @@ fn damaged_images_neither_crash_nor_hang_and_are_not_made_worse() {
                             assert_eq!(read.tags, before.unwrap().tags, "{seed}");
                             // The picture is as it was.
                             let written = fs::read(&path).unwrap();
-                            let picture = |data| image::load_from_memory(data).ok();
+                            let picture = |data| {
+                                let read = || Ok(image::load_from_memory(data)?);
+                                crate::failures::guarded(read).ok()
+                            };
                             if picture(&data) != picture(&written) {
                                 fs::write(std::env::temp_dir().join("noirview-was"), &data)
                                     .unwrap();
@@ -217,7 +230,7 @@ fn damaged_images_neither_crash_nor_hang_and_are_not_made_worse() {
                     let words = BTreeSet::from(["one".to_string()]);
                     let now = fs::read(&path).unwrap();
                     match timed("keywords", seed, &path, || metadata::write(&path, &words)) {
-                        Ok(()) => {
+                        Ok(_) => {
                             assert_eq!(metadata::read(&path).unwrap(), words, "{seed}")
                         }
                         Err(_) => assert_eq!(fs::read(&path).unwrap(), now, "{seed}"),

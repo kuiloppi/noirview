@@ -393,7 +393,8 @@ fn write_photo(
         .prepare_cached("SELECT id FROM images WHERE path=?1")?
         .query_row([&path], |r| r.get(0))?;
     let identity = if meta.rebound_from.is_some() {
-        identity::capture(real_path)
+        // The file NoirView wrote, also when another one has its name now.
+        (meta.identity.clone()).or_else(|| identity::capture(real_path))
     } else {
         meta.identity.clone().or_else(|| {
             (meta.favorite || meta.elite)
@@ -750,14 +751,12 @@ impl Patch {
         for (path, mut meta) in photos {
             if let Some(new) = meta.as_mut() {
                 if new.rebound_from.is_none() {
-                    if let Some(old) = self
-                        .photos
-                        .get(&path)
+                    if let Some(older) = (self.photos.get(&path))
                         .and_then(|m| m.as_ref())
-                        .and_then(|m| m.rebound_from.clone())
+                        .filter(|m| m.rebound_from.is_some())
                     {
-                        new.rebound_from = Some(old);
-                        new.identity = None;
+                        new.rebound_from = older.rebound_from.clone();
+                        new.identity = older.identity.clone();
                     }
                 }
             }

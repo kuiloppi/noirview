@@ -36,6 +36,7 @@ mod move_history;
 mod operations;
 mod pointer;
 mod pregen;
+mod rare;
 mod ratings;
 mod repaint;
 mod resize;
@@ -57,6 +58,7 @@ mod thumbnail_cache;
 mod usn;
 mod view;
 mod watch;
+mod webp_animation;
 mod xpkeywords;
 
 fn main() -> eframe::Result {

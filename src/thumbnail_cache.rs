@@ -1108,7 +1108,7 @@ impl ThumbnailCache {
         let Some((png, dimensions)) = row else {
             return Ok(None);
         };
-        let decoded = (|| -> Result<_> {
+        let decoded = crate::failures::guarded(|| -> Result<_> {
             // JPEG for opaque thumbnails, PNG for alpha and for older entries.
             let format = if png.starts_with(&[0xFF, 0xD8, 0xFF]) {
                 image::ImageFormat::Jpeg
@@ -1136,7 +1136,7 @@ impl ThumbnailCache {
             limits.reserve(decoder.total_bytes())?;
             decoder.set_limits(limits)?;
             Ok(DynamicImage::from_decoder(decoder)?.into_rgba8())
-        })();
+        });
         match decoded {
             Ok(pixels)
                 if Stamp::read(&token.source).as_ref() == Some(&token.stamp)

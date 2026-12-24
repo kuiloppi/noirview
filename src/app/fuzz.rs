@@ -325,6 +325,8 @@ impl World {
                 if !self.click_one_of(&["Start a new library"]) {
                     return Err(format!("nothing to choose: {:?}", self.texts));
                 }
+                // The marks of the last backup come back, by path.
+                self.restored = true;
                 while !self.v.persist_allowed {
                     if Instant::now() > end {
                         return Err("no new library".into());
@@ -453,6 +455,8 @@ impl World {
         if !self.settings {
             self.v.settings = false;
         }
+        // Marks made meanwhile are in the library only.
+        self.cancelled |= !self.v.lib.settings.marks_in_images;
         if let Some((text, at)) = self.v.toast.as_ref().filter(|t| self.told != Some(t.1)) {
             self.told = Some(*at);
             // Without numbers: what was done, how many times.
@@ -908,16 +912,7 @@ impl World {
             }
             86..=88 if self.rng.gen_ratio(1, 3) => {
                 // Made again under its name, by an image generator say.
-                // (One being marked, or marked a moment ago, is not known by
-                // its file yet: the mark would stay with the name.)
                 let path = self.some_image();
-                let v = &self.v;
-                let known = |p: &PathBuf| {
-                    let kept = v.lib.photos.get(p).filter(|m| m.favorite);
-                    let known = kept.map(|m| m.identity.is_some() && m.rebound_from.is_none());
-                    v.tag_saving.is_none() && known.unwrap_or(true)
-                };
-                let path = path.filter(known);
                 if let Some(path) = path.filter(|_| !self.v.busy && self.v.move_control.is_none()) {
                     if let Some(id) = self.id(&path) {
                         let new = self.made.len() as u32 + 1;
@@ -925,6 +920,16 @@ impl World {
                         self.made.insert(id, false);
                         self.replacing.insert(new);
                         self.make_at(new, &path);
+                        // Noticed before anything more is done with it: moved
+                        // at once, the mark would go with the new image.
+                        let end = Instant::now() + Duration::from_millis(1500);
+                        while Instant::now() < end
+                            && self.v.files.contains(&path)
+                            && self.v.lib.mark(&path).is_some()
+                        {
+                            self.run(vec![]);
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                     }
                 }
             }
@@ -1027,7 +1032,8 @@ impl World {
             let still = v.tag_saving.is_none()
                 && v.pending_open.is_none()
                 && v.index_progress.is_none()
-                && v.last_index.is_some()
+                // (A folder whose path was damaged is not there.)
+                && (v.last_index.is_some() || v.folder.as_ref().is_some_and(|f| !f.exists()))
                 && !v.view_pending
                 // (Not looked at while the library cannot be saved.)
                 && !(v.identity_pending && v.persist_allowed)
@@ -1041,7 +1047,8 @@ impl World {
                     self.v.relist();
                 }
             }
-            if quiet >= 20 && std::mem::take(&mut self.cancelled) {
+            let saves = self.v.lib.settings.marks_in_images;
+            if quiet >= 20 && saves && std::mem::take(&mut self.cancelled) {
                 // As "Save the marks made so far" does.
                 let paths = self.v.lib.marks_not_in_images();
                 self.v.save_marks(&paths);
@@ -1088,7 +1095,9 @@ impl World {
                 continue;
             };
             let there: Vec<_> = (self.pictures.iter())
-                .filter(|(r, _)| place.expand(1.).contains_rect(*r) && r.area() > place.area() / 9.)
+                // (An image filling the window goes over its edges.)
+                .filter(|(r, _)| !self.v.grid || place.expand(1.).contains_rect(*r))
+                .filter(|(r, _)| r.intersect(place).area() > place.area() / 9.)
                 .filter_map(|(_, texture)| self.pixels.get(texture))
                 .collect();
             let wanted = colour(id);
@@ -1163,7 +1172,17 @@ impl World {
             };
             if let Some(other) = at.insert(id, path) {
                 if there.contains(path) || there.contains(other) {
-                    return Err(format!("{path:?} is marked at {other:?} too"));
+                    let seen = v.identity_snapshot.as_ref().map(|s| {
+                        let at = |p| s.paths.get(p).map(|o| o.identity.as_ref() == Some(id));
+                        let serial = v.folders.identity_serial();
+                        (at(path), at(other), s.serial, serial)
+                    });
+                    return Err(format!(
+                        "{path:?} is marked at {other:?} too (record {:?}, seen there and there {seen:?}, inflight {}, told {:?})",
+                        v.lib.tracked_marks.get(id),
+                        v.identity_inflight,
+                        self.said.keys().filter(|s| s.contains("dentity")).collect::<Vec<_>>(),
+                    ));
                 }
             }
         }

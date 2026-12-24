@@ -5,7 +5,7 @@ use crate::{
     imaging::Images,
     input::{Dwell, WheelNavigation},
     magnifier::{self, Magnifier},
-    metadata,
+    metadata::{self, Wrote},
     model::*,
     operations::{self, Conflict, MoveItem},
     ratings::Mark,
@@ -720,13 +720,16 @@ const TAG_QUEUE_WRITTEN: &str = "keyword-queue-written-";
 /// An image after a save: what it says, and whether its file was written.
 struct Written {
     found: metadata::Found,
-    changed: bool,
+    wrote: Wrote,
+    /// The image file written, as `identity::capture` knows it.
+    file: Option<String>,
 }
-impl From<BTreeSet<String>> for Written {
-    fn from(tags: BTreeSet<String>) -> Self {
+impl Written {
+    fn new(found: impl Into<metadata::Found>, wrote: Wrote) -> Self {
         Self {
-            found: tags.into(),
-            changed: true,
+            found: found.into(),
+            wrote,
+            file: None,
         }
     }
 }
@@ -5719,13 +5722,15 @@ impl Viewer {
                     for (p, r) in results {
                         self.release_tag_path(&p, change);
                         match r {
-                            Ok(Written { found, changed }) => {
+                            Ok(Written { found, wrote, file }) => {
                                 self.lib.learn_tags(&found.tags);
-                                if changed {
-                                    self.lib.rebind_file(&p);
-                                    self.tag_report.written += 1;
-                                } else {
-                                    self.tag_report.untouched += 1;
+                                match wrote {
+                                    Wrote::Nothing => self.tag_report.untouched += 1,
+                                    Wrote::Beside => self.tag_report.written += 1,
+                                    Wrote::Image => {
+                                        self.lib.rebind_file(&p, file);
+                                        self.tag_report.written += 1;
+                                    }
                                 }
                                 if change.is_mark() {
                                     let mark = found.rating.and_then(Mark::from_rating);
@@ -5735,7 +5740,7 @@ impl Viewer {
                             }
                             Err(e) => {
                                 if e.replaced {
-                                    self.lib.rebind_file(&p);
+                                    self.lib.rebind_file(&p, None);
                                 }
                                 if e.message.is_empty() {
                                     self.tag_report.left_out += 1;
@@ -6264,13 +6269,15 @@ impl Viewer {
                             skipped.push(p);
                             continue;
                         }
-                        let rewrite = |write: &dyn Fn() -> anyhow::Result<bool>| {
+                        let rewrite = |write: &dyn Fn() -> anyhow::Result<Wrote>| {
                             let kept: Vec<_> =
                                 job.caches.iter().map(|c| c.before_rewrite(&p)).collect();
                             let written = write()?;
                             // Only the metadata changed: the thumbnails and
-                            // first views made of it stay.
-                            if written {
+                            // first views made of it stay. (Written beside
+                            // the image: they are current, or the image is
+                            // another program's new one.)
+                            if written == Wrote::Image {
                                 for (cache, before) in job.caches.iter().zip(kept) {
                                     cache.after_rewrite(before);
                                 }
@@ -6289,10 +6296,7 @@ impl Viewer {
                                 });
                                 control.end_mark();
                                 written
-                                    .map(|changed| Written {
-                                        found: found.into_inner(),
-                                        changed,
-                                    })
+                                    .map(|wrote| Written::new(found.into_inner(), wrote))
                                     .map_err(Some)
                             } else {
                                 Err(None)
@@ -6303,14 +6307,11 @@ impl Viewer {
                                     Ok(tags) => tags,
                                     // Nothing to remove: the file is not touched.
                                     Err(tags) => {
-                                        return Ok(Written {
-                                            found: tags.into(),
-                                            changed: false,
-                                        })
+                                        return Ok(Written::new(tags, Wrote::Nothing));
                                     }
                                 };
-                                rewrite(&|| metadata::write(&p, &tags).map(|()| true))?;
-                                Ok(tags.into())
+                                let wrote = rewrite(&|| metadata::write(&p, &tags))?;
+                                Ok(Written::new(tags, wrote))
                             };
                             // (The editor's list would undo what the other
                             // program just did: that is for the user to see.)
@@ -6333,6 +6334,14 @@ impl Viewer {
                                         .is_some(),
                                 },
                             )
+                        });
+                        // The file is known at once: another program can put
+                        // its own image under the name before it is looked at.
+                        let r = r.map(|mut written| {
+                            if written.wrote == Wrote::Image {
+                                written.file = crate::identity::capture(&p);
+                            }
+                            written
                         });
                         control.processed.fetch_add(1, Ordering::SeqCst);
                         control.writing.store(false, Ordering::SeqCst);
@@ -12523,18 +12532,15 @@ impl Viewer {
             Err(e) => self.notify(format!("Copy file failed: {e:#}")),
         }
     }
-    /// Copy image: the pixels at full size (decoded in the background).
+    /// Copy image: as it is shown, at its full size (decoded in the background).
     fn copy_image(&mut self, path: &Path) {
         let tx = self.tx.clone();
         let path = path.to_path_buf();
+        let settings = self.lib.settings.clone();
         self.notify("Copying image…");
         std::thread::spawn(move || {
-            let result = image::ImageReader::open(&path)
-                .and_then(|r| r.with_guessed_format())
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r.decode().map_err(anyhow::Error::from))
-                .map(|img| {
-                    let rgba = img.to_rgba8();
+            let result = crate::imaging::at_full_size(&path, &settings)
+                .map(|rgba| {
                     egui::ColorImage::from_rgba_unmultiplied(
                         [rgba.width() as usize, rgba.height() as usize],
                         rgba.as_raw(),
@@ -21685,7 +21691,7 @@ mod tests {
                 .map(|i| {
                     (
                         PathBuf::from(format!("{i}.jpg")),
-                        Ok(BTreeSet::new().into()),
+                        Ok(Written::new(BTreeSet::new(), Wrote::Image)),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -22129,7 +22135,10 @@ mod tests {
         v.grid_start = 30;
         let history = v.nav.history_len();
         v.tx.send(Event::Tagged(
-            vec![(shown.clone(), Ok(BTreeSet::new().into()))],
+            vec![(
+                shown.clone(),
+                Ok(Written::new(BTreeSet::new(), Wrote::Image)),
+            )],
             TagChange::Add,
             Some(false),
         ))
@@ -22391,6 +22400,29 @@ mod tests {
         v.poll(&ctx);
         assert_eq!(v.lib.photos[&p].rebound_from.as_deref(), Some("before"));
         assert!(matches!(&v.dialog, Some(Dialog::Error(e)) if e == "locked"));
+    }
+    /// The `.xmp` beside it was written: another file at the image's place is
+    /// another program's, so the mark is not moved to it.
+    #[test]
+    fn a_save_beside_an_image_does_not_take_the_file_there_for_its_own() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        for (name, own) in [("a.bmp", false), ("a.png", true)] {
+            let p = dir.path().join(name);
+            image::RgbImage::new(4, 4).save(&p).unwrap();
+            let m = v.lib.photos.entry(p.clone()).or_default();
+            m.identity = Some("the marked one".into());
+            m.favorite = true;
+            let word = BTreeSet::from(["sky".to_string()]);
+            v.queue_tag_job(vec![(p.clone(), word)], TagChange::Add, false);
+            finish_saving(&mut v, &ctx);
+            let toast = v.toast.as_ref().map(|(t, _)| t.as_str());
+            assert_eq!(toast, Some("Keywords saved to 1 image(s)"));
+            let m = &v.lib.photos[&p];
+            assert_eq!(m.rebound_from.is_some(), own, "{name}");
+            assert_eq!(m.identity.as_deref() == Some("the marked one"), !own);
+        }
     }
     #[test]
     fn a_save_queued_after_a_line_cut_off_by_a_crash_goes_on_at_the_next_start() {
@@ -23804,7 +23836,7 @@ mod tests {
         let path = PathBuf::from("edited.jpg");
         let tags = BTreeSet::from(["own".into(), "from image".into()]);
         v.tx.send(Event::Tagged(
-            vec![(path.clone(), Ok(tags.clone().into()))],
+            vec![(path.clone(), Ok(Written::new(tags.clone(), Wrote::Image)))],
             TagChange::Add,
             Some(false),
         ))

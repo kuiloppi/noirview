@@ -110,7 +110,7 @@ fn metadata_replacement_rebinds_marks_and_same_object_rebind_does_not_erase_them
     crate::metadata::write(&a, &std::collections::BTreeSet::from(["changed".into()])).unwrap();
     let new = identity::capture(&a).unwrap();
     assert_ne!(old, new);
-    lib.rebind_file(&a);
+    lib.rebind_file(&a, None);
     lib.photos
         .entry(a.clone())
         .or_default()
@@ -123,7 +123,7 @@ fn metadata_replacement_rebinds_marks_and_same_object_rebind_does_not_erase_them
     assert!(db.tracked_marks.get(&old).is_none());
     assert!(db.tracked_marks.get(&new).unwrap().elite);
     lib = db;
-    lib.rebind_file(&a);
+    lib.rebind_file(&a, None);
     flush(&mut w, &mut lib, &rx);
     w.shutdown();
     assert!(store.load().unwrap().tracked_marks.get(&new).unwrap().elite);
@@ -226,7 +226,7 @@ fn coalescing_later_mark_edits_retains_pending_metadata_rebinding() {
         let old = identity::capture(&a).unwrap();
         crate::metadata::write(&a, &std::collections::BTreeSet::from(["new".into()])).unwrap();
         let new = identity::capture(&a).unwrap();
-        lib.rebind_file(&a);
+        lib.rebind_file(&a, None);
         let mut pending = Patch::default();
         pending.capture(&mut lib);
         lib.photos.entry(a.clone()).or_default().elite = false;
@@ -386,7 +386,7 @@ fn an_image_saved_again_before_the_library_keeps_the_record_of_its_file() {
         lib.sync_marks(Some(&snapshot(&[&a])));
         let mut patch = Patch::default();
         for _ in 0..2 {
-            lib.rebind_file(&a);
+            lib.rebind_file(&a, None);
             if between {
                 patch.capture(&mut lib);
             }
@@ -405,5 +405,31 @@ fn an_image_saved_again_before_the_library_keeps_the_record_of_its_file() {
             .unwrap();
         assert_eq!(rows, 1, "{between}");
         assert_eq!(read.tracked_marks.get(&id).unwrap().path, a);
+    }
+}
+/// Another program saves its own image under the name just after NoirView
+/// wrote the marked one, before the library is saved.
+#[test]
+fn an_image_put_in_place_of_one_just_marked_does_not_take_its_mark() {
+    for told in [true, false] {
+        let (dir, store, a, mut lib, mut w, rx) = setup();
+        crate::metadata::write(&a, &std::collections::BTreeSet::from(["sky".into()])).unwrap();
+        let written = identity::capture(&a);
+        assert!(written.is_some());
+        lib.rebind_file(&a, written.clone().filter(|_| told));
+        let new = dir.path().join("new.jpg");
+        fs::write(&new, include_bytes!("../tests/fixtures/iptc-keywords.jpg")).unwrap();
+        fs::rename(&new, &a).unwrap();
+        flush(&mut w, &mut lib, &rx);
+        w.shutdown();
+        let mut db = store.load().unwrap();
+        let known = db.photos[&a].identity.clone();
+        assert_eq!(known, if told { written } else { identity::capture(&a) });
+        let plan = identity::plan(&db, snapshot(&[&a]));
+        assert_eq!(plan.replaced, usize::from(told));
+        plan.apply(&mut db).unwrap();
+        // (Not told, it cannot be known.)
+        assert_eq!(db.photos[&a].elite, !told);
+        assert_eq!(db.marks_aside([&a].into_iter()).len(), usize::from(told));
     }
 }

@@ -38,10 +38,12 @@ impl Failed {
             .and_then(|(_, modified)| modified)
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age < STILL_WRITTEN);
+        // Away for a moment (a move undone): it is there again, as it was.
+        let back = stamp.is_some() && crate::failures::was_missing(&error);
         Self {
             error,
             stamp,
-            young,
+            young: young || back,
         }
     }
     /// The file changed since, or was still new when it failed.
@@ -224,6 +226,26 @@ pub fn thumbnail_samples(
             Ok((side, stored, bytes))
         })
         .collect()
+}
+/// The whole image as it is shown (turned as its file says, in sRGB), at its
+/// own size.
+pub fn at_full_size(path: &std::path::Path, settings: &Settings) -> Result<RgbaImage> {
+    let mut settings = settings.clone();
+    settings.upscale = Upscale::Linear;
+    settings.cache_mb = settings.cache_mb.max(512);
+    let request = Request {
+        key: Key {
+            path: path.into(),
+            thumb: false,
+            preview: false,
+            revision: 0,
+        },
+        settings,
+        max_side: u32::MAX,
+        cancelled: AtomicBool::new(false),
+        unwanted: AtomicBool::new(false),
+    };
+    Ok(decode(&request, &Mutex::new(None), None)?.0)
 }
 /// Makes and stores the grid thumbnail of one image unless the disk cache
 /// already has it (background pass and folder watcher; no window needed).
@@ -768,7 +790,7 @@ impl Images {
                 &split(&foreground, thumb),
                 &split(&background, thumb),
                 s,
-                max_side,
+                max_side.min(8192),
             );
             queue.retain_costs(&wanted);
         }
@@ -1208,7 +1230,11 @@ const MAX_MEMORY_THUMBNAIL_SOURCE: u64 = 64 * 1024 * 1024;
 /// The whole file in memory when it is reasonably small: one sequential read
 /// (thumbnails and full images each take a one-at-a-time disk turn, the image
 /// on screen first) instead of many small reads interleaved with other workers.
-fn open_source(r: &Request, queue: Option<&WorkQueue>) -> Result<Box<dyn Source>> {
+/// With the colours of a palette image read as indexes.
+fn open_source(
+    r: &Request,
+    queue: Option<&WorkQueue>,
+) -> Result<(Box<dyn Source>, Option<crate::rare::Palette>)> {
     let len = std::fs::metadata(&r.key.path)?.len();
     let started = Instant::now();
     let data = if r.key.thumb && len <= MAX_MEMORY_THUMBNAIL_SOURCE {
@@ -1234,9 +1260,13 @@ fn open_source(r: &Request, queue: Option<&WorkQueue>) -> Result<Box<dyn Source>
             if r.key.thumb {
                 crate::decode_stats::add(crate::decode_stats::Phase::Read, started);
             }
-            Box::new(std::io::Cursor::new(data))
+            let (data, palette) = crate::rare::ready(data);
+            (Box::new(std::io::Cursor::new(data)), palette)
         }
-        None => Box::new(std::io::BufReader::new(std::fs::File::open(&r.key.path)?)),
+        None => {
+            let file = std::fs::File::open(&r.key.path)?;
+            (Box::new(std::io::BufReader::new(file)), None)
+        }
     })
 }
 /// The most memory one image may take to decode, whatever the budget.
@@ -1262,6 +1292,17 @@ fn decode_error(error: image::ImageError, needs: Option<u64>, limit: u64) -> any
     ))
 }
 fn decode_image(
+    r: &Request,
+    ai: &Mutex<Option<(PathBuf, ort::session::Session)>>,
+    queue: Option<&WorkQueue>,
+) -> Result<Decoded> {
+    if r.settings.upscale == Upscale::Onnx && !r.key.thumb && !r.key.preview {
+        // Its worker tells of the model.
+        return decode_file(r, ai, queue);
+    }
+    crate::failures::guarded(|| decode_file(r, ai, queue))
+}
+fn decode_file(
     r: &Request,
     ai: &Mutex<Option<(PathBuf, ort::session::Session)>>,
     queue: Option<&WorkQueue>,
@@ -1304,7 +1345,8 @@ fn decode_image(
             Err(_) => {} // Unsupported/over-limit JPEGs retain the ordinary thumbnail path.
         }
     }
-    let mut reader = image::ImageReader::new(open_source(r, queue)?);
+    let (source, palette) = open_source(r, queue)?;
+    let mut reader = image::ImageReader::new(source);
     if let Ok(format) = image::ImageFormat::from_path(&r.key.path) {
         reader.set_format(format);
     }
@@ -1328,7 +1370,7 @@ fn decode_image(
     let cap = if r.key.thumb {
         r.settings.thumbnail_side()
     } else {
-        r.max_side.min(8192)
+        r.max_side
     } as u64;
     let factor = if r.key.thumb {
         1
@@ -1354,6 +1396,9 @@ fn decode_image(
     let started = Instant::now();
     let mut image =
         DynamicImage::from_decoder(decoder).map_err(|e| decode_error(e, needs, limit))?;
+    if let Some(palette) = &palette {
+        image = crate::rare::coloured(image, palette);
+    }
     if r.key.thumb {
         crate::decode_stats::add(crate::decode_stats::Phase::Decode, started);
         crate::decode_stats::source([width, height], false);
@@ -1365,7 +1410,7 @@ fn decode_image(
     let cap = if r.key.thumb {
         r.settings.thumbnail_side()
     } else {
-        r.max_side.min(8192)
+        r.max_side
     };
     if image.width() > cap || image.height() > cap {
         image = crate::resize::lanczos(image, crate::resize::fit(original, cap))?;
@@ -1584,6 +1629,9 @@ mod tests {
             .unwrap();
         let failed = Failed::new(&path, "bad header".into());
         assert!(!failed.worth_retrying(&path));
+        // Read while it was away for a moment, and back as it was.
+        let missing = std::fs::read(path.with_extension("gone")).unwrap_err();
+        assert!(Failed::new(&path, format!("{missing:#}")).worth_retrying(&path));
         // Written again: tried again.
         std::fs::write(&path, b"a whole png now").unwrap();
         assert!(failed.worth_retrying(&path));
@@ -2716,6 +2764,53 @@ mod tests {
         }
         let (pixels, _, _) = decode(&request(png.clone()), &no_ai, None).unwrap();
         assert!(converted(centre(&pixels)), "{:?}", pixels.get_pixel(4, 4));
+    }
+    #[test]
+    fn an_image_copied_is_turned_and_coloured_as_shown_and_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        // Lying down in its file, taken upright.
+        let turned = dir.path().join("turned.jpg");
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(80, 40, |x, _| image::Rgb([if x < 40 { 250 } else { 5 }; 3]))
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut jpeg = out.into_inner();
+        let tiff = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut exif = vec![0xff, 0xe1];
+        exif.extend((tiff.len() as u16 + 8).to_be_bytes());
+        exif.extend(b"Exif\0\0");
+        exif.extend(tiff);
+        jpeg.splice(2..2, exif);
+        std::fs::write(&turned, jpeg).unwrap();
+        let mut settings = Settings {
+            upscale: Upscale::Lanczos,
+            upscale_factor: 2,
+            ..Default::default()
+        };
+        let copy = at_full_size(&turned, &settings).unwrap();
+        assert_eq!(copy.dimensions(), (40, 80));
+        assert!(copy.get_pixel(20, 10)[0] > 200 && copy.get_pixel(20, 70)[0] < 60);
+        // Wider than a view shows.
+        let wide = dir.path().join("wide.png");
+        image::RgbImage::new(9000, 2).save(&wide).unwrap();
+        assert_eq!(
+            at_full_size(&wide, &settings).unwrap().dimensions(),
+            (9000, 2)
+        );
+        // Its colours follow the setting.
+        let linear = crate::colour::tests::profile(1.0, "Linear RGB");
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(16, 16, image::Rgb([128; 3]))
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .unwrap();
+        let grey = dir.path().join("grey.jpg");
+        let jpeg = crate::colour::tests::jpeg_with_icc(&out.into_inner(), &linear, 300);
+        std::fs::write(&grey, jpeg).unwrap();
+        for on in [true, false] {
+            settings.colour_manage = on;
+            let copy = at_full_size(&grey, &settings).unwrap();
+            assert_eq!(copy.get_pixel(8, 8)[0] > 180, on);
+        }
     }
     fn request(path: PathBuf) -> Request {
         Request {

@@ -85,10 +85,19 @@ pub fn record(what: What, path: &Path, reason: impl std::fmt::Display) {
 /// A file moved, renamed or deleted while it was being read (by NoirView's
 /// own Move, for example) is not unreadable.
 fn gone(path: &Path, reason: &str) -> bool {
-    let missing = ["os error 2)", "os error 3)", "No such file or directory"]
+    was_missing(reason) && !path.exists()
+}
+/// A damaged file can make a decoder panic. That is an error like any other,
+/// so that the thread goes on with the next image.
+pub fn guarded<T>(work: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("The image is damaged")))
+}
+/// The file was not there as it was read.
+pub fn was_missing(reason: &str) -> bool {
+    ["os error 2)", "os error 3)", "No such file or directory"]
         .iter()
-        .any(|cause| reason.contains(cause));
-    missing && !path.exists()
+        .any(|cause| reason.contains(cause))
 }
 /// A file changed moments ago may not be whole yet (a generator or a copy
 /// still writing it): its failure is not reported. It is read again when it
