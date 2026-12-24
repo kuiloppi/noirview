@@ -88,6 +88,8 @@ pub enum Update {
     Error(String),
     /// The open folder was removed or renamed (moved to the Recycle Bin, too).
     FolderGone(PathBuf),
+    /// It is there again (a disk slow to wake, a rename undone).
+    FolderBack(PathBuf),
     /// A line for the diagnostic log (why the folder was listed or read again).
     Diagnostic(String),
 }
@@ -545,6 +547,7 @@ fn run_roots<F: Into<metadata::Found>>(
         return;
     };
     let library = roots.len() > 1;
+    let mut there: Vec<_> = roots.iter().map(|(f, _)| f.is_dir()).collect();
     let notifications = changes.clone();
     #[cfg(test)]
     let told_by_hand = TOLD_BY_HAND.get();
@@ -878,6 +881,10 @@ fn run_roots<F: Into<metadata::Found>>(
                         .entry(folder.clone())
                         .or_default() += 1;
                 }
+                if library && matches!(roots_changed(&roots, &mut there, send), RootsChanged::Back)
+                {
+                    return;
+                }
                 match scan_roots(&roots) {
                     Ok((scanned, _)) => {
                         if let Some(note) = skip_change(&mut skipped, &scanned) {
@@ -933,7 +940,7 @@ fn run_roots<F: Into<metadata::Found>>(
                     }
                     Err(_) if !library && !folder.exists() => {
                         send(Update::FolderGone(folder.clone()));
-                        return;
+                        return wait_for_return(&folder, &changes, current, send);
                     }
                     Err(e) => {
                         // Looked at the next time.
@@ -1048,10 +1055,69 @@ fn run_roots<F: Into<metadata::Found>>(
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 if !library && !folder.exists() {
                     send(Update::FolderGone(folder.clone()));
-                    return;
+                    return wait_for_return(&folder, &changes, current, send);
+                }
+                if library {
+                    match roots_changed(&roots, &mut there, send) {
+                        RootsChanged::Back => return,
+                        RootsChanged::Gone => {
+                            changes.list_again("list again: a folder is gone".into())
+                        }
+                        RootsChanged::No => {}
+                    }
                 }
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+enum RootsChanged {
+    No,
+    /// Its images leave the list.
+    Gone,
+    /// It is watched again by a new listing.
+    Back,
+}
+/// Whether one of several open folders went away or is there again since the
+/// last look (`there`), which is told of.
+fn roots_changed(
+    roots: &[(PathBuf, bool)],
+    there: &mut [bool],
+    send: &impl Fn(Update) -> bool,
+) -> RootsChanged {
+    let mut change = RootsChanged::No;
+    for ((folder, _), there) in roots.iter().zip(there) {
+        let before = std::mem::replace(there, folder.is_dir());
+        if *there && !before {
+            send(Update::FolderBack(folder.clone()));
+            return RootsChanged::Back;
+        }
+        if before && !*there {
+            send(Update::Warning(format!(
+                "Watched folder not available: {}",
+                model::shown_path(folder)
+            )));
+            change = RootsChanged::Gone;
+        }
+    }
+    change
+}
+/// Tells when the open folder that went away is there again.
+fn wait_for_return(
+    folder: &Path,
+    changes: &ChangeInbox,
+    current: &impl Fn() -> bool,
+    send: &impl Fn(Update) -> bool,
+) {
+    while current() {
+        if folder.is_dir() {
+            send(Update::FolderBack(folder.to_path_buf()));
+            return;
+        }
+        if let Err(crossbeam_channel::RecvTimeoutError::Disconnected) =
+            changes.signal.recv_timeout(FOLDER_CHECK)
+        {
+            return;
         }
     }
 }
@@ -3046,7 +3112,7 @@ mod tests {
         assert!(loader.accepts(&row(&loader)));
     }
     #[test]
-    fn a_removed_open_folder_is_reported() {
+    fn a_removed_open_folder_is_reported_and_so_is_its_return() {
         let parent = tempfile::tempdir().unwrap();
         let dir = parent.path().join("photos");
         fs::create_dir_all(&dir).unwrap();
@@ -3059,18 +3125,53 @@ mod tests {
         ) {}
         // Moved away (as to the Recycle Bin): no event names the folder itself.
         fs::rename(&dir, parent.path().join("elsewhere")).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            assert!(std::time::Instant::now() < deadline, "no FolderGone");
-            match loader.rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Update::FolderGone(path)) => {
-                    assert_eq!(path, dir);
-                    break;
+        let told = |back: bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(std::time::Instant::now() < deadline, "not told");
+                match loader.rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(Update::FolderGone(path)) if !back => return assert_eq!(path, dir),
+                    Ok(Update::FolderBack(path)) if back => return assert_eq!(path, dir),
+                    Ok(_) => assert!(!back),
+                    Err(e) => panic!("{e}"),
                 }
-                Ok(_) => {}
-                Err(e) => panic!("{e}"),
             }
-        }
+        };
+        told(false);
+        fs::rename(parent.path().join("elsewhere"), &dir).unwrap();
+        told(true);
+    }
+    #[test]
+    fn one_of_several_folders_going_away_and_coming_back_is_told() {
+        let parent = tempfile::tempdir().unwrap();
+        let [one, two] = ["one", "two"].map(|name| {
+            let dir = parent.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("a.bmp"), []).unwrap();
+            dir
+        });
+        let mut loader = FolderLoader::new(|| {});
+        loader.start_library(
+            vec![(one.clone(), false), (two.clone(), false)],
+            None,
+            false,
+        );
+        let until = |done: &dyn Fn(&Update) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(std::time::Instant::now() < deadline, "not told");
+                let update = loader.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                assert!(!matches!(update, Update::FolderGone(_) | Update::Error(_)));
+                if done(&update) {
+                    return;
+                }
+            }
+        };
+        until(&|u| matches!(u, Update::Complete(_)));
+        fs::rename(&two, parent.path().join("elsewhere")).unwrap();
+        until(&|u| matches!(u, Update::Files(f) if f.files.iter().eq([&one.join("a.bmp")])));
+        fs::rename(parent.path().join("elsewhere"), &two).unwrap();
+        until(&|u| matches!(u, Update::FolderBack(f) if f == &two));
     }
     #[test]
     fn switching_folders_discards_the_old_index_stream() {

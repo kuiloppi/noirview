@@ -47,6 +47,7 @@ mod resize;
 mod scale_bench;
 #[allow(dead_code)]
 mod scope;
+mod session_end;
 mod sorting;
 mod startup;
 mod state;
@@ -65,7 +66,10 @@ mod xpkeywords;
 
 fn main() -> eframe::Result {
     // `noirview --watch`: the background folder watcher, without a window.
-    let args: Vec<String> = std::env::args().collect();
+    // (Lossy: the name of an image to open may not be valid text.)
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if args.iter().any(|a| a == "--watch") {
         std::process::exit(watch::control::headless(&args));
     }
@@ -143,13 +147,59 @@ fn main() -> eframe::Result {
             .with_min_inner_size([800.0, 540.0]),
         ..Default::default()
     };
-    let result = eframe::run_native(
-        "NoirView",
-        options,
-        Box::new(|cc| Ok(Box::new(app::Viewer::new(cc)))),
-    );
-    if let (Err(e), Some(d)) = (&result, &data) {
-        let _ = std::fs::write(d.join("noirview-error.txt"), format!("{e}"));
+    let run = || {
+        eframe::run_native(
+            "NoirView",
+            options,
+            Box::new(|cc| Ok(Box::new(app::Viewer::new(cc)))),
+        )
+    };
+    let details = data.map(|d| d.join("noirview-error.txt"));
+    let place = (details.as_ref())
+        .map(|d| format!("\n\nWhat happened is in the file\n{}", d.display()))
+        .unwrap_or_default();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            if let Some(d) = &details {
+                let _ = std::fs::write(d, format!("{e}"));
+            }
+            // The graphics chosen gave no window: another start takes the next.
+            if !(trying.is_some_and(|t| t.exists()) && start_again()) {
+                // OpenGL may work the next time (a driver was being updated).
+                if let Some(u) = &gl_unavailable {
+                    let _ = std::fs::remove_file(u);
+                }
+                tell_end(&format!("NoirView cannot go on:\n{e}{place}"));
+            }
+            Err(e)
+        }
+        Err(_) => {
+            tell_end(&format!("NoirView stopped because of an error.{place}"));
+            std::process::exit(101);
+        }
     }
-    result
+}
+fn start_again() -> bool {
+    std::env::current_exe().is_ok_and(|exe| {
+        std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .spawn()
+            .is_ok()
+    })
+}
+/// Why NoirView ended, in a window of the system's: its own is gone.
+fn tell_end(text: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+        };
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let title = windows_sys::core::w!("NoirView");
+        let style = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title, style) };
+    }
+    #[cfg(not(windows))]
+    eprintln!("{text}");
 }

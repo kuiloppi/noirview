@@ -1,6 +1,6 @@
 [package]
 name = "noirview"
-version = "0.1.179"
+version = "0.1.180"
 edition = "2021"
 rust-version = "1.89"
 description = "A quiet, GPU-rendered image viewer for Windows"
@@ -28,6 +28,8 @@ rand = "0.8"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-wav", "symphonia-flac", "symphonia-vorbis"] }
 serde = { version = "1", features = ["derive"] }
+# rodio's Ogg Vorbis comes without the reader of Ogg files.
+symphonia = { version = "0.5", default-features = false, features = ["ogg"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"

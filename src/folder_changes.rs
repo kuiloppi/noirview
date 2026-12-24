@@ -205,6 +205,16 @@ impl ChangeInbox {
         drop(pending);
         let _ = self.tx.try_send(());
     }
+    /// The folders are listed again, without reading the images again.
+    pub fn list_again(&self, reason: String) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.reason.get_or_insert(reason);
+        pending.rescan = true;
+        pending.since.get_or_insert(Instant::now());
+        self.revisions.0.lock().unwrap().serial += 1;
+        drop(pending);
+        let _ = self.tx.try_send(());
+    }
     pub fn look(&self) {
         let mut pending = self.pending.lock().unwrap();
         pending.look = true;

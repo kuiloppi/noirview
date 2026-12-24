@@ -827,6 +827,8 @@ enum Event {
     ThumbnailCacheCleared(Result<(), String>),
     FirstViewsCleared(Result<(), String>),
     ThumbnailCacheFlushed,
+    /// Windows shuts down or the user signs out: NoirView is ended in a moment.
+    SessionEnds,
     Recovered(Vec<(PathBuf, PathBuf)>, Vec<String>),
     /// Folders a move into was not finished the last time.
     MovesLeft(Vec<PathBuf>),
@@ -3324,6 +3326,8 @@ fn tag_picker_ui(
     }
     actions
 }
+/// What is told of the open folder as it goes away (not said once it is back).
+const FOLDER_GONE: &str = "The open folder was removed or renamed";
 
 /// Where the move history's Show or Open left from: the floating Back
 /// button opens it again (the folder or watched folders, the image, the
@@ -3440,6 +3444,8 @@ pub struct Viewer {
     tag_jobs: Option<std::sync::mpsc::Sender<TagJob>>,
     /// Closing waits for the queued saves.
     close_when_saved: bool,
+    /// When Windows told that it is ending the session.
+    session_end: Option<Instant>,
     /// The closing notice was put away (closing still waits).
     close_notice_hidden: bool,
     /// The keyword saving note shown without a save, to place it.
@@ -3676,6 +3682,10 @@ pub struct Viewer {
     /// The floating Back button's return point, and the one being opened.
     back: Option<BackPoint>,
     back_restore: Option<BackPoint>,
+    /// What was open in the folder that went away, for when it is back.
+    gone: Option<BackPoint>,
+    /// The open folder is there again: opened once nothing else is under way.
+    folder_back: Option<PathBuf>,
     /// The grid page to show in the folder being opened (a restart).
     reopen_page: Option<Vec<PathBuf>>,
     back_area_revision: u64,
@@ -3755,6 +3765,8 @@ pub struct Viewer {
     paused: bool,
     slide_suspended: bool,
     last_slide: Instant,
+    /// Since when the slideshow has waited for its image to load.
+    slide_loading: Option<Instant>,
     /// The floating trash button, in the single image view and in the grid
     /// (each on or off by itself).
     delete_float_single: bool,
@@ -3788,6 +3800,8 @@ pub struct Viewer {
     /// Where the image was drawn last frame (the mark goes at its corner).
     image_rect: Option<Rect>,
     dialog: Option<Dialog>,
+    /// What background work has to tell once the open dialog is answered.
+    dialogs_waiting: std::collections::VecDeque<Dialog>,
     keyword_editor: Option<(PathBuf, String)>,
     keyword_loading: Option<PathBuf>,
     keyword_request: u64,
@@ -3842,7 +3856,12 @@ impl Viewer {
                 })
             })
             .unwrap_or_else(|| "GPU unavailable".into());
-        Self::bootstrap(cc.egui_ctx.clone(), gpu, initial_cli, startup)
+        let viewer = Self::bootstrap(cc.egui_ctx.clone(), gpu, initial_cli, startup);
+        let tx = viewer.tx.clone();
+        crate::session_end::listen(move || {
+            let _ = tx.send(Event::SessionEnds);
+        });
+        viewer
     }
     fn bootstrap(
         ctx: egui::Context,
@@ -3908,6 +3927,7 @@ impl Viewer {
             tag_pending: HashMap::new(),
             tag_jobs: None,
             close_when_saved: false,
+            session_end: None,
             close_notice_hidden: false,
             save_note_preview: false,
             history_picks: HashSet::new(),
@@ -4031,6 +4051,8 @@ impl Viewer {
             grid_jump_page: None,
             back: None,
             back_restore: None,
+            gone: None,
+            folder_back: None,
             reopen_page: None,
             back_area_revision: 0,
             grid: false,
@@ -4080,6 +4102,7 @@ impl Viewer {
             paused: false,
             slide_suspended: false,
             last_slide: Instant::now(),
+            slide_loading: None,
             delete_float_single: false,
             delete_float_grid: false,
             restore_place: None,
@@ -4096,6 +4119,7 @@ impl Viewer {
             grid_row_height: 0.,
             image_rect: None,
             dialog: None,
+            dialogs_waiting: Default::default(),
             keyword_editor: None,
             keyword_loading: None,
             keyword_request: 0,
@@ -4141,7 +4165,8 @@ impl Viewer {
             }
             Err(error) => {
                 self.persist_allowed = false;
-                self.dialog = Some(Dialog::Unreadable(error));
+                let open = self.dialog.replace(Dialog::Unreadable(error));
+                self.dialogs_waiting.extend(open);
             }
         }
         // (No backup or new library would help.)
@@ -4785,6 +4810,37 @@ impl Viewer {
             self.back_restore = Some(point);
         }
     }
+    /// The open folder went away and is there again (a disk slow to wake, a
+    /// rename undone): it opens as it was.
+    fn open_returned(&mut self, folder: PathBuf) {
+        let point = self.gone.take();
+        if self.pending_open.is_some() {
+            return;
+        }
+        let image = point.as_ref().and_then(|p| p.image.clone());
+        match (self.library.clone(), self.folder.clone()) {
+            (Some(roots), _) if roots.iter().any(|(f, _)| *f == folder) => {
+                if roots.len() > 1 {
+                    // The others are shown: its images join them.
+                    self.relist();
+                    return;
+                }
+                self.open_library(roots, image, false);
+            }
+            (None, Some(open)) if open == folder && self.files.is_empty() => {
+                self.open_request(folder, false, image);
+            }
+            _ => return,
+        }
+        self.back_restore = point;
+        self.center_notice = None;
+        let gone = |d: &Dialog| matches!(d, Dialog::Error(e) if e.starts_with(FOLDER_GONE));
+        self.dialogs_waiting.retain(|d| !gone(d));
+        if self.dialog.as_ref().is_some_and(gone) {
+            self.dialog = self.dialogs_waiting.pop_front();
+        }
+        self.notify("The open folder is back");
+    }
     /// The Back point is in the list open now (a Show within it).
     fn in_this_list(&self, point: &BackPoint) -> bool {
         point.library == self.library && point.folder == self.folder
@@ -5110,6 +5166,7 @@ impl Viewer {
                 Update::Warning(message) => self.notify(message),
                 Update::Diagnostic(message) => self.log_line(&format!("folder: {message}")),
                 Update::FolderGone(path) => {
+                    self.gone = self.back_point();
                     // Nothing left to show: the list empties, the reason is said once.
                     self.loading = false;
                     self.index_progress = None;
@@ -5120,27 +5177,30 @@ impl Viewer {
                     self.rebuild();
                     self.changed();
                     if self.lib.settings.folder_gone_window {
-                        self.dialog = Some(Dialog::Error(format!(
-                            "The open folder was removed or renamed:\n{}\n\nIts images are no longer shown. Open another folder to continue.",
+                        self.tell(Dialog::Error(format!(
+                            "{FOLDER_GONE}:\n{}\n\nIts images are no longer shown. Open another folder to continue.",
                             path.display()
                         )));
                     } else {
                         self.center_notice = Some((
-                            format!(
-                                "The open folder was removed or renamed:\n{}",
-                                path.display()
-                            ),
+                            format!("{FOLDER_GONE}:\n{}", path.display()),
                             Instant::now(),
                         ));
                         self.tx.ctx.request_repaint();
                     }
                 }
+                Update::FolderBack(path) => self.folder_back = Some(path),
                 Update::Error(message) => {
                     self.loading = false;
                     self.index_progress = None;
-                    self.dialog = Some(Dialog::Error(message));
+                    self.tell(Dialog::Error(message));
                     self.rebuild();
                 }
+            }
+        }
+        if !self.busy {
+            if let Some(path) = self.folder_back.take() {
+                self.open_returned(path);
             }
         }
         if let Some(delay) = self.folders.next_wake() {
@@ -5483,6 +5543,7 @@ impl Viewer {
                 Panel::None
             };
             self.last_slide = Instant::now();
+            self.slide_loading = None;
             self.changed();
         }
     }
@@ -5660,6 +5721,7 @@ impl Viewer {
                         }
                     }
                 }
+                Event::SessionEnds => self.close_for_session_end(),
                 Event::ThumbnailCacheFlushed => {
                     self.close_allowed = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -5837,7 +5899,7 @@ impl Viewer {
                             self.keyword_editor =
                                 Some((path, tags.into_iter().collect::<Vec<_>>().join("\n")))
                         }
-                        Err(message) => self.dialog = Some(Dialog::Error(message)),
+                        Err(message) => self.tell(Dialog::Error(message)),
                     }
                 }
                 Event::TagProgress => {
@@ -5911,7 +5973,7 @@ impl Viewer {
                     if report.errors.is_empty() {
                         self.notify(saved_text(&report, removed));
                     } else {
-                        self.dialog = Some(Dialog::Error(report.errors.join("\n")));
+                        self.tell(Dialog::Error(report.errors.join("\n")));
                     }
                     if self.filter.active() {
                         // Not rebuild(): the grid page, the Shuffle round
@@ -5956,7 +6018,7 @@ impl Viewer {
                         self.notify(format!("Moved {} image(s) to Recycle Bin", done.len()));
                     }
                     if !errors.is_empty() {
-                        self.dialog = Some(Dialog::Error(errors.join("\n")));
+                        self.tell(Dialog::Error(errors.join("\n")));
                     }
                 }
                 Event::Restored(done, errors) => {
@@ -6033,9 +6095,9 @@ impl Viewer {
                         }
                     }
                     if !report.conflict.is_empty() {
-                        self.dialog = Some(Dialog::Conflict(report.conflict));
+                        self.tell(Dialog::Conflict(report.conflict));
                     } else if let Some(e) = report.error {
-                        self.dialog = Some(Dialog::Error(e));
+                        self.tell(Dialog::Error(e));
                     }
                 }
                 Event::State(Notice::Saved(result, flushing)) => match result {
@@ -6102,8 +6164,7 @@ impl Viewer {
                                     self.close_failed(format!("{saved}\n\n{problem}"), true)
                                 }
                                 Some(problem) => {
-                                    self.dialog =
-                                        Some(Dialog::Error(format!("{saved}\n\n{problem}")))
+                                    self.tell(Dialog::Error(format!("{saved}\n\n{problem}")))
                                 }
                             }
                         }
@@ -6113,7 +6174,7 @@ impl Viewer {
                             if self.closing {
                                 self.close_failed(e, true);
                             } else {
-                                self.dialog = Some(Dialog::Error(e));
+                                self.tell(Dialog::Error(e));
                             }
                         }
                     }
@@ -6181,12 +6242,12 @@ impl Viewer {
                         Err(e) => {
                             self.dirty = self.persist_allowed;
                             self.relist();
-                            self.dialog = Some(Dialog::Error(e));
+                            self.tell(Dialog::Error(e));
                         }
                     }
                 }
                 Event::State(Notice::Cleaned(result)) => {
-                    self.dialog = Some(match result {
+                    self.tell(match result {
                         Ok(done) => Dialog::Report(
                             "Library cleaned up",
                             format!(
@@ -6206,7 +6267,7 @@ impl Viewer {
                     });
                 }
                 Event::IndexChecked(result) => {
-                    self.dialog = Some(match result {
+                    self.tell(match result {
                         Ok(text) => Dialog::Report("Keyword index check", text),
                         Err(e) => Dialog::Error(format!("Keyword index check failed: {e}")),
                     });
@@ -6235,7 +6296,7 @@ impl Viewer {
                         });
                     }
                     if !errors.is_empty() {
-                        self.dialog = Some(Dialog::Error(errors.join("\n")));
+                        self.tell(Dialog::Error(errors.join("\n")));
                     }
                 }
             }
@@ -6331,11 +6392,38 @@ impl Viewer {
     }
     /// A close request: waits for work that must not be cut short, and
     /// closes by itself once the keywords queued are saved.
+    fn session_ends(&self) -> bool {
+        (self.session_end).is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+    }
+    /// Windows is about to end NoirView: it closes with the last changes saved,
+    /// without questions or what may take long (a backup).
+    fn close_for_session_end(&mut self) {
+        self.session_end = Some(Instant::now());
+        // Keywords being saved go on at the next start, after the file at hand.
+        self.tag_control.paused.store(true, Ordering::SeqCst);
+        if self.busy || self.backup_busy {
+            // That goes on for as long as Windows lets it.
+            self.keep_round();
+            self.keep_page();
+            if let Some(writer) = self.writer.as_mut().filter(|_| self.persist_allowed) {
+                if writer.flush(&mut self.lib).is_ok() {
+                    self.dirty = false;
+                }
+            }
+        }
+        self.close_when_saved = true;
+        self.close_notice_hidden = true;
+        self.tx.ctx.request_repaint();
+    }
     fn handle_close(&mut self, ctx: &egui::Context) {
         self.keep_tag_progress(false);
+        let working = self.session_ends() && (self.busy || self.backup_busy);
         // Saved, or paused between two files (the rest goes on at the next
         // start): the close asked for goes ahead.
-        if self.close_when_saved && (self.tag_saving.is_none() || self.tag_control.idle()) {
+        if self.close_when_saved
+            && !working
+            && (self.tag_saving.is_none() || self.tag_control.idle())
+        {
             self.close_when_saved = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if self.close_when_saved {
@@ -6360,7 +6448,10 @@ impl Viewer {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_when_saved = true;
                 self.close_notice_hidden = false;
-            } else if self.lib.settings.backup_exit && self.persist_allowed && self.writer.is_some()
+            } else if self.lib.settings.backup_exit
+                && self.persist_allowed
+                && self.writer.is_some()
+                && !self.session_ends()
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.closing = true;
@@ -7290,7 +7381,7 @@ impl Viewer {
             self.notify(format!("Restored {} image(s) from Recycle Bin", done.len()));
         }
         if !errors.is_empty() {
-            self.dialog = Some(Dialog::Error(errors.join("\n")));
+            self.tell(Dialog::Error(errors.join("\n")));
         }
     }
     /// A button that does one thing when clicked and another when held
@@ -8017,6 +8108,11 @@ impl Viewer {
     /// Closing stops here: the user tries again, closes anyway or stays.
     fn close_failed(&mut self, message: String, backup: bool) {
         self.closing = false;
+        if self.session_ends() {
+            // Nobody answers now: tried again for as long as there is time.
+            self.close_when_saved = true;
+            return;
+        }
         self.dialog = Some(Dialog::CloseFailed { message, backup });
     }
     /// Fullscreen with Settings → Display → Fullscreen shows only the image.
@@ -8685,6 +8781,7 @@ impl Viewer {
                 None
             };
             let shown = frame.unwrap_or(texture.id());
+            self.slide_loading = None;
             self.previous_image = self
                 .lib
                 .settings
@@ -8819,6 +8916,14 @@ impl Viewer {
                 magnifier_delay,
             );
             let failure = self.images.failure(&key);
+            // An image's time in a slideshow starts when it is seen: a large
+            // one could pass by unseen. (One that never comes is not waited for.)
+            if self.slideshow && failure.is_none() {
+                let now = Instant::now();
+                if now.duration_since(*self.slide_loading.get_or_insert(now)) < SLIDE_WAIT {
+                    self.last_slide = now;
+                }
+            }
             // The previous image stays until this one is ready (only while it
             // is still in the list: not after it was deleted or filtered out).
             let previous = self
@@ -13011,15 +13116,15 @@ impl Viewer {
                 if self.hover.icon(
                     ui,
                     Icon::Music,
-                    if self.music.playing {
+                    if self.music.playing() {
                         "Pause ♫"
                     } else {
                         "Play ♫"
                     },
-                    self.music.playing,
+                    self.music.playing(),
                     !s.music.is_empty(),
                 ) {
-                    self.music.toggle();
+                    self.music.toggle(ui.ctx());
                 }
             }
             "fullscreen" => {
@@ -17545,7 +17650,12 @@ impl Viewer {
                     s.music.remove(i);
                 }
                 if let Some(track) = self.music.track() {
-                    h.note(ui, format!("Current: {track}"));
+                    let state = if self.music.playing() {
+                        "Playing"
+                    } else {
+                        "Paused"
+                    };
+                    h.note(ui, format!("{state}: {track}"));
                 }
             }
             8 => {
@@ -18206,7 +18316,27 @@ impl Viewer {
             ctx.request_repaint();
         });
     }
+    /// Opens a dialog from background work: a question that is open is not
+    /// taken from under the pointer, and an error does not hide another one.
+    fn tell(&mut self, dialog: Dialog) {
+        match (self.dialog.as_mut(), dialog) {
+            (None, dialog) => self.dialog = Some(dialog),
+            (Some(Dialog::Error(open)), Dialog::Error(more)) => {
+                if !open.contains(&more) {
+                    open.push_str("\n\n");
+                    open.push_str(&more);
+                }
+            }
+            (Some(_), dialog) => {
+                self.dialogs_waiting.push_back(dialog);
+                self.tx.ctx.request_repaint();
+            }
+        }
+    }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_none() {
+            self.dialog = self.dialogs_waiting.pop_front();
+        }
         if let Some(dialog) = self.dialog.clone() {
             let mut close = false;
             egui::Modal::new(Id::new("confirmation")).show(ctx,|ui|{ui.set_max_width(540.);match dialog.clone(){
@@ -19722,7 +19852,11 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             }
         }
         let s = &self.lib.settings;
-        let start = s.watch_folders && s.watch_background && !s.watched_folders.is_empty();
+        // (Windows lets no program start as the session ends.)
+        let start = s.watch_folders
+            && s.watch_background
+            && !s.watched_folders.is_empty()
+            && !self.session_ends();
         let exe = std::env::current_exe().ok();
         move || {
             if let Some(handle) = handle {
@@ -20365,6 +20499,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         }
     }
 }
+/// How long a slideshow waits for an image that is loading.
+const SLIDE_WAIT: Duration = Duration::from_secs(60);
 /// The fullscreen dot or ring pointer as set.
 fn pointer_look(s: &Settings) -> crate::pointer::Look {
     let [r, g, b, a] = s.pointer_dot_color;
@@ -20548,8 +20684,7 @@ impl eframe::App for Viewer {
             self.lib.settings.music_shuffle,
             self.lib.settings.volume,
         );
-        self.music.tick();
-        if let Some(e) = self.music.error.take() {
+        if let Some(e) = self.music.take_error() {
             self.notify(e);
         }
         self.edges(ctx);
@@ -20751,9 +20886,6 @@ impl eframe::App for Viewer {
                 crate::repaint::TOAST_LIFETIME,
                 now,
             ));
-        }
-        if self.music.playing {
-            ctx.request_repaint_after(Duration::from_millis(250));
         }
         if self.lib.settings.backup_schedule && self.lib.settings.backup_days.iter().any(|v| *v) {
             let mut delay = crate::repaint::next_minute(chrono::Local::now());
@@ -22784,6 +22916,70 @@ mod tests {
         settle(&mut b);
         assert!(b.close_allowed && b.dialog.is_none());
         stopped(a);
+    }
+    #[test]
+    fn the_last_changes_are_saved_as_windows_ends_the_session() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = data_store(dir.path());
+        // A frame; true: the window closes.
+        let mut asked = false;
+        let mut frame = |v: &mut Viewer| {
+            let events = if std::mem::take(&mut asked) {
+                vec![egui::ViewportEvent::Close]
+            } else {
+                vec![]
+            };
+            let info = egui::ViewportInfo {
+                events,
+                ..Default::default()
+            };
+            let raw = egui::RawInput {
+                viewports: std::iter::once((egui::ViewportId::ROOT, info)).collect(),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                v.poll(ctx);
+                v.handle_close(ctx);
+            });
+            for command in &out.viewport_output[&egui::ViewportId::ROOT].commands {
+                match command {
+                    egui::ViewportCommand::Close => asked = true,
+                    egui::ViewportCommand::CancelClose => {}
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            asked && v.close_allowed
+        };
+        for work in [false, true] {
+            let mut v = started(&ctx, &store);
+            v.lib.settings.backup_exit = true;
+            v.lib.settings.volume = if work { 0.25 } else { 0.5 };
+            // A move under way is not cut short by NoirView itself.
+            v.busy = work;
+            v.tx.send(Event::SessionEnds).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            let saved = |volume: f32| store.load().is_ok_and(|l| l.settings.volume == volume);
+            if work {
+                while !saved(0.25) {
+                    assert!(!frame(&mut v), "the move goes on");
+                    assert!(Instant::now() < end, "not saved");
+                }
+                for _ in 0..5 {
+                    assert!(!frame(&mut v), "the move goes on");
+                }
+                v.busy = false;
+            }
+            while !frame(&mut v) {
+                assert!(Instant::now() < end, "it does not close");
+            }
+            assert!(v.dialog.is_none());
+            assert!(saved(v.lib.settings.volume));
+            assert!(!dir.path().join("backups").exists(), "no backup now");
+            v.writer.take().unwrap().shutdown();
+            v.folders.cancel();
+        }
     }
     #[test]
     fn a_missing_additional_backup_location_neither_repeats_nor_blocks() {
@@ -27305,6 +27501,66 @@ mod tests {
         assert!(!draws(&mut v), "{gone:?} is no longer in the list");
     }
     #[test]
+    fn an_error_waits_for_the_open_question_and_hides_no_other_error() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let image = PathBuf::from("a.jpg");
+        v.dialog = Some(Dialog::Delete(vec![image]));
+        let failed = |text: &str| Event::State(Notice::BackedUp(Err(text.into()), None));
+        for event in [failed("first"), failed("second")] {
+            v.tx.send(event).unwrap();
+            v.poll(&ctx);
+        }
+        assert!(matches!(v.dialog, Some(Dialog::Delete(_))));
+        let frame = |v: &mut Viewer| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| v.dialogs(ctx));
+        };
+        frame(&mut v);
+        assert!(matches!(v.dialog, Some(Dialog::Delete(_))));
+        v.dialog = None;
+        frame(&mut v);
+        assert!(matches!(&v.dialog, Some(Dialog::Error(e)) if e == "first"));
+        // The open error takes in those that come now, each once.
+        v.tell(Dialog::Error("third".into()));
+        v.tell(Dialog::Error("third".into()));
+        assert!(matches!(&v.dialog, Some(Dialog::Error(e)) if e == "first\n\nthird"));
+        v.dialog = None;
+        frame(&mut v);
+        assert!(matches!(&v.dialog, Some(Dialog::Error(e)) if e == "second"));
+        v.dialog = None;
+        frame(&mut v);
+        assert!(v.dialog.is_none());
+    }
+    #[test]
+    fn a_slides_time_starts_when_its_image_is_seen() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.files = (0..3).map(|n| format!("{n}.jpg").into()).collect();
+        v.current = Some(v.files[0].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.images.insert_full_texture(&ctx, &v.files[0].clone());
+        v.toggle_slideshow();
+        let Some(past) = Instant::now().checked_sub(SLIDE_WAIT + Duration::from_secs(5)) else {
+            return; // (a computer started moments ago)
+        };
+        // Whether the time starts again as `image` is drawn.
+        let again = |v: &mut Viewer, image: usize| {
+            v.current = Some(v.files[image].clone());
+            v.last_slide = past;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| v.central(ctx));
+            v.last_slide != past
+        };
+        assert!(!again(&mut v, 0), "a loaded image's time goes on");
+        assert!(again(&mut v, 1), "still loading");
+        assert!(again(&mut v, 1), "still loading");
+        v.slide_loading = Some(past);
+        assert!(!again(&mut v, 1), "one that never comes is passed over");
+        assert!(!again(&mut v, 0) && v.slide_loading.is_none());
+        v.toggle_slideshow();
+        assert!(!again(&mut v, 1), "no slideshow");
+    }
+    #[test]
     fn the_paint_summary_separates_frames_with_uploads() {
         let p = eframe::noirview_diag::PaintStats {
             upload_frames: 2,
@@ -27924,6 +28180,93 @@ mod tests {
         for c in texts.flat_map(|t| t.chars().collect::<Vec<_>>()) {
             assert!(ctx.fonts(|f| f.has_glyph(&font, c)), "{c}");
         }
+    }
+    /// A disk that answers late, or a folder renamed and named back: the
+    /// images are shown again as they were, without opening the folder.
+    #[test]
+    fn a_folder_that_comes_back_opens_as_it_was() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::model::real_path(dir.path());
+        let folder = root.join("photos");
+        let away = root.join("away");
+        std::fs::create_dir(&folder).unwrap();
+        for n in 0..30 {
+            let image = folder.join(format!("{n:02}.png"));
+            image::RgbImage::new(8, 8).save(image).unwrap();
+        }
+        let mut v = viewer(&ctx);
+        v.lib.settings.grid_page_order = crate::model::Order::Sequential;
+        v.lib.settings.grid_round_full = false;
+        v.lib.settings.thumbnail_count = 7;
+        v.lib.settings.folder_gone_window = false;
+        v.lib.last_folder = Some(folder.clone());
+        v.lib.last_grid = true;
+        v.grid = true;
+        let until = |v: &mut Viewer, done: &dyn Fn(&Viewer) -> bool| {
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    v.poll(ctx);
+                    v.retire.pump();
+                    v.begin_open();
+                    v.poll_folder(ctx);
+                    v.poll_view(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| v.draw_grid(ui));
+                });
+                if done(v) {
+                    return;
+                }
+                assert!(Instant::now() < end, "{} images", v.files.len());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let settled = |v: &Viewer| {
+            v.files.len() == 30
+                && v.pending_open.is_none()
+                && v.last_index.is_some()
+                && !v.view_pending
+                && !v.sorting
+                && v.grid_jump_to.is_none()
+        };
+        assert!(v.reopen_last());
+        until(&mut v, &settled);
+        for _ in 0..2 {
+            v.grid_page(true);
+        }
+        until(&mut v, &settled);
+        let page = v.page_paths().0;
+        assert_eq!(page.first(), Some(&folder.join("14.png")));
+        std::fs::rename(&folder, &away).unwrap();
+        until(&mut v, &|v| v.files.is_empty());
+        assert!(v.center_notice.is_some());
+        // Not in the middle of other work.
+        v.busy = true;
+        std::fs::rename(&away, &folder).unwrap();
+        until(&mut v, &|v| v.folder_back.is_some());
+        assert!(v.files.is_empty());
+        v.busy = false;
+        until(&mut v, &settled);
+        assert_eq!(v.page_paths().0, page);
+        assert!(v.center_notice.is_none() && v.dialog.is_none());
+        // Another folder opened meanwhile stays open. (Told of in a window.)
+        v.lib.settings.folder_gone_window = true;
+        for back in [true, false] {
+            std::fs::rename(&folder, &away).unwrap();
+            until(&mut v, &|v| v.files.is_empty() && v.dialog.is_some());
+            if back {
+                std::fs::rename(&away, &folder).unwrap();
+                until(&mut v, &settled);
+                assert!(v.dialog.is_none());
+            }
+        }
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        v.open(other.clone());
+        until(&mut v, &|v| v.folder.as_ref() == Some(&other));
+        v.folder_back = Some(folder.clone());
+        until(&mut v, &|v| v.folder_back.is_none());
+        assert!(v.pending_open.is_none() && v.folder.as_ref() == Some(&other));
     }
     /// The grid page open at the close is there after a restart, whatever
     /// the page order, also when the list is sorted after it was read.
