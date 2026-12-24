@@ -372,7 +372,14 @@ impl DirectorySource {
         let root = &self.roots[i];
         let shared = self.inbox.clone();
         let all = self.roots.clone();
+        let path = model::long_path(&root.path);
+        let long = matches!(path, std::borrow::Cow::Owned(_));
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let event = if long {
+                model::plain_event(event)
+            } else {
+                event
+            };
             let (lock, wake) = &*shared;
             let mut inbox = lock.lock().unwrap();
             let event = match event {
@@ -432,7 +439,7 @@ impl DirectorySource {
         } else {
             RecursiveMode::NonRecursive
         };
-        watcher.and_then(|mut w| w.watch(&root.path, mode).map(|()| w))
+        watcher.and_then(|mut w| w.watch(&path, mode).map(|()| w))
     }
 }
 impl ChangeSource for DirectorySource {

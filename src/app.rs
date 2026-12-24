@@ -1000,6 +1000,8 @@ enum Dialog {
     Error(String),
     /// The library could not be read at start: a backup, or a new one?
     Unreadable(String),
+    /// NoirView may not write in its data folder (which one, and why).
+    NoDataFolder(String),
     /// Closing: the library, or (`backup`) only the backup made on closing,
     /// could not be saved. Close anyway?
     CloseFailed {
@@ -1294,12 +1296,17 @@ impl Hover {
         color: Option<Color32>,
         danger: bool,
     ) -> egui::Response {
+        const SIDE: f32 = 38.;
+        // A Ui of its own (its id) does not go to the next row by itself.
+        if ui.layout().main_wrap() && ui.available_size_before_wrap().x < SIDE {
+            ui.end_row();
+        }
         let response = ui
             .push_id(label, |ui| {
                 ui.add_enabled(
                     enabled,
                     egui::Button::new("")
-                        .min_size(Vec2::splat(38.))
+                        .min_size(Vec2::splat(SIDE))
                         .frame(false),
                 )
             })
@@ -1346,6 +1353,9 @@ impl Hover {
         color: Option<Color32>,
         truncate: bool,
     ) -> egui::Response {
+        if path.as_os_str().is_empty() {
+            return self.note(ui, RichText::new(format!("{prefix}(none)")).color(MUTED));
+        }
         let job = path_label(ui, prefix, path, file, tail, color);
         self.job_note(ui, job, truncate)
     }
@@ -1890,6 +1900,68 @@ fn shortened_path(path: &Path, fits: impl Fn(&Path) -> bool) -> PathBuf {
             n => ending(n - 1),
         })
 }
+/// The room for a window's contents when its heading and margins are in view.
+fn below_heading(ctx: &egui::Context) -> f32 {
+    (ctx.screen_rect().height() - 90.).max(100.)
+}
+/// A window that is never larger than the program's own, whatever size it
+/// was given while that was larger.
+fn window_within<'a>(
+    ctx: &egui::Context,
+    title: &'static str,
+    title_bar: bool,
+) -> egui::Window<'a> {
+    let margin = ctx.style().spacing.window_margin.sum();
+    let bar = if title_bar { 36. } else { 0. };
+    let edges = margin + Vec2::new(4., 4. + bar);
+    let room = (ctx.screen_rect().size() - edges).max(Vec2::splat(100.));
+    egui::Window::new(title).title_bar(title_bar).max_size(room)
+}
+/// What the ? button tells.
+fn help_texts(ui: &mut egui::Ui, shortcuts: &std::collections::BTreeMap<String, String>) {
+    ui.label("Open a folder or drop an image into the window. Scroll to browse. Double-click the image for fullscreen.");
+    ui.separator();
+    for text in [
+        "Move to the bottom activation edge to reveal the floating toolbar. Leave the edge and return to hide it.",
+        "Tags: + creates My tags. Additional includes image keywords with yellow borders. Tags wrap upward at the configured maximum width. Select words, then Save keywords. Lock keeps the panel visible across images.",
+        "Grid: click to mark images for deletion, or enable Tags to select images for batch tagging. Red-bordered images cannot receive tags.",
+        "Slideshow: the top edge pauses / resumes. Side edges and the mouse wheel still browse.",
+    ] {
+        ui.label(text);
+    }
+    ui.separator();
+    egui::Grid::new("help_shortcuts")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (action, key) in shortcuts {
+                ui.label(key);
+                ui.label(action);
+                ui.end_row();
+            }
+        });
+    ui.separator();
+    ui.label("Animated GIF, PNG and WebP images play in the single image view and in the big image from the grid; grid thumbnails show the first frame. AI upscaling needs a compatible ONNX model (Settings, Upscaling).");
+}
+/// Hours and minutes, as a clock has them.
+fn two_digits(n: f64, _: std::ops::RangeInclusive<usize>) -> String {
+    format!("{n:02.0}")
+}
+/// The actions whose key does nothing, or something else as well, and why.
+fn wrong_shortcuts(
+    shortcuts: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let key = |name: &str| egui::Key::from_name(name);
+    let wrong = |(action, name): (&String, &String)| {
+        let Some(own) = key(name) else {
+            return Some((action.clone(), "Unknown key".into()));
+        };
+        let other = shortcuts
+            .iter()
+            .find(|(a, n)| *a != action && key(n) == Some(own))?;
+        Some((action.clone(), format!("The same key as {}", other.0)))
+    };
+    shortcuts.iter().filter_map(wrong).collect()
+}
 fn path_label(
     ui: &egui::Ui,
     prefix: &str,
@@ -2266,14 +2338,15 @@ fn set_app_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 /// Clickable text without a button's frame: no box on hover or when chosen,
-/// only the text's colour changes (chosen: green, hovered: bright).
+/// only the text's colour changes (chosen: green, hovered: bright). Cut to
+/// the room there is where the style says so.
 fn plain_text_link(ui: &mut egui::Ui, text: String, chosen: bool, enabled: bool) -> egui::Response {
-    let galley = egui::WidgetText::from(text).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Button,
-    );
+    let (wrap, room) = match ui.style().wrap_mode {
+        Some(egui::TextWrapMode::Truncate) => (egui::TextWrapMode::Truncate, ui.available_width()),
+        _ => (egui::TextWrapMode::Extend, f32::INFINITY),
+    };
+    let galley =
+        egui::WidgetText::from(text).into_galley(ui, Some(wrap), room, egui::TextStyle::Button);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -4047,6 +4120,10 @@ impl Viewer {
     }
     fn install_library(&mut self, loaded: Loaded, ctx: &egui::Context) {
         self.store = loaded.store;
+        let refused = match &self.store {
+            Some(store) => store.refused(),
+            None => loaded.library.as_ref().err().cloned(),
+        };
         match loaded.library {
             Ok(lib) => {
                 self.lib = lib;
@@ -4066,6 +4143,10 @@ impl Viewer {
                 self.persist_allowed = false;
                 self.dialog = Some(Dialog::Unreadable(error));
             }
+        }
+        // (No backup or new library would help.)
+        if let Some(why) = refused {
+            self.dialog = Some(Dialog::NoDataFolder(why));
         }
         if std::env::var_os("NOIRVIEW_FRAME_TRACE").is_some() {
             eprintln!(
@@ -4212,6 +4293,15 @@ impl Viewer {
             });
         });
         true
+    }
+    /// Copies `text` and tells of it: with `done`, or why it could not be.
+    fn copy_text(&mut self, ctx: &egui::Context, text: String, done: impl Into<String>) -> bool {
+        let copied = crate::clipboard::copy_text(ctx, text);
+        match &copied {
+            Ok(()) => self.notify(done),
+            Err(e) => self.notify(format!("Copy failed: {e}")),
+        }
+        copied.is_ok()
     }
     fn notify(&mut self, message: impl Into<String>) {
         self.toast = Some((message.into(), Instant::now()));
@@ -10505,9 +10595,9 @@ impl Viewer {
         );
         let copy = copy.then_some(()).and(generation.as_ref());
         if let Some(g) = copy {
-            ui.ctx().copy_text(g.clipboard());
-            self.notify("Prompt and seed copied");
-            self.copy_flash = Some((path.to_path_buf(), Instant::now()));
+            if self.copy_text(ui.ctx(), g.clipboard(), "Prompt and seed copied") {
+                self.copy_flash = Some((path.to_path_buf(), Instant::now()));
+            }
             ui.close_menu();
         }
         for (label, text, done) in [
@@ -10525,9 +10615,9 @@ impl Viewer {
             let text = text.filter(|t| !t.is_empty());
             if self.hover.button(ui, label, false, text.is_some(), false) {
                 if let Some(text) = text {
-                    ui.ctx().copy_text(text);
-                    self.notify(done);
-                    self.copy_flash = Some((path.to_path_buf(), Instant::now()));
+                    if self.copy_text(ui.ctx(), text, done) {
+                        self.copy_flash = Some((path.to_path_buf(), Instant::now()));
+                    }
                 }
                 ui.close_menu();
             }
@@ -10541,9 +10631,10 @@ impl Viewer {
             .button(ui, "Copy seed", false, seed.is_some(), false)
         {
             if let Some(seed) = seed {
-                self.notify(format!("Seed {seed} copied"));
-                ui.ctx().copy_text(seed);
-                self.copy_flash = Some((path.to_path_buf(), Instant::now()));
+                let done = format!("Seed {seed} copied");
+                if self.copy_text(ui.ctx(), seed, done) {
+                    self.copy_flash = Some((path.to_path_buf(), Instant::now()));
+                }
             }
             ui.close_menu();
         }
@@ -10685,8 +10776,8 @@ impl Viewer {
                                 .on_hover_text(path.display().to_string());
                             ui.horizontal(|ui| {
                                 if self.hover.button(ui, "Copy name", false, true, false) {
-                                    ui.ctx().copy_text(name.clone());
-                                    self.notify(format!("{name} copied"));
+                                    let done = format!("{name} copied");
+                                    self.copy_text(ui.ctx(), name.clone(), done);
                                 }
                                 if self.hover.button(ui, "Show", false, true, false) {
                                     show = Some(path.clone());
@@ -10703,8 +10794,8 @@ impl Viewer {
                             .iter()
                             .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into())
                             .collect();
-                        ui.ctx().copy_text(names.join("\n"));
-                        self.notify(format!("{} names copied", names.len()));
+                        let done = format!("{} names copied", names.len());
+                        self.copy_text(ui.ctx(), names.join("\n"), done);
                     }
                     if self.hover.button(ui, "Close", false, true, false) {
                         close = true;
@@ -12451,7 +12542,7 @@ impl Viewer {
         let mut open = true;
         let mut close = false;
         let mut copied = None;
-        egui::Window::new("Prompt and seed")
+        window_within(ctx, "Prompt and seed", true)
             .open(&mut open)
             .default_width(520.)
             .resizable(true)
@@ -12474,8 +12565,9 @@ impl Viewer {
                     });
                     return;
                 };
+                // (The image's name above and the buttons below stay in view.)
                 egui::ScrollArea::vertical()
-                    .max_height(480.)
+                    .max_height((below_heading(ctx) - 80.).clamp(80., 480.))
                     .show(ui, |ui| {
                         let titled = |name: &str, template: bool| {
                             if template {
@@ -12576,9 +12668,7 @@ impl Viewer {
             });
         // A copy closes the window.
         if let Some((text, note)) = copied {
-            ctx.copy_text(text);
-            self.notify(note);
-            close = true;
+            close |= self.copy_text(ctx, text, note);
         }
         if !open || close {
             self.prompt_window = None;
@@ -12677,12 +12767,11 @@ impl Viewer {
                             ui.horizontal(|ui| self.big_image_bar(ui, ctx));
                             return;
                         }
-                        ui.set_min_width(
-                            s.bar_width.min(ctx.screen_rect().width() - 48.).max(300.),
-                        );
-                        ui.set_max_width(
-                            s.bar_width.min(ctx.screen_rect().width() - 48.).max(300.),
-                        );
+                        // At least as wide as set; as wide as its buttons
+                        // need, in two rows where the window is narrower.
+                        let widest = (ctx.screen_rect().width() - 48.).max(300.);
+                        ui.set_max_width(widest);
+                        ui.set_min_width(s.bar_width.clamp(300., widest));
                         ui.set_min_height(s.bar_height.max(36.) - 24.);
                         let items = self.bar_items("toolbar", &tool_defaults());
                         let (on_bar, grouped) = split_places(&items);
@@ -12825,18 +12914,20 @@ impl Viewer {
                 }
             }
             "favorites" => {
-                let left = ui.cursor().min.x;
-                if self.hover.icon(
+                let r = self.hover.icon_response(
                     ui,
                     Icon::Heart,
                     "Favorites",
                     self.panel == Panel::Favorites,
                     self.current.is_some(),
-                ) {
+                    None,
+                    false,
+                );
+                if r.clicked() {
                     self.switch_panel(Panel::Favorites);
                 }
-                // Centre of the 38 px icon, for aligning the Favorites bar.
-                self.favorite_anchor = Some(left + 19.);
+                // For aligning the Favorites bar.
+                self.favorite_anchor = Some(r.rect.center().x);
             }
             "filter" => {
                 let filtering = self.filter.active();
@@ -14352,8 +14443,7 @@ impl Viewer {
         let mut open = true;
         let mut invalidate = false;
         let mut actions = vec![];
-        egui::Window::new("Settings")
-            .title_bar(false)
+        window_within(ctx, "Settings", false)
             .open(&mut open)
             .default_width(750.)
             .default_height(610.)
@@ -14578,7 +14668,8 @@ impl Viewer {
                 // Fills the window's height (the window can be made taller);
                 // the room for the buttons below is kept, or the window
                 // would grow every frame.
-                egui::ScrollArea::vertical()
+                // Sideways too: a row wider than the window would widen it.
+                egui::ScrollArea::both()
                     .id_salt(("settings_page", self.settings_tab))
                     .auto_shrink([false, false])
                     .max_height(height)
@@ -14647,6 +14738,7 @@ impl Viewer {
                     (false, 0) => format!("Profile: {active}"),
                     (false, n) => format!("Profile: {active} — {n} changed"),
                 };
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let r = plain_text_link(ui, text, false, true).on_hover_text("Profiles");
                 if self.hover.watch(r, false).clicked() {
                     self.settings_tab = SETTINGS_PROFILES;
@@ -17607,12 +17699,20 @@ impl Viewer {
                     ui.horizontal(|ui| {
                         h.note(ui, "Time");
                         h.watch(
-                            ui.add(egui::DragValue::new(&mut s.backup_hour).range(0..=23)),
+                            ui.add(
+                                egui::DragValue::new(&mut s.backup_hour)
+                                    .range(0..=23)
+                                    .custom_formatter(two_digits),
+                            ),
                             false,
                         );
                         h.note(ui, ":");
                         h.watch(
-                            ui.add(egui::DragValue::new(&mut s.backup_minute).range(0..=59)),
+                            ui.add(
+                                egui::DragValue::new(&mut s.backup_minute)
+                                    .range(0..=59)
+                                    .custom_formatter(two_digits),
+                            ),
                             false,
                         );
                     });
@@ -17634,19 +17734,21 @@ impl Viewer {
             }
             10 => {
                 if h.section(ui, "Keyboard shortcuts") {
-                    h.note(ui, "Click a field and type an egui key name, for example ArrowRight, Space, F11, or T.");
-                    for (action, key) in &mut s.shortcuts {
-                        ui.horizontal(|ui| {
-                            ui.set_min_width(280.);
-                            h.note(ui, format!("{action:14}"));
+                    h.note(ui, "Click a field and type the name of a key, for example ArrowRight, Space, F11 or T.");
+                    let wrong = wrong_shortcuts(&s.shortcuts);
+                    egui::Grid::new("shortcuts").num_columns(3).show(ui, |ui| {
+                        for (action, key) in &mut s.shortcuts {
+                            h.note(ui, action.as_str());
+                            // (A column is no wider than what is in it.)
                             let response =
-                                ui.add(egui::TextEdit::singleline(key).desired_width(150.));
+                                ui.add_sized([150., 20.], egui::TextEdit::singleline(key));
                             h.watch(response, false);
-                            if egui::Key::from_name(key).is_none() {
-                                ui.colored_label(RED, "Unknown key");
+                            if let Some(wrong) = wrong.get(action) {
+                                ui.colored_label(RED, wrong);
                             }
-                        });
-                    }
+                            ui.end_row();
+                        }
+                    });
                     if h.button(ui, "Reset shortcuts", false, true, false) {
                         s.shortcuts = Settings::default().shortcuts;
                     }
@@ -17869,21 +17971,27 @@ impl Viewer {
         let centred = egui::Layout::left_to_right(egui::Align::Center);
         ui.allocate_ui_with_layout(row, centred, |ui| {
             ui.label("Profile");
-            egui::ComboBox::from_id_salt("profile")
-                .selected_text(shown)
-                .width(220.)
-                .show_ui(ui, |ui| {
-                    for name in &choices {
-                        let key = if name == NO_PROFILE {
-                            String::new()
-                        } else {
-                            name.clone()
-                        };
-                        if ui.selectable_label(key == active, name).clicked() {
-                            self.pending_profile = Some(key);
+            // As wide as leaves room for the buttons in the smallest window (a
+            // longer name is cut here, not in the list).
+            ui.allocate_ui_with_layout(Vec2::new(160., 26.), centred, |ui| {
+                egui::ComboBox::from_id_salt("profile")
+                    .selected_text(shown)
+                    .width(160.)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        for name in &choices {
+                            let key = if name == NO_PROFILE {
+                                String::new()
+                            } else {
+                                name.clone()
+                            };
+                            if ui.selectable_label(key == active, name).clicked() {
+                                self.pending_profile = Some(key);
+                            }
                         }
-                    }
-                });
+                    });
+            });
             if self
                 .hover
                 .button(ui, "Save", false, own && differences > 0, false)
@@ -18390,7 +18498,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                             .iter()
                             .map(|f| format!("{}\t{}\t{}\n", f.path.display(), f.kinds(), f.reason))
                             .collect();
-                        ui.ctx().copy_text(text);
+                        self.copy_text(ui.ctx(), text, "The list copied");
                     }
                     if self.hover.button(ui, "Clear the list", false, !recent.is_empty(), false) {
                         crate::failures::clear();
@@ -18400,6 +18508,17 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         close = true;
                     }
                 });
+            }
+            Dialog::NoDataFolder(why) => {
+                ui.heading("NoirView cannot save anything here");
+                ui.label("It keeps its settings, marks and thumbnails in the folder below, and is not allowed to write there. Images can be viewed as usual, but settings and marks changed now are not kept when NoirView closes.");
+                ui.label("Move the whole NoirView folder to a place where you can save files, such as C:\\NoirView (not Program Files), and start it there.");
+                egui::ScrollArea::vertical().max_height(120.).show(ui, |ui| {
+                    ui.colored_label(MUTED, &why);
+                });
+                if self.hover.button(ui, "Close", false, true, false) {
+                    close = true;
+                }
             }
             Dialog::Unreadable(message) => {
                 ui.heading("NoirView's library could not be read");
@@ -18856,7 +18975,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         let mut undo: Option<(i64, Vec<(PathBuf, PathBuf)>)> = None;
         let idle = !self.busy && !self.view_pending;
         let tail = self.lib.settings.path_tail_other;
-        egui::Window::new("Move history")
+        window_within(ctx, "Move history", true)
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -18903,7 +19022,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         self.history_clear_ask = true;
                     }
                 });
-                egui::ScrollArea::vertical()
+                // (Sideways too: a long folder widened the window.)
+                egui::ScrollArea::both()
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         for (i, r) in records.iter().enumerate().rev() {
@@ -18982,7 +19102,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                                                 go = Some((folder.clone(), first, false));
                                             }
                                             if ui.small_button("Copy path").clicked() {
-                                                ui.ctx().copy_text(shown_path(folder));
+                                                self.copy_text(ui.ctx(), shown_path(folder), "Path copied");
                                             }
                                         });
                                     }
@@ -19071,8 +19191,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         }
         let mut open = true;
         let mut close = false;
-        egui::Window::new("Image information")
-            .title_bar(false)
+        window_within(ctx, "Image information", false)
             .open(&mut open)
             .default_width(400.)
             .show(ctx, |ui| {
@@ -19082,7 +19201,11 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         close = true;
                     }
                 });
-                if let Some(p) = self.current.clone() {
+                let Some(p) = self.current.clone() else {
+                    return;
+                };
+                let all = egui::ScrollArea::vertical().max_height(below_heading(ctx));
+                all.show(ui, |ui| {
                     let tail = self.lib.settings.path_tail_other;
                     ui.label(path_label(ui, "", &p, true, &tail, None));
                     if let Ok(m) = std::fs::metadata(&p) {
@@ -19134,7 +19257,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     ) {
                         self.edit_keywords(p);
                     }
-                }
+                });
             });
         self.info = open && !close;
     }
@@ -19144,15 +19267,20 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         }
         let mut open = true;
         let mut close = false;
-        egui::Window::new("Welcome to NoirView").title_bar(false).open(&mut open).default_width(460.).show(ctx,|ui|{ui.horizontal(|ui|{ui.heading("Your images, uninterrupted.");if self.hover.button(ui,"Close",false,true,false){close=true;}});
-ui.label("Open a folder or drop an image into the window. Scroll to browse. Double-click the image for fullscreen.");
-ui.separator();
-ui.label("Move to the bottom activation edge to reveal the floating toolbar. Leave the edge and return to hide it.");
-ui.label("Tags: + creates My tags. Additional includes image keywords with yellow borders. Tags wrap upward at the configured maximum width. Select words, then Save keywords. Lock keeps the panel visible across images.");
-ui.label("Grid: click to mark images for deletion, or enable Tags to select images for batch tagging. Red-bordered images cannot receive tags.");
-ui.label("Slideshow: the top edge pauses / resumes. Side edges and the mouse wheel still browse.");
-ui.separator();for(action,key)in &self.lib.settings.shortcuts{ui.label(format!("{key:12}  {action}"));}ui.separator();
-ui.label("Animated GIFs play in the single image view and in the big image from the grid; grid thumbnails show the first frame. AI upscaling requires a compatible model and ONNX Runtime supplied separately.");});
+        window_within(ctx, "Welcome to NoirView", false)
+            .open(&mut open)
+            .default_width(460.)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Your images, uninterrupted.");
+                    if self.hover.button(ui, "Close", false, true, false) {
+                        close = true;
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(below_heading(ctx))
+                    .show(ui, |ui| help_texts(ui, &self.lib.settings.shortcuts));
+            });
         self.help = open && !close;
     }
     /// Closes the choices open above a button. False: none were open.
@@ -24623,6 +24751,23 @@ mod tests {
         assert_eq!((v.lib.mark(&from), v.lib.ratings.get(&from)), (None, None));
     }
     #[test]
+    fn a_key_given_to_two_actions_is_told_of() {
+        let mut shortcuts = Settings::default().shortcuts;
+        assert_eq!(wrong_shortcuts(&shortcuts), Default::default());
+        shortcuts.insert("info".into(), "Nothing".into());
+        shortcuts.insert("open".into(), "Space".into());
+        let told: Vec<_> = wrong_shortcuts(&shortcuts).into_iter().collect();
+        let row = |action: &str, why: &str| (action.to_string(), why.to_string());
+        assert_eq!(
+            told,
+            [
+                row("info", "Unknown key"),
+                row("open", "The same key as slideshow"),
+                row("slideshow", "The same key as open"),
+            ]
+        );
+    }
+    #[test]
     fn a_long_path_is_told_by_its_last_folders() {
         let short = |path: &str, most: usize| {
             let short = shortened_path(Path::new(path), |p| {
@@ -25759,6 +25904,41 @@ mod tests {
         assert!(!crate::state::database_path(&store).exists());
         assert!(!dir.path().join("backups").exists());
     }
+    /// Its data folder could not be made: no library is damaged.
+    #[test]
+    fn a_data_folder_that_cannot_be_written_is_told_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.install_library(
+            Loaded {
+                library: Err("Cannot make the folder C:\\x: denied".into()),
+                store: None,
+            },
+            &ctx,
+        );
+        assert!(matches!(&v.dialog, Some(Dialog::NoDataFolder(why)) if why.contains("denied")));
+        assert!(!v.persist_allowed);
+        let store = Store {
+            path: dir.path().join("library.json"),
+            exe_dir: dir.path().into(),
+        };
+        assert_eq!(store.refused(), None);
+        // (Everything is allowed to an administrator here.)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let allow = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(dir.path(), mode).unwrap();
+            };
+            allow(0o555);
+            let refused = store.refused();
+            let able = std::fs::write(dir.path().join("x"), b"x").is_ok();
+            allow(0o755);
+            assert_eq!(refused.is_none(), able, "{refused:?}");
+        }
+    }
     #[test]
     fn a_new_library_can_be_started_when_the_old_one_is_unreadable() {
         let dir = tempfile::tempdir().unwrap();
@@ -26463,6 +26643,138 @@ mod tests {
             assert!(screen.contains_rect(done), "{name}: Done at {done:?}");
         }
     }
+    /// Long folders and names, everything on: Settings are no wider than the
+    /// window, and nothing on a page is.
+    #[test]
+    fn settings_with_long_folders_fit_a_narrow_window() {
+        fn collect(shape: &egui::Shape, clip: Rect, wide: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, wide)),
+                egui::Shape::Text(text) => {
+                    let rect = text.visual_bounding_rect();
+                    // (A text field shows a part of its text.)
+                    let field = ["ffff", "A profile with quite a long name, longer"];
+                    let own = field.iter().any(|f| text.galley.text().starts_with(f));
+                    if rect.right() > clip.right() + 1. && !own {
+                        wide.push(format!(
+                            "{:?} to {} of {}",
+                            text.galley.text().chars().take(60).collect::<String>(),
+                            rect.right(),
+                            clip.right()
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let long =
+            PathBuf::from("/a/folder of holiday pictures/".to_string() + &"summer/".repeat(30));
+        let name = "A profile with quite a long name, longer than most are";
+        let mut faults = vec![];
+        for (page, title) in SETTINGS_PAGES.iter().enumerate() {
+            for height in [540., 9000.] {
+                let ctx = egui::Context::default();
+                set_app_style(&ctx);
+                let mut v = viewer(&ctx);
+                let s = &mut v.lib.settings;
+                s.profiles.push(crate::model::Profile {
+                    name: name.into(),
+                    values: s.profile_values(),
+                });
+                s.active_profile = name.into();
+                s.animate_gif = !s.animate_gif;
+                s.destination = long.clone();
+                s.ort_library = long.clone();
+                s.backup_extra = long.clone();
+                s.favorite_folders = vec![crate::model::FavoriteFolder {
+                    name: "f".repeat(80),
+                    path: long.clone(),
+                }];
+                s.watched_folders = vec![crate::model::WatchedFolder {
+                    path: long.clone(),
+                    subfolders: true,
+                    thumbnail_mb: 64,
+                    first_view_mb: 64,
+                    remove_oldest: false,
+                }];
+                s.watch_folders = true;
+                s.backup_schedule = true;
+                s.window_diagnostics = true;
+                s.tags_max_width = Some(950.);
+                v.settings = true;
+                v.settings_tab = page;
+                v.profile_edit = Some((None, name.into()));
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., height));
+                let mut wide = vec![];
+                for _ in 0..6 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let output = ctx.run(input, |ctx| v.settings_window(ctx));
+                    wide.clear();
+                    for s in &output.shapes {
+                        collect(&s.shape, s.clip_rect, &mut wide);
+                    }
+                }
+                let window = ctx.memory(|m| m.area_rect(Id::new("Settings"))).unwrap();
+                if !screen.contains_rect(window) {
+                    faults.push(format!("{title}: the window {window:?}"));
+                }
+                faults.extend(wide.iter().map(|w| format!("{title}: {w}")));
+            }
+        }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+    #[test]
+    fn settings_made_wide_fit_a_smaller_window_later() {
+        let ctx = egui::Context::default();
+        set_app_style(&ctx);
+        let mut v = viewer(&ctx);
+        v.settings = true;
+        let mut time = 0.;
+        let mut frame = |size: Vec2, events: Vec<egui::Event>| {
+            time += 0.1;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| v.settings_window(ctx));
+            ctx.memory(|m| m.area_rect(Id::new("Settings"))).unwrap()
+        };
+        let large = Vec2::new(1600., 1000.);
+        let mut window = Rect::NOTHING;
+        for _ in 0..4 {
+            window = frame(large, vec![]);
+        }
+        // Dragged wider by its right edge.
+        let edge = window.right_center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let there = edge + Vec2::new(500., 0.);
+        for events in [
+            vec![egui::Event::PointerMoved(edge)],
+            vec![button(edge, true)],
+            vec![egui::Event::PointerMoved(there)],
+            vec![button(there, false)],
+            vec![],
+        ] {
+            window = frame(large, events);
+        }
+        assert!(window.width() > 1200., "{window:?}");
+        let small = Vec2::new(800., 540.);
+        for _ in 0..4 {
+            window = frame(small, vec![]);
+        }
+        let screen = Rect::from_min_size(Pos2::ZERO, small);
+        assert!(screen.contains_rect(window), "{window:?}");
+    }
     #[test]
     fn settings_cancel_goes_back_to_the_settings_when_the_window_opened() {
         let ctx = egui::Context::default();
@@ -26721,6 +27033,130 @@ mod tests {
             frame(&mut v, 1600., vec![]);
         }
         assert!(!v.grid_overflow);
+    }
+    #[test]
+    fn windows_and_questions_fit_the_smallest_window() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let paths: Vec<PathBuf> = (0..200)
+            .map(|n| format!("/images/{}/{n}.jpg", "long folder name ".repeat(9)).into())
+            .collect();
+        let words = || (0..400).map(|n| format!("keyword {n}"));
+        v.current = Some(paths[0].clone());
+        let meta = PhotoMeta {
+            tags: words().collect(),
+            ..Default::default()
+        };
+        v.lib.photos.insert(paths[0].clone(), meta);
+        v.recent = paths[..RECENT].iter().cloned().collect();
+        let aside = |path: &PathBuf| crate::identity::Aside {
+            path: path.clone(),
+            favorite: true,
+            elite: false,
+        };
+        let long = "A long text of what happened. ".repeat(400);
+        let long_prompt = long.clone();
+        let questions = [
+            ("Report", Dialog::Report("Report", long.clone())),
+            ("Error", Dialog::Error(long)),
+            (
+                "Aside",
+                Dialog::MarksAside(paths.iter().map(aside).collect()),
+            ),
+            ("Delete", Dialog::Delete(paths.clone())),
+            ("Restore", Dialog::RestoreDeleted(paths.clone())),
+            ("Tags", Dialog::RemoveTags(words().collect())),
+            (
+                "Keywords",
+                Dialog::RemoveKeywords {
+                    images: paths.clone(),
+                    words: words().collect(),
+                },
+            ),
+            ("Recover", Dialog::Recover(paths[..5].to_vec(), true)),
+        ];
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 540.));
+        let fits = |v: &mut Viewer, what: &str, id: &str| {
+            for _ in 0..4 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    v.help_window(ctx);
+                    v.info_window(ctx);
+                    v.recent_window(ctx);
+                    v.prompt_window(ctx);
+                    v.move_history_window(ctx);
+                    v.dialogs(ctx);
+                });
+            }
+            let window = ctx.memory(|m| m.area_rect(Id::new(id))).unwrap();
+            assert!(
+                window.height() > 60. && screen.contains_rect(window),
+                "{what}: {window:?}"
+            );
+        };
+        v.help = true;
+        fits(&mut v, "Help", "Welcome to NoirView");
+        v.help = false;
+        v.info = true;
+        fits(&mut v, "Information", "Image information");
+        v.info = false;
+        v.recent_open = true;
+        fits(&mut v, "Recently viewed", "Recently viewed");
+        v.recent_open = false;
+        let prompts = crate::comfy::Generation {
+            positive: long_prompt.clone(),
+            negative: long_prompt,
+            seed: Some("7".into()),
+            ..Default::default()
+        };
+        v.generation = Some((paths[0].clone(), Some(prompts)));
+        v.prompt_window = Some(paths[0].clone());
+        fits(&mut v, "Prompt", "Prompt and seed");
+        v.prompt_window = None;
+        let moved = |at| crate::move_history::Record {
+            at,
+            items: (paths.iter().cloned().zip(paths.iter().cloned())).collect(),
+        };
+        v.move_history = Some((0..40).map(moved).collect());
+        fits(&mut v, "Move history", "Move history");
+        v.move_history = None;
+        for (what, question) in questions {
+            v.dialog = Some(question);
+            fits(&mut v, what, "confirmation");
+        }
+    }
+    #[test]
+    fn the_toolbar_goes_in_two_rows_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.files = vec!["a.jpg".into()].into();
+        v.current = Some(v.files[0].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.bar = true;
+        v.lib.settings.bar_locked = true;
+        let mut bar = |width: f32| {
+            for _ in 0..4 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 540.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| v.toolbar(ctx));
+            }
+            let bar = ctx.memory(|m| m.area_rect(Id::new("toolbar"))).unwrap();
+            // The Favorites bar is put above its button.
+            (bar, v.favorite_anchor.unwrap())
+        };
+        let (wide, _) = bar(1600.);
+        let (narrow, favorites) = bar(800.);
+        assert!(wide.height() < 70., "one row: {wide:?}");
+        assert!(narrow.width() < 790. && narrow.left() > 5., "{narrow:?}");
+        assert!((90. ..120.).contains(&narrow.height()), "two: {narrow:?}");
+        assert!(narrow.x_range().contains(favorites));
+        assert_eq!(bar(1600.).0, wide);
     }
     #[test]
     fn text_controls_overflow_in_rows_above_them_and_keep_their_width() {

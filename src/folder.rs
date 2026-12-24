@@ -20,6 +20,7 @@ use notify::{
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
@@ -547,11 +548,17 @@ fn run_roots<F: Into<metadata::Found>>(
     let notifications = changes.clone();
     #[cfg(test)]
     let told_by_hand = TOLD_BY_HAND.get();
+    let long = (roots.iter()).any(|(f, _)| matches!(model::long_path(f), Cow::Owned(_)));
     let watcher = notify::recommended_watcher(move |event| {
         #[cfg(test)]
         if told_by_hand {
             return;
         }
+        let event = if long {
+            model::plain_event(event)
+        } else {
+            event
+        };
         notifications.record(event)
     });
     let _watcher = match watcher {
@@ -566,7 +573,7 @@ fn run_roots<F: Into<metadata::Found>>(
                 } else {
                     RecursiveMode::NonRecursive
                 };
-                if let Err(e) = w.watch(folder, mode) {
+                if let Err(e) = w.watch(&model::long_path(folder), mode) {
                     failed.get_or_insert(e);
                 }
             }
@@ -3100,12 +3107,19 @@ mod tests {
     #[test]
     fn live_watcher_delivers_image_changes_and_ignores_sidecar_only_pixel_updates() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("watched.bmp");
+        changes_arrive_from(dir.path());
+        // Longer than the 260 letters that Windows takes as they are.
+        let long = dir.path().join("a".repeat(150)).join("b".repeat(150));
+        fs::create_dir_all(&long).unwrap();
+        changes_arrive_from(&long);
+    }
+    fn changes_arrive_from(folder: &Path) {
+        let path = folder.join("watched.bmp");
         image::RgbImage::from_pixel(8, 12, image::Rgb([30, 40, 50]))
             .save(&path)
             .unwrap();
         let mut loader = FolderLoader::new(|| {});
-        loader.start(dir.path().into(), false, None, false);
+        loader.start(folder.into(), false, None, false);
         while !matches!(
             loader.rx.recv_timeout(Duration::from_secs(8)).unwrap(),
             Update::Complete(_)

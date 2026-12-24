@@ -263,7 +263,7 @@ fn safe_copy(source: &Path, target: &Path, verify: bool) -> Result<()> {
     let mut input = fs::File::open(source)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(COPYING)
-        .tempfile_in(parent)?;
+        .tempfile_in(crate::model::long_path(parent))?;
     let bytes = std::io::copy(&mut input, &mut tmp)?;
     ensure!(bytes == before.len(), "Source size changed during copy");
     crate::metadata::keep_dates(tmp.as_file(), &before);
@@ -280,7 +280,10 @@ fn safe_copy(source: &Path, target: &Path, verify: bool) -> Result<()> {
         );
     }
     // persist_noclobber protects against another process creating the same name.
-    tmp.persist_noclobber(target).map_err(|e| e.error)?;
+    tmp.persist_noclobber(crate::model::long_path(target))
+        .map_err(|e| e.error)?;
+    #[cfg(windows)]
+    crate::metadata::keep_hidden(target, &before);
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())
@@ -1423,6 +1426,83 @@ mod tests {
         }];
         assert_eq!(move_batch(back, false, Conflict::Cancel).moved.len(), 1);
         assert_eq!(dates(&source), then);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_hidden_image_stays_hidden_when_marked_and_copied() {
+        use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+        use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        let dir = tempfile::tempdir().unwrap();
+        let (here, there) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        let hidden = |path: &Path| {
+            fs::metadata(path).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+        };
+        let pixels = image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]));
+        pixels.save(&here).unwrap();
+        crate::metadata::write_mark(&here, Some(crate::ratings::Mark::Favorite)).unwrap();
+        assert!(!hidden(&here));
+        let name: Vec<u16> = here.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a path that ends in a null.
+        assert_ne!(
+            unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+        assert!(hidden(&here));
+        let words = std::collections::BTreeSet::from(["sky".to_string()]);
+        crate::metadata::write(&here, &words).unwrap();
+        assert!(crate::metadata::read(&here).unwrap().contains("sky"));
+        assert!(hidden(&here));
+        safe_copy(&here, &there, true).unwrap();
+        assert!(hidden(&there));
+    }
+    /// Longer than the 260 letters that Windows takes as they are.
+    #[test]
+    fn an_image_with_a_long_path_is_marked_and_moved_as_any() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let folder = dir.path().join(name.repeat(90)).join(name.repeat(90));
+            fs::create_dir_all(&folder).unwrap();
+            folder.join(format!("{}.png", "p".repeat(100)))
+        };
+        let (here, there) = (folder("a"), folder("b"));
+        let pixels = image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]));
+        pixels.save(&here).unwrap();
+        let words = std::collections::BTreeSet::from(["sky".to_string()]);
+        let check = |path: &Path| {
+            let read = crate::metadata::read_all(path).unwrap();
+            assert_eq!(read.rating, Some(5), "{path:?}");
+            assert!(crate::metadata::read(path).unwrap().contains("sky"));
+        };
+        crate::metadata::write(&here, &words).unwrap();
+        crate::metadata::write_mark(&here, Some(crate::ratings::Mark::Elite)).unwrap();
+        check(&here);
+        let item = |source: &Path, target: &Path| {
+            vec![MoveItem {
+                source: source.into(),
+                target: target.into(),
+                done: false,
+            }]
+        };
+        for (from, to, verify) in [(&here, &there, true), (&there, &here, false)] {
+            let report = move_batch(item(from, to), verify, Conflict::Cancel);
+            assert_eq!((report.moved.len(), report.error), (1, None));
+            assert!(!from.exists());
+            check(to);
+        }
+        // As between two disks.
+        safe_copy(&here, &there, true).unwrap();
+        check(&there);
+        fs::remove_file(&there).unwrap();
+        #[cfg(windows)]
+        {
+            let real = crate::model::real_path(&here);
+            assert_eq!(real.file_name(), here.file_name());
+            // In the Recycle Bin, or there still and told of.
+            let (done, errors) = recycle(std::slice::from_ref(&here));
+            println!("long path, recycled {}: {errors:?}", done.len());
+            assert_eq!((done.len(), errors.len()), (1 - errors.len(), errors.len()));
+            assert_eq!(here.exists(), done.is_empty());
+        }
     }
     #[test]
     fn conflict_never_overwrites_or_removes_source() {

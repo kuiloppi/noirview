@@ -1009,8 +1009,8 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
         );
     }
     fn stage(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
-        let mut temp =
-            tempfile::NamedTempFile::new_in(path.parent().context("Missing parent directory")?)?;
+        let folder = path.parent().context("Missing parent directory")?;
+        let mut temp = tempfile::NamedTempFile::new_in(crate::model::long_path(folder))?;
         temp.write_all(bytes)?;
         temp.as_file().sync_all()?;
         Ok(temp)
@@ -1090,6 +1090,8 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
         put_in_place(temp, path, there, || {
             ensure_unchanged(path, &before, &original)
         })?;
+        #[cfg(windows)]
+        keep_hidden(path, &before);
     }
     let finished = (|| -> Result<()> {
         if let Some(temp) = side_temp {
@@ -1130,6 +1132,23 @@ fn keep_created(new: &fs::File, old: &fs::Metadata) {
         let _ = new.set_times(fs::FileTimes::new().set_created(created));
     }
 }
+/// The file now at `path` is hidden if the one `old` is of was.
+#[cfg(windows)]
+pub fn keep_hidden(path: &Path, old: &fs::Metadata) {
+    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    };
+    let kept = old.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    if kept == 0 {
+        return;
+    }
+    let name = crate::model::long_path(path);
+    let name: Vec<u16> = name.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: a path that ends in a null, alive over the call. (A file that
+    // stays visible is as good otherwise.)
+    unsafe { SetFileAttributesW(name.as_ptr(), kept | FILE_ATTRIBUTE_ARCHIVE) };
+}
 /// `temp` takes the place of `path`. Windows refuses that while a program has
 /// the file open (reading its thumbnail, say): tried for a while, as long as
 /// the file is still the one that was read (`unchanged`). `there` is the
@@ -1143,7 +1162,7 @@ fn put_in_place(
     let mut tries = 0;
     loop {
         there()?;
-        match temp.persist(path) {
+        match temp.persist(crate::model::long_path(path)) {
             Ok(_) => return Ok(()),
             Err(e) if cfg!(windows) && tries < 20 && in_use(&e.error) => {
                 tries += 1;

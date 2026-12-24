@@ -82,11 +82,24 @@ impl Store {
                 .data_local_dir()
                 .to_path_buf()
         };
-        fs::create_dir_all(&data)?;
+        fs::create_dir_all(&data)
+            .with_context(|| format!("Cannot make the folder {}", data.display()))?;
         Ok(Self {
             path: data.join("library.json"),
             exe_dir,
         })
+    }
+    /// Why nothing can be saved in the data folder: this user may not write
+    /// there (unpacked in Program Files, say). Other faults, a full disk for
+    /// one, can pass and are told of when something is saved.
+    pub fn refused(&self) -> Option<String> {
+        let data = self.path.parent()?;
+        let error = tempfile::NamedTempFile::new_in(crate::model::long_path(data)).err()?;
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        )
+        .then(|| format!("{}\n{error}", data.display()))
     }
     pub fn load(&self) -> Result<Library> {
         let database = crate::state::database_path(self);
@@ -297,10 +310,11 @@ fn safety_copy(bytes: &[u8]) -> Option<Library> {
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("Missing parent directory")?;
     fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(crate::model::long_path(parent))?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| e.error)?;
+    tmp.persist(crate::model::long_path(path))
+        .map_err(|e| e.error)?;
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())

@@ -1456,6 +1456,49 @@ pub fn plain_path(path: &Path) -> PathBuf {
         _ => path.to_path_buf(),
     }
 }
+/// `path` for what gives it to Windows as it is (a temporary file put in its
+/// place): Windows takes a path of 260 letters or more only with `\\?\` before
+/// it. (The standard library's own calls see to that.)
+pub fn long_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        // Room for the name of a temporary file in a folder.
+        const SHORT: usize = 200;
+        if path.as_os_str().encode_wide().count() > SHORT {
+            if let Some(long) = std::path::absolute(path).ok().and_then(|p| verbatim(&p)) {
+                return long.into();
+            }
+        }
+    }
+    path.into()
+}
+/// The paths of what happened in folders watched by their `long_path`, as the
+/// folders themselves are written.
+pub fn plain_event(event: notify::Result<notify::Event>) -> notify::Result<notify::Event> {
+    let mut event = event?;
+    for path in &mut event.paths {
+        if path.to_str().is_some_and(|p| p.starts_with(r"\\?\")) {
+            *path = plain_path(path);
+        }
+    }
+    Ok(event)
+}
+/// An absolute path with `\\?\` before it.
+#[cfg(any(windows, test))]
+fn verbatim(path: &Path) -> Option<PathBuf> {
+    let text = path.as_os_str().to_str()?;
+    let bytes = text.as_bytes();
+    if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
+        None
+    } else if let Some(share) = text.strip_prefix(r"\\") {
+        Some(format!(r"\\?\UNC\{share}").into())
+    } else if bytes.get(1..3) == Some(br":\") {
+        Some(format!(r"\\?\{text}").into())
+    } else {
+        None
+    }
+}
 /// `path` as Windows itself writes it: each name with its stored letter case
 /// and in full (not a short 8.3 name), `\` between them, no `\\?\` before.
 /// Images are known by their path, so a folder typed in another way must not
@@ -1521,15 +1564,16 @@ fn stored_name(path: &Path) -> Option<std::ffi::OsString> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     // These would search; no name has them.
-    if wide
-        .iter()
-        .any(|c| b"*?<>\"".iter().any(|w| u16::from(*w) == *c))
+    if path
+        .as_os_str()
+        .encode_wide()
+        .any(|c| b"*?<>\"".iter().any(|w| u16::from(*w) == c))
     {
         return None;
     }
-    wide.push(0);
+    let long = long_path(path);
+    let wide: Vec<u16> = long.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     // The path ends in a zero, and the search is closed at once.
     unsafe {
@@ -3480,6 +3524,17 @@ mod tests {
         assert!(changes[Path::new(r"\\?\D:\b\001.jpg")].is_none());
         assert!(changes[Path::new(r"D:\b\001.jpg")].is_some());
         assert_eq!(photos.plain_keys(), 0);
+    }
+    #[test]
+    fn a_long_path_is_given_to_windows_as_one() {
+        let long = |s: &str| verbatim(Path::new(s));
+        assert_eq!(long(r"C:\a\b.png"), Some(r"\\?\C:\a\b.png".into()));
+        assert_eq!(long(r"\\nas\a\b"), Some(r"\\?\UNC\nas\a\b".into()));
+        for other in [r"\\?\C:\a", r"\\?\UNC\nas\a", r"\\.\C:", "a.png", "/a/b"] {
+            assert_eq!(long(other), None, "{other}");
+        }
+        let short = Path::new("a.png");
+        assert_eq!(long_path(short), short);
     }
     #[test]
     fn shown_paths_have_no_windows_verbatim_prefix() {

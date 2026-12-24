@@ -6,6 +6,13 @@ use super::*;
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
 const SCREEN: Vec2 = Vec2::new(1280., 820.);
+/// Sizes the window is given meanwhile; the second is its smallest.
+const SCREENS: [Vec2; 4] = [
+    SCREEN,
+    Vec2::new(800., 540.),
+    Vec2::new(960., 1040.),
+    Vec2::new(1920., 1000.),
+];
 /// Not clicked: dialogs of the system, other programs, the end of the test.
 const LEFT_ALONE: [&str; 3] = ["Settings", "Close NoirView", "Reset"];
 
@@ -32,11 +39,38 @@ const WANTED: [&str; 14] = [
     "Move this",
 ];
 
+/// The names of what floats (their ids).
+const FLOATING: [&str; 17] = [
+    "toolbar",
+    "grid_icon_bar",
+    "group_bar",
+    "action_panel",
+    "locked_tags",
+    "busy",
+    "toast",
+    "big_toast",
+    "center_notice",
+    "round_message",
+    "confirmation",
+    "Settings",
+    "Image information",
+    "Welcome to NoirView",
+    "Prompt and seed",
+    "Move history",
+    "Recently viewed",
+];
+
 struct World {
     dir: tempfile::TempDir,
     ctx: egui::Context,
     v: Viewer,
     frame: eframe::Frame,
+    screen: Vec2,
+    /// The display's scale: another one when the window goes to a display
+    /// of another kind.
+    scale: f32,
+    /// What floats partly outside the window, for how many frames.
+    outside: HashMap<Id, u32>,
     rng: StdRng,
     began: Instant,
     /// Texts on screen and where.
@@ -48,6 +82,7 @@ struct World {
     slowly: bool,
     /// Every second seed: names hard to handle.
     odd_names: bool,
+    long_names: bool,
     /// Those made in the place of another.
     replacing: BTreeSet<u32>,
     /// A backup was restored: its marks go by the place, also to an image
@@ -79,6 +114,9 @@ struct World {
     pixels: std::collections::HashMap<egui::TextureId, [u8; 3]>,
     pictures: Vec<(Rect, egui::TextureId)>,
     settings: bool,
+    /// `NOIRVIEW_FUZZ_FULL=1`, with `TMPDIR` on a small disk of its own: a
+    /// file that takes all the room left now and then.
+    ballast: Option<PathBuf>,
 }
 /// Names that are hard for one part of the program or another.
 fn odd_name(id: u32, ext: &str) -> String {
@@ -146,7 +184,15 @@ fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Pos2, String)>) {
 }
 impl World {
     fn new(seed: u64, settings: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // Every fourth seed: paths longer than the 260 letters that Windows
+        // takes as they are.
+        let long_names = seed % 4 == 1;
+        let prefix = if long_names {
+            "l".repeat(120)
+        } else {
+            ".tmp".into()
+        };
+        let dir = tempfile::Builder::new().prefix(&prefix).tempdir().unwrap();
         for folder in ["photos/sub", "other", "dest", "data"] {
             std::fs::create_dir_all(dir.path().join(folder)).unwrap();
         }
@@ -206,6 +252,11 @@ impl World {
             ctx,
             v,
             frame: eframe::Frame::_new_kittest(),
+            screen: SCREEN,
+            scale: 1.,
+            ballast: std::env::var_os("NOIRVIEW_FUZZ_FULL")
+                .map(|_| std::env::temp_dir().join("ballast")),
+            outside: Default::default(),
             rng,
             began: Instant::now(),
             texts: vec![],
@@ -213,6 +264,7 @@ impl World {
             made: Default::default(),
             slowly: false,
             odd_names: !seed.is_multiple_of(2),
+            long_names,
             replacing: Default::default(),
             restored: false,
             keeps: None,
@@ -305,6 +357,14 @@ impl World {
         let mut asked = Instant::now() - Duration::from_secs(9);
         while !self.v.close_allowed {
             if let Some(Dialog::CloseFailed { message, .. }) = &self.v.dialog {
+                if self.ballast.as_ref().is_some_and(|b| b.exists()) {
+                    // As "Try again" does.
+                    let text = format!("(closing on a full disk: {message})");
+                    *self.said.entry(text).or_default() += 1;
+                    self.make_room();
+                    self.v.dialog = None;
+                    continue;
+                }
                 return Err(format!("cannot close: {message}"));
             }
             if Instant::now() > end {
@@ -349,6 +409,7 @@ impl World {
             },
             || {},
         );
+        self.make_room();
         crate::keyword_index::check_again();
         self.ctx = egui::Context::default();
         self.v = Viewer::bootstrap(self.ctx.clone(), "test GPU".into(), folder, startup);
@@ -389,13 +450,38 @@ impl World {
             return Ok(());
         }
         let after = serde_json::to_value(&self.v.lib.settings).unwrap();
+        let custom = self.v.lib.settings.memory_use() == crate::model::MemoryUse::Custom;
         for (name, value) in before.as_object().unwrap() {
+            // Counted from the computer's memory, once a second.
+            if name == "cache_mb" && !custom {
+                continue;
+            }
             let now = after.get(name);
             if !now.is_some_and(|now| crate::model::same_value(now, value)) {
                 return Err(format!("{name} was {value}, now {:?}", after.get(name)));
             }
         }
         Ok(())
+    }
+    fn fill_the_disk(&mut self) {
+        use std::io::Write;
+        let Some(path) = self.ballast.clone() else {
+            return;
+        };
+        self.note("the disk is full".into());
+        // What fails to be saved in the images is in the library only.
+        self.cancelled = true;
+        let mut file = std::fs::File::create(path).unwrap();
+        for size in [1 << 16, 1 << 9, 1] {
+            let block = vec![0; size];
+            while file.write_all(&block).is_ok() {}
+        }
+    }
+    fn make_room(&mut self) {
+        if self.ballast.as_ref().is_some_and(|b| b.exists()) {
+            std::fs::remove_file(self.ballast.as_ref().unwrap()).unwrap();
+            self.note("room on the disk".into());
+        }
     }
     fn note(&mut self, text: String) {
         self.log.push_back(text);
@@ -407,6 +493,12 @@ impl World {
             true => odd_name(id, ext),
             false => format!("i{id:04}.{ext}"),
         };
+        // (One name is as long as a name can be already.)
+        let name = if self.long_names && name.len() < 100 {
+            "long ".repeat(24) + &name
+        } else {
+            name
+        };
         let path = self.dir.path().join(folder).join(name);
         self.make_at(id, &path);
     }
@@ -414,6 +506,7 @@ impl World {
         let ext = path.extension().unwrap().to_str().unwrap();
         let ext = ext.to_ascii_lowercase();
         let side = 40 + id % 30;
+        self.make_room();
         // Written whole, as a copy ends.
         let part = self.dir.path().join(format!("part.{ext}"));
         let image = image::RgbImage::from_pixel(side, 33, colour(id));
@@ -456,16 +549,58 @@ impl World {
         }
         self.made.insert(id, true);
     }
+    /// Bars, windows and notices are to stay in the window, also when its
+    /// size changes: those that do not are told of at the end.
+    fn look_for_strays(&mut self) {
+        // (`NOIRVIEW_FUZZ_MARGIN=-150` to see that it finds them.)
+        let margin = std::env::var("NOIRVIEW_FUZZ_MARGIN").ok();
+        let margin = margin.and_then(|m| m.parse().ok()).unwrap_or(1.5);
+        let window = Rect::from_min_size(Pos2::ZERO, self.screen).expand(margin);
+        let floating: Vec<(Id, Rect)> = self.ctx.memory(|m| {
+            let layers = m.areas().visible_layer_ids().into_iter();
+            layers
+                .filter(|l| l.order != egui::Order::Background)
+                .filter_map(|l| Some((l.id, m.area_rect(l.id)?)))
+                .collect()
+        });
+        let mut outside = HashMap::new();
+        for (id, rect) in floating {
+            let known = FLOATING.iter().find(|name| Id::new(**name) == id);
+            if self.screen != SCREEN {
+                let name = known.unwrap_or(&"others");
+                let seen = format!("(in other window sizes: {name})");
+                *self.said.entry(seen).or_default() += 1;
+            }
+            if window.contains_rect(rect) {
+                continue;
+            }
+            // The first frames are for measuring.
+            let frames = self.outside.get(&id).unwrap_or(&0) + 1;
+            outside.insert(id, frames);
+            if frames == 6 {
+                let name = known.map_or_else(|| format!("{id:?}"), |n| n.to_string());
+                let (w, h) = (self.screen.x, self.screen.y);
+                let kind = format!("(outside the {w} x {h} window: {name})");
+                self.note(format!("{kind} at {rect:?}"));
+                if !self.said.contains_key(&kind) {
+                    println!("{kind} at {rect:?}, step {}", self.log.len());
+                }
+                *self.said.entry(kind).or_default() += 1;
+            }
+        }
+        self.outside = outside;
+    }
     fn run(&mut self, events: Vec<egui::Event>) {
         let mut raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
             time: Some(self.began.elapsed().as_secs_f64()),
             focused: true,
             events,
             ..Default::default()
         };
+        let window = raw.viewports.entry(raw.viewport_id).or_default();
+        window.native_pixels_per_point = Some(self.scale);
         if std::mem::take(&mut self.close) {
-            let window = raw.viewports.entry(raw.viewport_id).or_default();
             window.events.push(egui::ViewportEvent::Close);
         }
         if self.v.slideshow {
@@ -483,6 +618,7 @@ impl World {
             *self.said.entry("(slide changed)".into()).or_default() += 1;
         }
         self.trace();
+        self.look_for_strays();
         let cancels = self.v.tag_control.cancel.load(Ordering::SeqCst);
         self.cancelled |= cancels > 0 && cancels != self.cancels;
         self.cancels = cancels;
@@ -749,6 +885,13 @@ impl World {
                 if self.click_one_of(&WANTED) {
                     return;
                 }
+            }
+            44 if self.rng.gen_ratio(1, 2) => {
+                self.screen = *SCREENS.choose(&mut self.rng).unwrap();
+                self.scale = [1., 1.25, 1.5, 2.][self.rng.gen_range(0..4)];
+                self.note(format!("window {:?} at {}", self.screen, self.scale));
+                self.run(vec![]);
+                return;
             }
             43..=45 => {
                 self.note("Move".into());
@@ -1093,6 +1236,7 @@ impl World {
     }
     /// Lets everything under way end, then compares with the disk.
     fn check(&mut self) -> Result<(), String> {
+        self.make_room();
         let began = Instant::now();
         let end = began + Duration::from_secs(25);
         // A notice of a change can take its time: tried until it holds.
@@ -1396,6 +1540,9 @@ fn use_at_random(settings: bool, damage: bool) {
         w.damage = damage;
         let mut steps = 0;
         while Instant::now() < end && steps < 600 {
+            if w.ballast.is_some() && w.rng.gen_bool(0.5) {
+                w.fill_the_disk();
+            }
             for _ in 0..w.rng.gen_range(5..40) {
                 w.step();
                 steps += 1;

@@ -1,8 +1,8 @@
 //! Files and images on the clipboard (Copy file: Explorer pastes them like
-//! files copied there). Text copies go through egui, as do images elsewhere
-//! than on Windows.
+//! files copied there). Elsewhere than on Windows images and text go through
+//! egui.
 use anyhow::Result;
-use eframe::egui::{Color32, ColorImage};
+use eframe::egui::{self, Color32, ColorImage};
 use image::RgbaImage;
 use std::path::PathBuf;
 
@@ -73,6 +73,37 @@ pub fn copy_files(_paths: &[PathBuf]) -> Result<()> {
     anyhow::bail!("copying files is available on Windows")
 }
 
+/// Text to the clipboard. (egui's own copying does not tell when it could
+/// not be done. In tests it is what is used: the clipboard is shared.)
+pub fn copy_text(ctx: &egui::Context, text: String) -> Result<()> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let _ = ctx;
+        set_text(&text)
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        ctx.copy_text(text);
+        Ok(())
+    }
+}
+/// Another program can hold the clipboard for a moment: tried for 0.1 s
+/// (the library itself tries for a fifth of that).
+#[cfg(windows)]
+fn set_text(text: &str) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+            Ok(()) => return Ok(()),
+            Err(arboard::Error::ClipboardOccupied) if tries < 4 => tries += 1,
+            Err(arboard::Error::ClipboardOccupied) => {
+                anyhow::bail!("the clipboard is in use by another program")
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// Copy image, from a thread of its own (the clipboard's copy is packed as
 /// PNG too, which takes its time). `Some` where egui is to copy it.
 #[cfg(windows)]
@@ -127,6 +158,10 @@ mod tests {
         let back = arboard::Clipboard::new().unwrap().get_image().unwrap();
         assert_eq!((back.width, back.height), (3, 2));
         assert_eq!(back.bytes.into_owned(), image.into_raw());
+
+        set_text("sky, sea\nseed 7 日本").unwrap();
+        let text = arboard::Clipboard::new().unwrap().get_text().unwrap();
+        assert_eq!(text, "sky, sea\nseed 7 日本");
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a b ä.png");

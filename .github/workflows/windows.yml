@@ -75,6 +75,8 @@ jobs:
           cargo test --locked recycled -- --ignored --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked not_deleted_for_good -- --nocapture
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --bin noirview -- names_in_other_languages long_path --nocapture
       - name: Thumbnail benchmark (decode and resize)
         run: cargo test --release --locked bench_thumbnails -- --ignored --nocapture
       - name: PNG and full-view benchmark (0.1.30 steps against current)
