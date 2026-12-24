@@ -3327,6 +3327,33 @@ fn tag_picker_ui(
     actions
 }
 /// What is told of the open folder as it goes away (not said once it is back).
+/// What a start opens: the library's record of the place last open.
+#[derive(Clone, Debug, PartialEq)]
+struct NextStart {
+    folder: Option<PathBuf>,
+    library: Vec<PathBuf>,
+    image: Option<PathBuf>,
+    page: Option<crate::model::LastPage>,
+    round: Option<crate::model::LastRound>,
+}
+impl NextStart {
+    fn of(lib: &Library) -> Self {
+        Self {
+            folder: lib.last_folder.clone(),
+            library: lib.last_library.clone(),
+            image: lib.last_image.clone(),
+            page: lib.last_page.clone(),
+            round: lib.last_round.clone(),
+        }
+    }
+    fn put(self, lib: &mut Library) {
+        lib.last_folder = self.folder;
+        lib.last_library = self.library;
+        lib.last_image = self.image;
+        lib.last_page = self.page;
+        lib.last_round = self.round;
+    }
+}
 const FOLDER_GONE: &str = "The open folder was removed or renamed";
 
 /// Where the move history's Show or Open left from: the floating Back
@@ -3686,6 +3713,13 @@ pub struct Viewer {
     gone: Option<BackPoint>,
     /// The open folder is there again: opened once nothing else is under way.
     folder_back: Option<PathBuf>,
+    /// What the next start would open, from before the latest opening.
+    before_open: Option<NextStart>,
+    /// The same while what was opened is missing (or went away): the library
+    /// keeps it, so that the next start does not look for what is not there.
+    unavailable: Option<NextStart>,
+    /// The same as the program started, until something is opened.
+    starting: Option<NextStart>,
     /// The grid page to show in the folder being opened (a restart).
     reopen_page: Option<Vec<PathBuf>>,
     back_area_revision: u64,
@@ -4053,6 +4087,9 @@ impl Viewer {
             back_restore: None,
             gone: None,
             folder_back: None,
+            before_open: None,
+            unavailable: None,
+            starting: None,
             reopen_page: None,
             back_area_revision: 0,
             grid: false,
@@ -4218,6 +4255,7 @@ impl Viewer {
             if path.is_file() {
                 self.grid = false;
             }
+            self.tell_other_kind(&path);
             self.open(path);
         } else {
             self.reopen_last();
@@ -4244,6 +4282,7 @@ impl Viewer {
             }
             _ => None,
         };
+        self.starting = Some(NextStart::of(&self.lib));
         let page = self.lib.last_page.take();
         let library = self.library_to_reopen();
         // The watched folders are kept with no folder of their own.
@@ -4265,6 +4304,7 @@ impl Viewer {
         {
             self.open(path);
         } else {
+            self.starting = None;
             return false;
         }
         self.reopen_page = page.filter(|p| p.folder == opens).map(|p| p.images);
@@ -4442,7 +4482,20 @@ impl Viewer {
         if self.grid && self.move_grid.is_none() && !self.busy && image {
             self.toggle_grid();
         }
+        if !self.busy {
+            self.tell_other_kind(&path);
+        }
         self.open(path);
+    }
+    /// A file that is not an image NoirView reads opens its folder: said, so
+    /// that another image is not taken for it.
+    fn tell_other_kind(&mut self, path: &Path) {
+        if path.is_file() && !crate::model::supported(path) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.notify(format!(
+                "{name} is not an image NoirView can open: its folder was opened"
+            ));
+        }
     }
     fn open_indexed(&mut self, path: PathBuf, force: bool) {
         self.open_request(path, force, None);
@@ -4457,6 +4510,9 @@ impl Viewer {
         if self.busy {
             return;
         }
+        let (starting, unavailable) = (self.starting.take(), self.unavailable.take());
+        let kept = starting.or(unavailable);
+        self.before_open = Some(kept.unwrap_or_else(|| self.next_start()));
         self.folders.cancel();
         self.pending_library = None;
         self.back_restore = None;
@@ -4465,6 +4521,25 @@ impl Viewer {
         self.view_pending = true;
         self.wheel.reset();
         self.tx.ctx.request_repaint();
+    }
+    /// What a start would open if the program ended now.
+    fn next_start(&mut self) -> NextStart {
+        if self.folder.is_none() && self.library.is_none() {
+            return NextStart::of(&self.lib);
+        }
+        let (page, round) = (self.lib.last_page.take(), self.lib.last_round.take());
+        self.keep_page();
+        self.keep_round();
+        let next = NextStart::of(&self.lib);
+        (self.lib.last_page, self.lib.last_round) = (page, round);
+        next
+    }
+    /// What was open or was to be opened is not there: the next start opens
+    /// `next`.
+    fn set_unavailable(&mut self, next: NextStart) {
+        next.clone().put(&mut self.lib);
+        self.unavailable = Some(next);
+        self.changed();
     }
     /// The watched folders (all of them, or the one at `only`), each with
     /// its subfolders setting.
@@ -5167,6 +5242,8 @@ impl Viewer {
                 Update::Diagnostic(message) => self.log_line(&format!("folder: {message}")),
                 Update::FolderGone(path) => {
                     self.gone = self.back_point();
+                    let next = self.next_start();
+                    self.set_unavailable(next);
                     // Nothing left to show: the list empties, the reason is said once.
                     self.loading = false;
                     self.index_progress = None;
@@ -5193,6 +5270,9 @@ impl Viewer {
                 Update::Error(message) => {
                     self.loading = false;
                     self.index_progress = None;
+                    if let Some(next) = self.before_open.take_if(|_| self.files.is_empty()) {
+                        self.set_unavailable(next);
+                    }
                     self.tell(Dialog::Error(message));
                     self.rebuild();
                 }
@@ -5454,7 +5534,12 @@ impl Viewer {
                     }
                 }
             }
-            self.lib.last_image = self.current.clone();
+            if !self.files.is_empty() {
+                self.unavailable = None;
+            }
+            if self.unavailable.is_none() {
+                self.lib.last_image = self.current.clone();
+            }
             self.grid_start = if let Some(g) = &self.grid_ghosts {
                 // After a deletion the grid stays on the page the user was on.
                 g.start.min(self.visible.len().saturating_sub(1))
@@ -6275,7 +6360,8 @@ impl Viewer {
                 Event::Sorted(request, files) => {
                     self.sorting &= request != self.sort_request;
                     if request == self.sort_request && files.len() == self.files.len() {
-                        self.files = files;
+                        let before = std::mem::replace(&mut self.files, files);
+                        self.retire.retire(before);
                         if self.sort_keeps_view {
                             self.refresh_index_filter();
                         } else {
@@ -7015,8 +7101,12 @@ impl Viewer {
                         .area_rect(id)
                         .map_or(Vec2::new(size * 24., size * 3.), |r| r.size());
                     let mut top = at.y;
-                    for name in ["action_panel", "locked_tags"] {
-                        let layer = egui::LayerId::new(egui::Order::Middle, Id::new(name));
+                    for (name, order) in [
+                        ("busy", egui::Order::Tooltip),
+                        ("action_panel", egui::Order::Middle),
+                        ("locked_tags", egui::Order::Middle),
+                    ] {
+                        let layer = egui::LayerId::new(order, Id::new(name));
                         if let Some(panel) = m
                             .area_rect(layer.id)
                             .filter(|_| m.areas().is_visible(&layer))
@@ -8119,6 +8209,9 @@ impl Viewer {
     /// The Shuffle round goes on after a restart: the images already shown
     /// in the open folder are saved when NoirView closes.
     fn keep_round(&mut self) {
+        if self.unavailable.is_some() {
+            return;
+        }
         // The watched folders as one list: kept with no folder (they are in
         // `last_library`).
         self.lib.last_round = self
@@ -8138,6 +8231,9 @@ impl Viewer {
     }
     /// The grid opens at the same page after a restart.
     fn keep_page(&mut self) {
+        if self.unavailable.is_some() {
+            return;
+        }
         let images = if self.loading || self.view_pending {
             // Not there yet: the page asked for is.
             self.grid_jump_page.clone().unwrap_or_default()
@@ -10450,11 +10546,14 @@ impl Viewer {
         // folder does not visibly change order after opening.
         const WORKER_SORT_FROM: usize = 20_000;
         if key.needs_metadata() || self.files.len() > WORKER_SORT_FROM {
-            let mut files = self.files.to_vec();
+            // (The list is shared, and copied there: a large one takes time.)
+            let shared = self.files.clone();
             let (tx, request) = (self.tx.clone(), self.sort_request);
             self.sorting = true;
             std::thread::spawn(move || {
                 crate::sysinfo::lower_current_thread_priority();
+                let mut files = shared.to_vec();
+                drop(shared);
                 crate::sorting::sort(&mut files, key, desc);
                 // Indexed here, not on the UI thread.
                 let _ = tx.send(Event::Sorted(request, files.into()));
@@ -12531,15 +12630,17 @@ impl Viewer {
     /// The floating toolbar is drawn: open, and not replaced by the grid's
     /// icon bar on the grid page.
     fn toolbar_shown(&self) -> bool {
+        self.bar && !(self.on_grid_page() && self.toolbar_hidden_in_grid())
+    }
+    fn toolbar_hidden_in_grid(&self) -> bool {
         let s = &self.lib.settings;
         // The Move grid has only its own bar.
-        let hidden = self.move_grid.is_some()
+        self.move_grid.is_some()
             || if s.grid_bar_icons {
                 s.grid_hide_toolbar
             } else {
                 s.grid_hide_toolbar_text
-            };
-        self.bar && !(self.on_grid_page() && hidden)
+            }
     }
     /// The top of the highest bar at the bottom (toolbar or grid icon bar),
     /// for placing panels above them.
@@ -12828,6 +12929,128 @@ impl Viewer {
             s.bar_locked = locked;
         }
     }
+    /// The toolbar's distance from the bottom edge: kept on screen whatever
+    /// the saved distance and window size.
+    fn toolbar_bottom(&self, ctx: &egui::Context, height: f32) -> f32 {
+        let screen = ctx.screen_rect();
+        let highest = (screen.height() - height - 8.).max(0.);
+        let mut bottom = self.bar_bottom();
+        // Stacked above the grid's icon bar when both are shown.
+        if let Some(grid) = ctx
+            .memory(|m| m.area_rect(Id::new("grid_icon_bar")))
+            .filter(|_| self.grid_icon_bar_shown())
+        {
+            bottom = bottom.max(screen.bottom() - grid.top() + 8.);
+        }
+        bottom.clamp(0., highest)
+    }
+    /// The note of work under way at the bottom left, with its buttons.
+    fn draw_busy(&mut self, ctx: &egui::Context) {
+        let Some((text, stoppable)) = self.busy_status(ctx) else {
+            return;
+        };
+        egui::Area::new(Id::new("busy"))
+            .anchor(
+                egui::Align2::LEFT_BOTTOM,
+                Vec2::new(20., -self.busy_bottom(ctx)),
+            )
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                // On a frame of its own: readable over any image.
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let paused = self
+                            .move_control
+                            .as_ref()
+                            .is_some_and(|c| c.paused.load(Ordering::SeqCst));
+                        if paused {
+                            ui.add_space(4.);
+                        } else {
+                            ui.spinner();
+                        }
+                        ui.label(text);
+                        if let Some(c) = self.move_control.clone() {
+                            // Shows the images moved meanwhile.
+                            ui.ctx().request_repaint_after(Duration::from_millis(200));
+                            let size = ui.text_style_height(&egui::TextStyle::Body);
+                            let (icon, hint) = if paused {
+                                (NoteIcon::Play, "Go on moving")
+                            } else {
+                                (
+                                    NoteIcon::Pause,
+                                    "Pause the move (after the image being moved)",
+                                )
+                            };
+                            if note_button(ui, size, icon).on_hover_text(hint).clicked() {
+                                c.paused.store(!paused, Ordering::SeqCst);
+                            }
+                            if note_button(ui, size, NoteIcon::Stop)
+                                .on_hover_text(
+                                    "Stop the move: the images not yet moved stay where they are",
+                                )
+                                .clicked()
+                            {
+                                c.stop.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        if stoppable
+                            && self
+                                .hover
+                                .button(ui, "Stop indexing", false, !self.busy, false)
+                        {
+                            self.folders.cancel();
+                            if self.loading {
+                                self.view_pending = false;
+                            }
+                            self.loading = false;
+                            self.index_progress = None;
+                        }
+                    });
+                });
+            });
+    }
+    /// The distance from the bottom edge of the note of work under way: above
+    /// the bars and the tags where they would be under it. The place of a bar
+    /// that is hidden now counts too: it opens as the pointer comes to the
+    /// note's buttons, and they must not move away then.
+    fn busy_bottom(&self, ctx: &egui::Context) -> f32 {
+        const EDGE: f32 = 20.;
+        let screen = ctx.screen_rect();
+        let rect = |name: &str| ctx.memory(|m| m.area_rect(Id::new(name)));
+        let panel = |name: &str| {
+            let layer = egui::LayerId::new(egui::Order::Middle, Id::new(name));
+            rect(name).filter(|_| ctx.memory(|m| m.areas().is_visible(&layer)))
+        };
+        let s = &self.lib.settings;
+        let page = self.on_grid_page();
+        let toolbar = rect("toolbar")
+            .filter(|_| !(page && self.toolbar_hidden_in_grid()))
+            .map(|r| {
+                let bottom = screen.bottom() - self.toolbar_bottom(ctx, r.height());
+                let middle = screen.center().x + s.bar_offset;
+                Rect::from_center_size(Pos2::new(middle, bottom - r.height() / 2.), r.size())
+            });
+        let controls = if self.grid_icons() {
+            rect("grid_icon_bar")
+        } else {
+            self.controls_rect.filter(|_| !s.grid_controls_top)
+        };
+        let own = rect("busy").map_or(Vec2::new(300., 40.), |r| r.size());
+        let right = screen.left() + EDGE + own.x;
+        let highest = (screen.height() - own.y - 8.).max(0.);
+        [
+            toolbar,
+            controls.filter(|_| page),
+            panel("action_panel"),
+            panel("locked_tags"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|r| r.left() < right + 8.)
+        .map(|r| screen.bottom() - r.top() + 8.)
+        .fold(EDGE, f32::max)
+        .min(highest)
+    }
     fn toolbar(&mut self, ctx: &egui::Context) {
         if !self.toolbar_shown() {
             self.group_open = None;
@@ -12836,18 +13059,8 @@ impl Viewer {
         let s = self.lib.settings.clone();
         let id = Id::new("toolbar");
         let previous = ctx.memory(|m| m.area_rect(id));
-        // Kept on screen whatever the saved distance and window size.
         let height = previous.map_or(s.bar_height, |r| r.height());
-        let highest = (ctx.screen_rect().height() - height - 8.).max(0.);
-        let mut bottom = self.bar_bottom();
-        // Stacked above the grid's icon bar when both are shown.
-        if let Some(grid) = ctx
-            .memory(|m| m.area_rect(Id::new("grid_icon_bar")))
-            .filter(|_| self.grid_icon_bar_shown())
-        {
-            bottom = bottom.max(ctx.screen_rect().bottom() - grid.top() + 8.);
-        }
-        let bottom = bottom.clamp(0., highest);
+        let bottom = self.toolbar_bottom(ctx, height);
         egui::Area::new(id)
             .anchor(
                 egui::Align2::CENTER_BOTTOM,
@@ -20690,10 +20903,10 @@ impl eframe::App for Viewer {
         self.edges(ctx);
         let keep = self.image_demand(ctx);
         self.images.poll(ctx, &self.lib.settings, &keep);
+        self.central(ctx);
         if let Some(w) = self.images.warning.take() {
             self.notify(w);
         }
-        self.central(ctx);
         self.animation_player.end_frame();
         self.gesture_frame(ctx);
         self.toolbar(ctx);
@@ -20728,59 +20941,7 @@ impl eframe::App for Viewer {
         self.image_demand(ctx);
         self.draw_save_note(ctx);
         self.draw_close_notice(ctx);
-        if let Some((text, stoppable)) = self.busy_status(ctx) {
-            egui::Area::new(Id::new("busy"))
-                .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(20., -20.))
-                .order(egui::Order::Tooltip)
-                .show(ctx, |ui| {
-                    // On a frame of its own: readable over any image.
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let paused = self
-                                .move_control
-                                .as_ref()
-                                .is_some_and(|c| c.paused.load(Ordering::SeqCst));
-                            if paused {
-                                ui.add_space(4.);
-                            } else {
-                                ui.spinner();
-                            }
-                            ui.label(text);
-                            if let Some(c) = self.move_control.clone() {
-                                // Shows the images moved meanwhile.
-                                ui.ctx().request_repaint_after(Duration::from_millis(200));
-                                let size = ui.text_style_height(&egui::TextStyle::Body);
-                                let (icon, hint) = if paused {
-                                    (NoteIcon::Play, "Go on moving")
-                                } else {
-                                    (NoteIcon::Pause, "Pause the move (after the image being moved)")
-                                };
-                                if note_button(ui, size, icon).on_hover_text(hint).clicked() {
-                                    c.paused.store(!paused, Ordering::SeqCst);
-                                }
-                                if note_button(ui, size, NoteIcon::Stop)
-                                    .on_hover_text("Stop the move: the images not yet moved stay where they are")
-                                    .clicked()
-                                {
-                                    c.stop.store(true, Ordering::SeqCst);
-                                }
-                            }
-                            if stoppable
-                                && self
-                                    .hover
-                                    .button(ui, "Stop indexing", false, !self.busy, false)
-                            {
-                                self.folders.cancel();
-                                if self.loading {
-                                    self.view_pending = false;
-                                }
-                                self.loading = false;
-                                self.index_progress = None;
-                            }
-                        });
-                    });
-                });
-        }
+        self.draw_busy(ctx);
         if self
             .toast
             .as_ref()
@@ -27096,6 +27257,52 @@ mod tests {
         assert!(!v.move_mode && v.dialog.is_none());
     }
     #[test]
+    fn the_note_of_work_under_way_is_not_over_the_toolbar() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.files = (0..3).map(|n| format!("{n}.jpg").into()).collect();
+        v.current = Some(v.files[1].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.bar = true;
+        v.index_progress = Some(Progress {
+            done: 12_345,
+            total: 100_000,
+            ..Default::default()
+        });
+        v.index_since = Instant::now() - Duration::from_secs(9);
+        let frame = |v: &mut Viewer, width: f32| {
+            for _ in 0..4 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 820.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    v.toolbar(ctx);
+                    v.draw_busy(ctx);
+                });
+            }
+            let rect = |name| ctx.memory(|m| m.area_rect(Id::new(name))).unwrap();
+            (rect("busy"), rect("toolbar"))
+        };
+        // Room for both side by side: in the corner.
+        let (corner, bar) = frame(&mut v, 2400.);
+        assert!(!corner.intersects(bar) && corner.bottom() == 800.);
+        // Not enough: above the toolbar.
+        let (above, bar) = frame(&mut v, 1000.);
+        assert!(above.bottom() < bar.top() && above.left() == 20., "{above}");
+        // The same place while the toolbar is hidden: it opens as the pointer
+        // comes to the note's button.
+        v.bar = false;
+        assert_eq!(frame(&mut v, 1000.).0, above);
+        // The grid page without the toolbar: in the corner again.
+        v.grid = true;
+        v.lib.settings.grid_bar_icons = true;
+        v.lib.settings.grid_hide_toolbar = true;
+        let grid = frame(&mut v, 1000.).0;
+        assert_eq!(grid.bottom(), 800.);
+    }
+    #[test]
     fn the_big_image_from_the_grid_has_its_own_bar_and_delete_always_asks() {
         let ctx = egui::Context::default();
         let mut v = viewer(&ctx);
@@ -28055,6 +28262,7 @@ mod tests {
                 &ctx,
             );
             assert_eq!(v.grid, grid);
+            assert!(v.toast.is_none());
         }
     }
     /// An image dropped on the grid is shown itself; a folder (or another
@@ -28080,6 +28288,9 @@ mod tests {
             v.grid_viewer = Some(images[2].clone());
             v.tag_mode = true;
             v.open_dropped(path.clone());
+            // Another kind of file is not taken for the image then shown.
+            let told = v.toast.as_ref().is_some_and(|t| t.0.contains("note.txt"));
+            assert_eq!(told, path.ends_with("note.txt"));
             settle(&mut v, &ctx);
             assert_eq!(v.grid, grid, "{path:?}");
             assert_eq!(v.lib.last_grid, grid);
@@ -28092,6 +28303,78 @@ mod tests {
                 assert!(!v.grid && v.current.as_ref() == Some(&images[0]));
             }
         }
+    }
+    /// What is not there (an old shortcut, a drive not connected) does not
+    /// take the place of what was open last.
+    #[test]
+    fn opening_what_is_missing_leaves_the_last_place_for_the_next_start() {
+        let ctx = egui::Context::default();
+        let (dir, images) = tagged_images(3);
+        let images: Vec<PathBuf> = images.iter().map(|p| crate::model::real_path(p)).collect();
+        let folder = crate::model::real_path(dir.path());
+        let kept = |v: &Viewer| (v.lib.last_folder.clone(), v.lib.last_image.clone());
+        let place = (Some(folder.clone()), Some(images[1].clone()));
+        let refused = |v: &mut Viewer| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while v.dialog.is_none() || v.view_pending || v.pending_open.is_some() {
+                v.poll(&ctx);
+                v.retire.pump();
+                v.begin_open();
+                v.poll_folder(&ctx);
+                v.poll_view(&ctx);
+                assert!(Instant::now() < end, "no error");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(matches!(&v.dialog, Some(Dialog::Error(e)) if e.contains("was not found")));
+            v.keep_page();
+            v.keep_round();
+        };
+        let mut v = viewer(&ctx);
+        v.open_in(folder.clone(), images[1].clone());
+        settle(&mut v, &ctx);
+        assert_eq!(kept(&v), place);
+        for name in ["gone.png", "gone too.png"] {
+            v.dialog = None;
+            v.open(folder.join(name));
+            refused(&mut v);
+            assert_eq!(kept(&v), place, "{name}");
+        }
+        // Another folder that opens is the last one.
+        let other = tempfile::tempdir().unwrap();
+        let other = crate::model::real_path(other.path());
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::copy(&images[0], other.join("one.png")).unwrap();
+        v.dialog = None;
+        v.open(other.clone());
+        settle(&mut v, &ctx);
+        assert_eq!(kept(&v), (Some(other.clone()), Some(other.join("one.png"))));
+        std::fs::remove_dir_all(&other).unwrap();
+        // A start without the last folder's drive, and one with it.
+        let away = folder.with_extension("away");
+        std::fs::rename(&folder, &away).unwrap();
+        let start = |lib: Library| {
+            let mut v = viewer(&ctx);
+            v.lib = lib;
+            assert!(v.reopen_last());
+            v
+        };
+        let lib = Library {
+            last_folder: place.0.clone(),
+            last_image: place.1.clone(),
+            last_round: Some(crate::model::LastRound {
+                folder: folder.clone(),
+                seen: vec![images[0].clone()],
+            }),
+            ..Default::default()
+        };
+        let mut v = start(lib.clone());
+        refused(&mut v);
+        assert_eq!(kept(&v), place);
+        assert_eq!(v.lib.last_round, lib.last_round);
+        std::fs::rename(&away, &folder).unwrap();
+        let mut v = start(v.lib.clone());
+        settle(&mut v, &ctx);
+        assert_eq!(v.current.as_ref(), Some(&images[1]));
     }
     /// A removal cut off by a close goes on as one; a queue written by an
     /// earlier version still adds.
@@ -28240,6 +28523,12 @@ mod tests {
         std::fs::rename(&folder, &away).unwrap();
         until(&mut v, &|v| v.files.is_empty());
         assert!(v.center_notice.is_some());
+        // Closed now, the next start has it (its drive may be back then).
+        v.rebuild();
+        until(&mut v, &|v| !v.view_pending);
+        v.keep_page();
+        assert_eq!(v.lib.last_folder.as_ref(), Some(&folder));
+        assert_eq!(v.lib.last_page.as_ref().unwrap().images, page);
         // Not in the middle of other work.
         v.busy = true;
         std::fs::rename(&away, &folder).unwrap();

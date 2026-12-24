@@ -138,6 +138,9 @@ pub struct Texture {
     bytes: usize,
     /// From the worker starting the image until its texture was uploaded.
     work: (Instant, Instant),
+    /// Why it is not as the settings ask (the AI could not be used): told
+    /// when the image is shown, not when it was read ahead.
+    warning: Option<String>,
 }
 #[derive(PartialEq, Eq)]
 struct Processing {
@@ -668,13 +671,23 @@ impl Images {
         self.proxy_cache.set_pools(s.cache_pools(true));
         self.disk_cache.set_alert_percent(s.cache_alert_percent);
         self.proxy_cache.set_alert_percent(s.cache_alert_percent);
+        // Only what the way chosen uses: the images are not read again for a
+        // slider that does not change them.
+        let enlarges = matches!(s.upscale, Upscale::Lanczos | Upscale::Cas);
+        let ai = s.upscale == Upscale::Onnx;
+        let sharpen = (s.upscale == Upscale::Cas).then_some(s.sharpen);
+        let (model, runtime) = if ai {
+            (s.model_path.clone(), s.ort_library.clone())
+        } else {
+            Default::default()
+        };
         let processing = Processing {
             upscale: s.upscale,
-            factor: s.upscale_factor,
-            sharpen: s.sharpen.to_bits(),
-            model: s.model_path.clone(),
-            runtime: s.ort_library.clone(),
-            tile: s.tile_size,
+            factor: if enlarges { s.upscale_factor } else { 1 },
+            sharpen: sharpen.unwrap_or(0.).to_bits(),
+            model,
+            runtime,
+            tile: if ai { s.tile_size } else { 0 },
             max_side: max_side.min(8192),
             cache_mb: s.cache_mb,
             colour: s.colour_manage,
@@ -860,12 +873,10 @@ impl Images {
                                 used: self.tick,
                                 bytes,
                                 work: (prepared.started, Instant::now()),
+                                warning: prepared.warning,
                             },
                         );
                         uploaded += bytes;
-                        if let Some(warning) = prepared.warning {
-                            self.warning = Some(warning);
-                        }
                     }
                     Err(error) => {
                         // A missing first view is not remembered: the visit
@@ -942,6 +953,7 @@ impl Images {
                 used: self.tick,
                 bytes: 64,
                 work: (now, now),
+                warning: None,
             },
         );
         id
@@ -960,6 +972,8 @@ impl Images {
     ) -> Option<(egui::TextureHandle, [u32; 2], bool)> {
         let full = self.key(path.into(), false);
         if let Some((texture, dimensions)) = self.texture(&full) {
+            let warning = self.textures.get_mut(&full).and_then(|t| t.warning.take());
+            self.warning = warning.or(self.warning.take());
             return Some((texture, dimensions, true));
         }
         if previews {
@@ -1296,10 +1310,6 @@ fn decode_image(
     ai: &Mutex<Option<(PathBuf, ort::session::Session)>>,
     queue: Option<&WorkQueue>,
 ) -> Result<Decoded> {
-    if r.settings.upscale == Upscale::Onnx && !r.key.thumb && !r.key.preview {
-        // Its worker tells of the model.
-        return decode_file(r, ai, queue);
-    }
     crate::failures::guarded(|| decode_file(r, ai, queue))
 }
 fn decode_file(
@@ -1372,17 +1382,24 @@ fn decode_file(
     } else {
         r.max_side
     } as u64;
-    let factor = if r.key.thumb {
-        1
-    } else {
-        match r.settings.upscale {
-            Upscale::Lanczos | Upscale::Cas => r.settings.upscale_factor.clamp(1, 4),
-            Upscale::Onnx => 4,
-            _ => 1,
+    let output_bytes = match r.settings.upscale {
+        Upscale::Lanczos | Upscale::Cas if !r.key.thumb => {
+            let [w, h] = enlarged(
+                crate::resize::fit([width, height], cap as u32),
+                &r.settings,
+                cap as u32,
+            );
+            w as usize * h as usize * 4
         }
-    } as u64;
-    let output_bytes =
-        ((width as u64 * factor).min(cap) * (height as u64 * factor).min(cap) * 4) as usize;
+        upscale => {
+            let factor = if upscale == Upscale::Onnx && !r.key.thumb {
+                4
+            } else {
+                1
+            };
+            ((width as u64 * factor).min(cap) * (height as u64 * factor).min(cap) * 4) as usize
+        }
+    };
     if queue.is_some_and(|q| !q.reserve_output(r, output_bytes)) {
         return Err(PrefetchDeferred.into());
     }
@@ -1428,15 +1445,15 @@ fn decode_file(
     if !r.key.thumb {
         match r.settings.upscale {
             Upscale::Lanczos | Upscale::Cas => {
-                let factor = r.settings.upscale_factor.clamp(1, 4);
-                let w = (image.width() * factor).min(cap);
-                let h = (image.height() * factor).min(cap);
-                image = image.resize(w, h, image::imageops::FilterType::Lanczos3);
+                let size = enlarged([image.width(), image.height()], &r.settings, cap);
+                if size != [image.width(), image.height()] {
+                    ensure!(!r.cancelled.load(Ordering::Relaxed), "cancelled");
+                    image = crate::resize::lanczos(image, size)?;
+                }
                 if r.settings.upscale == Upscale::Cas {
-                    image = DynamicImage::ImageRgba8(adaptive_sharpen(
-                        &image.to_rgba8(),
-                        r.settings.sharpen,
-                    ));
+                    let sharp =
+                        adaptive_sharpen(&image.into_rgba8(), r.settings.sharpen, &r.cancelled)?;
+                    image = DynamicImage::ImageRgba8(sharp);
                 }
             }
             Upscale::Onnx => match upscale_ai(&image, &r.settings, ai, cap, &r.cancelled) {
@@ -1453,35 +1470,95 @@ fn decode_file(
         after: None,
     })
 }
-fn adaptive_sharpen(img: &RgbaImage, strength: f32) -> RgbaImage {
+/// The size Lanczos enlarges to: by the factor chosen, within the texture limit
+/// (`cap`) and half of the memory for images (as the AI's output is).
+fn enlarged(from: [u32; 2], s: &Settings, cap: u32) -> [u32; 2] {
+    let factor = s.upscale_factor.clamp(1, 4);
+    let [w, h] = from.map(|side| side * factor);
+    let budget = (s.cache_mb.max(64) as f64 * 1024. * 1024. / 2. / 4.).sqrt();
+    let share = budget / (w as f64 * h as f64).sqrt();
+    let cap = if share < 1. {
+        cap.min((w.max(h) as f64 * share) as u32)
+    } else {
+        cap
+    };
+    crate::resize::fit([w, h], cap.max(from[0]).max(from[1]))
+}
+/// Sharpens less where the surroundings differ much. The outermost pixels and
+/// the transparency stay.
+fn adaptive_sharpen(img: &RgbaImage, strength: f32, cancelled: &AtomicBool) -> Result<RgbaImage> {
     let mut out = img.clone();
-    let (w, h) = img.dimensions();
+    let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 3 || h < 3 {
-        return out;
+        return Ok(out);
     }
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
-            for c in 0..3 {
-                let center = img[(x, y)][c] as f32;
-                let neighbors = [
-                    img[(x - 1, y)][c] as f32,
-                    img[(x + 1, y)][c] as f32,
-                    img[(x, y - 1)][c] as f32,
-                    img[(x, y + 1)][c] as f32,
-                ];
-                let lo = neighbors.iter().fold(center, |a, b| a.min(*b));
-                let hi = neighbors.iter().fold(center, |a, b| a.max(*b));
-                let adaptive = (1. - (hi - lo) / 255.).clamp(0., 1.);
-                let average = neighbors.iter().sum::<f32>() / 4.;
-                out[(x, y)][c] = (center + (center - average) * strength.clamp(0., 1.) * adaptive)
-                    .clamp(0., 255.) as u8;
-            }
+    let strength = strength.clamp(0., 1.);
+    let stride = w * 4;
+    let source = img.as_raw();
+    let line = |y: usize| &source[y * stride..(y + 1) * stride];
+    // The pixels of a row that have a neighbour on both sides.
+    let n = stride - 8;
+    let sharpen = |y: usize, row: &mut [u8]| {
+        let (up, here, down) = (&line(y - 1)[4..4 + n], line(y), &line(y + 1)[4..4 + n]);
+        let (left, center, right) = (&here[..n], &here[4..4 + n], &here[8..8 + n]);
+        let row = &mut row[4..4 + n];
+        for i in 0..n {
+            let (u, d, l, r, c) = (up[i], down[i], left[i], right[i], center[i]);
+            let lo = u.min(d).min(l).min(r).min(c) as f32;
+            let hi = u.max(d).max(l).max(r).max(c) as f32;
+            let average = (u as u16 + d as u16 + l as u16 + r as u16) as f32 / 4.;
+            let c = c as f32;
+            row[i] = (c + (c - average) * strength * (1. - (hi - lo) / 255.)) as u8;
         }
-    }
-    out
+        for alpha in (3..n).step_by(4) {
+            row[alpha] = center[alpha];
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let rows = (h - 2).div_ceil(threads);
+    let inner = &mut out.as_mut()[stride..stride * (h - 1)];
+    std::thread::scope(|scope| {
+        for (part, block) in inner.chunks_mut(rows * stride).enumerate() {
+            let sharpen = &sharpen;
+            scope.spawn(move || {
+                for (i, row) in block.chunks_mut(stride).enumerate() {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    sharpen(1 + part * rows + i, row);
+                }
+            });
+        }
+    });
+    ensure!(!cancelled.load(Ordering::Relaxed), "cancelled");
+    Ok(out)
 }
 static ORT_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+/// The runtime's library panics when it cannot use the file chosen (another
+/// version, not a runtime at all): a reason like any other.
 fn upscale_ai(
+    image: &DynamicImage,
+    s: &Settings,
+    ai: &Mutex<Option<(PathBuf, ort::session::Session)>>,
+    cap: u32,
+    cancelled: &AtomicBool,
+) -> Result<RgbaImage> {
+    let work = || upscale_with_model(image, s, ai, cap, cancelled);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        if ai.is_poisoned() {
+            // The model is read again for the next image.
+            *ai.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            ai.clear_poison();
+        }
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("the model or the runtime failed");
+        Err(anyhow::anyhow!("{reason}"))
+    })
+}
+fn upscale_with_model(
     image: &DynamicImage,
     s: &Settings,
     ai: &Mutex<Option<(PathBuf, ort::session::Session)>>,
@@ -1938,6 +2015,7 @@ mod tests {
                     used: 0,
                     bytes: side * side * 4,
                     work: (Instant::now(), Instant::now()),
+                    warning: None,
                 },
             );
         };
@@ -2238,6 +2316,7 @@ mod tests {
                 used: 0,
                 bytes: 16,
                 work: (Instant::now(), Instant::now()),
+                warning: None,
             },
         );
     }
@@ -2291,6 +2370,7 @@ mod tests {
             used: 0,
             bytes: 16,
             work,
+            warning: None,
         };
         // Two workers overlap (0-40 and 30-70), a third tile came later (200-210).
         for (path, work) in paths.iter().zip([(at(0), at(40)), (at(30), at(70))]) {
@@ -2600,9 +2680,19 @@ mod tests {
             loaded.color.pixels[0],
             egui::Color32::from_rgba_unmultiplied(100, 150, 200, 128)
         );
+        // A setting the chosen way does not use leaves the images be.
         settings.upscale_factor = 3;
+        settings.sharpen = 0.9;
+        settings.tile_size = 64;
         images.configure(&settings, 8192);
-        assert_ne!(images.key("alpha".into(), false), key);
+        assert_eq!(images.key("alpha".into(), false), key);
+        settings.upscale = Upscale::Cas;
+        images.configure(&settings, 8192);
+        let sharpened = images.key("alpha".into(), false);
+        assert_ne!(sharpened, key);
+        settings.sharpen = 0.8;
+        images.configure(&settings, 8192);
+        assert_ne!(images.key("alpha".into(), false), sharpened);
     }
     #[test]
     fn texture_delivery_defers_a_second_large_image_to_the_next_frame() {
@@ -3127,6 +3217,108 @@ mod tests {
             drop(color_image(&decoded.image));
         });
         eprintln!("JPEG 6000x4000 full view: 0.1.30 {old:.1} -> now {new:.1} ms");
+    }
+    #[test]
+    fn sharpening_gives_what_its_formula_does_and_stops_when_not_needed() {
+        let (w, h) = (61u32, 47u32);
+        let noise = |x: u32, y: u32, c: u32| (x * 31 + y * 57 + c * 11 + x * y * 7) as u8;
+        let image = RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([0, 1, 2, 3].map(|c| noise(x, y, c)))
+        });
+        let at = |x: u32, y: u32, c: usize| image[(x, y)][c] as f32;
+        let expected = RgbaImage::from_fn(w, h, |x, y| {
+            let mut p = image[(x, y)];
+            if x > 0 && y > 0 && x < w - 1 && y < h - 1 {
+                for c in 0..3 {
+                    let center = at(x, y, c);
+                    let around = [
+                        at(x - 1, y, c),
+                        at(x + 1, y, c),
+                        at(x, y - 1, c),
+                        at(x, y + 1, c),
+                    ];
+                    let lo = around.iter().fold(center, |a, b| a.min(*b));
+                    let hi = around.iter().fold(center, |a, b| a.max(*b));
+                    let average = around.iter().sum::<f32>() / 4.;
+                    let change = (center - average) * 0.7 * (1. - (hi - lo) / 255.);
+                    p[c] = (center + change).clamp(0., 255.) as u8;
+                }
+            }
+            p
+        });
+        let no = AtomicBool::new(false);
+        assert!(adaptive_sharpen(&image, 0.7, &no).unwrap() == expected);
+        assert!(adaptive_sharpen(&image, 0., &no).unwrap() == image);
+        for side in 1..4 {
+            let small = RgbaImage::from_pixel(side, 9, image::Rgba([9, 8, 7, 6]));
+            assert!(adaptive_sharpen(&small, 1., &no).unwrap() == small);
+        }
+        assert!(adaptive_sharpen(&image, 0.7, &AtomicBool::new(true)).is_err());
+    }
+    #[test]
+    fn enlarging_stays_within_the_memory_and_never_makes_smaller() {
+        let mut s = Settings {
+            upscale_factor: 4,
+            cache_mb: 1024,
+            ..Default::default()
+        };
+        assert_eq!(enlarged([1000, 500], &s, 16384), [4000, 2000]);
+        assert_eq!(enlarged([1000, 500], &s, 2000), [2000, 1000]);
+        let [w, h] = enlarged([6000, 4000], &s, 16384);
+        assert!(w as u64 * h as u64 * 4 <= 512 << 20, "{w} {h}");
+        assert!(
+            w > 12000 && (w as f32 / h as f32 - 1.5).abs() < 0.01,
+            "{w} {h}"
+        );
+        s.cache_mb = 64;
+        assert_eq!(enlarged([6000, 4000], &s, 16384), [6000, 4000]);
+        s.upscale_factor = 1;
+        assert_eq!(enlarged([1, 7], &s, 16384), [1, 7]);
+    }
+    #[test]
+    fn a_wrong_ai_runtime_leaves_the_image_as_it_is_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        RgbaImage::from_pixel(9, 7, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .unwrap();
+        let runtime = dir.path().join("onnxruntime.dll");
+        std::fs::write(&runtime, b"not a library").unwrap();
+        let settings = Settings {
+            upscale: Upscale::Onnx,
+            ort_library: runtime,
+            model_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/identity.onnx"),
+            ..Default::default()
+        };
+        let mut images = Images::new(egui::Context::default(), None, 0);
+        images.configure(&settings, 8192);
+        let request = Request {
+            key: images.key(path.clone(), false),
+            max_side: 8192,
+            settings: settings.clone(),
+            cancelled: Default::default(),
+            unwanted: Default::default(),
+        };
+        let ai = Mutex::new(None);
+        // More than one image: the failure does not stay in the way.
+        for _ in 0..2 {
+            let decoded = decode_image(&request, &ai, None).unwrap();
+            assert_eq!(decoded.dimensions, [9, 7]);
+            assert_eq!(decoded.image.to_rgba8()[(4, 4)].0, [1, 2, 3, 255]);
+            let warning = decoded.warning.unwrap();
+            assert!(warning.starts_with("AI unavailable; showing original: "));
+            assert!(warning.contains("onnxruntime.dll"), "{warning}");
+        }
+        // Told when the image is shown, once; not when it was read ahead.
+        let key = images.key(path.clone(), false);
+        images.insert_full_texture(&egui::Context::default(), &path);
+        images.textures.get_mut(&key).unwrap().warning = Some("no AI".into());
+        assert_eq!(images.warning, None);
+        assert!(images.display_texture(&path, true).is_some());
+        assert_eq!(images.warning.take().as_deref(), Some("no AI"));
+        assert!(images.display_texture(&path, true).is_some());
+        assert_eq!(images.warning, None);
     }
     #[test]
     #[ignore = "Requires ONNX Runtime 1.22; set NOIRVIEW_TEST_ORT to its library path"]
