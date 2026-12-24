@@ -423,7 +423,10 @@ impl Images {
             0,
         ));
         let disk_cache = Arc::new(ThumbnailCache::with_wake(cache_root, cache_mb, move || {
-            wake.request_repaint()
+            // After every batch written: for the sizes in Settings and the
+            // notices, not for the images themselves. A folder's thumbnails
+            // being made would draw the window tens of times a second.
+            wake.request_repaint_after(std::time::Duration::from_millis(250))
         }));
         let cache = disk_cache.clone();
         let proxies = proxy_cache.clone();

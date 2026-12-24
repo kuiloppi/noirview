@@ -885,12 +885,16 @@ impl World {
     fn compare(&mut self) -> Result<(), String> {
         let v = &self.v;
         let folder = v.folder.clone().ok_or("no folder")?;
-        let deep = v.lib.settings.recursive;
+        let deep = v.folder_deep;
         let there: BTreeSet<_> = self.images(&folder, deep).into_iter().collect();
         let listed: BTreeSet<_> = v.files.iter().map(|p| p.to_path_buf()).collect();
         let differ: Vec<_> = there.symmetric_difference(&listed).collect();
         if !differ.is_empty() || listed.len() != v.files.len() {
-            return Err(format!("the list differs from the folder: {differ:?}"));
+            return Err(format!(
+                "the list of {folder:?} (subfolders: {deep}) differs from the folder, listed {} of {}: {differ:?}",
+                v.files.len(),
+                there.len()
+            ));
         }
         let kept = Default::default();
         for path in &there {
@@ -1049,7 +1053,11 @@ fn use_at_random(settings: bool, damage: bool) {
                     .nth(1)
                     .and_then(|p| Path::new(p).file_name());
                 let name = name.map(|n| n.to_string_lossy().into_owned());
-                let last = w.log.len().saturating_sub(25);
+                let lines = std::env::var("NOIRVIEW_FUZZ_LINES")
+                    .ok()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(25);
+                let last = w.log.len().saturating_sub(lines);
                 let (mut step, mut told) = (0, 0);
                 for (n, line) in w.log.iter().enumerate() {
                     if !line.starts_with("    ") {

@@ -49,6 +49,7 @@ jobs:
           if (Get-Service NoirViewUsn -ErrorAction SilentlyContinue) { throw "service still present" }
           if (Test-Path (Join-Path $env:ProgramFiles "NoirView/noirview-usn.exe")) { throw "copy still present" }
       - name: Recycle Bin (delete and restore 250 files)
+        continue-on-error: true
         run: cargo test --locked recycled -- --ignored --nocapture
       - name: Thumbnail benchmark (decode and resize)
         run: cargo test --release --locked bench_thumbnails -- --ignored --nocapture

@@ -1402,6 +1402,8 @@ mod tests {
         let (from, to) = (d.path().join("from"), d.path().join("to"));
         fs::create_dir_all(&from).unwrap();
         fs::create_dir_all(&to).unwrap();
+        // As the plan gives it (on Windows the long form).
+        let to = to.canonicalize().unwrap();
         let names = ["a", "b", "c", "d", "e", "f"];
         let files: Vec<_> = names.map(|n| from.join(format!("{n}.jpg"))).into();
         for file in &files {

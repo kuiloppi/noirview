@@ -3350,6 +3350,9 @@ pub struct Viewer {
     /// Marked just before or while they are moved or deleted: written after
     /// that.
     marks_held: HashSet<PathBuf>,
+    /// The open folder was opened with its subfolders (the setting may have
+    /// changed since: it counts at the next opening).
+    folder_deep: bool,
     /// Unfinished moves found at start, to be told of.
     moves_left: Vec<PathBuf>,
     /// The queued saves are marks only, since then (`save_note_text`).
@@ -3798,6 +3801,7 @@ impl Viewer {
             tag_report: TagReport::default(),
             mark_pending: HashMap::new(),
             marks_held: HashSet::new(),
+            folder_deep: false,
             moves_left: vec![],
             marks_only: None,
             marks_missing: None,
@@ -4114,7 +4118,7 @@ impl Viewer {
             self.folders.start_library(roots, database, false);
         } else if let Some(folder) = self.folder.clone() {
             self.folders
-                .start(folder, self.lib.settings.recursive, database, false);
+                .start(folder, self.folder_deep, database, false);
         }
     }
     fn startup_frame(&mut self, ctx: &egui::Context) -> bool {
@@ -4465,8 +4469,9 @@ impl Viewer {
             .as_ref()
             .and_then(|s| s.path.parent())
             .map(|p| p.join("keyword-index.sqlite3"));
+        self.folder_deep = self.lib.settings.recursive;
         self.folders
-            .start(folder, self.lib.settings.recursive, database, force);
+            .start(folder, self.folder_deep, database, force);
     }
     /// The place to go back to in what is being opened: the Back button's, or
     /// the grid page from before a restart.
@@ -10037,7 +10042,7 @@ impl Viewer {
         // The open folder, or each open watched folder with its own images.
         let roots = match (&self.library, &self.folder) {
             (Some(roots), _) => roots.clone(),
-            (None, Some(folder)) => vec![(folder.clone(), self.lib.settings.recursive)],
+            (None, Some(folder)) => vec![(folder.clone(), self.folder_deep)],
             _ => return,
         };
         let Some(database) = self

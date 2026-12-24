@@ -73,15 +73,38 @@ fn scale_bench_user_state() {
         assert_eq!(loaded.photos.len(), marked);
 
         // The Identify path on the state writer: a snapshot of every path
-        // (no identities on these virtual files), the library read and the plan.
+        // (virtual files: the plan finds none of them), the library read and
+        // the plan. Half of the images are marked, each with its identity.
         {
+            let id = |i: usize| format!("virtual:{i}");
+            let mut marked = lib.clone();
+            for i in (0..count).step_by(2) {
+                let path = bench::virtual_path(i);
+                let record = crate::identity::MarkRecord {
+                    path: path.clone(),
+                    favorite: true,
+                    elite: false,
+                    by_path: false,
+                };
+                let meta = marked.photos.entry(path).or_default();
+                (meta.favorite, meta.identity) = (true, Some(id(i)));
+                marked.tracked_marks.set(id(i), Some(record));
+            }
+            let dir = bench::workspace("identity");
+            let store = Store {
+                path: dir.path().join("library.json"),
+                exe_dir: dir.path().into(),
+            };
+            store.save(&marked).unwrap();
             let snapshot = crate::identity::Snapshot {
                 serial: 0,
                 paths: (0..count)
                     .map(|i| {
                         (
                             bench::virtual_path(i),
-                            crate::identity::Observation { identity: None },
+                            crate::identity::Observation {
+                                identity: Some(id(i)),
+                            },
                         )
                     })
                     .collect(),

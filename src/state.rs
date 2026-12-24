@@ -9,6 +9,8 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use crossbeam_channel::{bounded, Sender, TrySendError};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize as _;
+use serde_json::Value;
 #[cfg(test)]
 #[path = "identity_state_tests.rs"]
 mod identity_state_tests;
@@ -298,12 +300,15 @@ fn read_identity_library(
     // The tracked records' paths and the paths where their identities are
     // found now (move sources and targets).
     let mut paths: std::collections::BTreeSet<PathBuf> = Default::default();
-    for (id, record) in library.tracked_marks.iter() {
+    for (_, record) in library.tracked_marks.iter() {
         paths.insert(record.path.clone());
-        for (path, o) in &snapshot.paths {
-            if o.identity.as_ref() == Some(id) {
-                paths.insert(path.clone());
-            }
+    }
+    // (By each image's identity: comparing every record with every image
+    // took seconds with tens of thousands of both.)
+    for (path, o) in &snapshot.paths {
+        let id = o.identity.as_ref();
+        if id.is_some_and(|id| library.tracked_marks.get(id).is_some()) {
+            paths.insert(path.clone());
         }
     }
     {
@@ -550,6 +555,56 @@ fn replace_connection(connection: &mut Connection, library: &Library) -> Result<
     tx.commit()?;
     Ok(())
 }
+/// The settings and lists of a header, without the values that cannot be
+/// read (one of another kind than expected takes only itself along).
+fn readable_header(header: &str) -> Option<Library> {
+    if let Ok(library) = serde_json::from_str(header) {
+        return Some(library);
+    }
+    let saved: Value = serde_json::from_str(header).ok()?;
+    let default = serde_json::to_value(Library::default()).ok()?;
+    let ok = |v: &Value| Library::deserialize(v).is_ok();
+    Library::deserialize(readable_part(saved, default, &ok)).ok()
+}
+/// `saved` when it is `ok`, otherwise as much of it as is, over `default`.
+fn readable_part(saved: Value, default: Value, ok: &dyn Fn(&Value) -> bool) -> Value {
+    if ok(&saved) {
+        return saved;
+    }
+    match saved {
+        Value::Object(saved) => {
+            let mut out = match default {
+                Value::Object(_) => default,
+                _ => Value::Object(Default::default()),
+            };
+            for (key, value) in saved {
+                let old = out.get(&key).cloned();
+                let with = |v: &Value| {
+                    let mut out = out.clone();
+                    out[key.as_str()] = v.clone();
+                    ok(&out)
+                };
+                let part = readable_part(value, old.unwrap_or(Value::Null), &with);
+                if with(&part) {
+                    out[key.as_str()] = part;
+                }
+            }
+            out
+        }
+        Value::Array(saved) => {
+            let mut out = vec![];
+            for value in saved {
+                let with = |v: &Value| ok(&Value::Array(vec![v.clone()]));
+                let part = readable_part(value, Value::Null, &with);
+                if with(&part) {
+                    out.push(part);
+                }
+            }
+            Value::Array(out)
+        }
+        _ => default,
+    }
+}
 /// What can still be read of a library that cannot be read as a whole:
 /// the settings, and the marks on both sides of a broken place.
 fn salvage(store: &Store) -> Library {
@@ -566,7 +621,7 @@ fn salvage(store: &Store) -> Library {
         r.get::<_, String>(0)
     });
     if let Some(read) = (header.ok())
-        .and_then(|header| serde_json::from_str::<Library>(&header).ok())
+        .and_then(|header| readable_header(&header))
         .filter(|read| read.schema <= 1)
     {
         library = read;
@@ -985,6 +1040,39 @@ mod tests {
     use crate::model::PhotoMeta;
     use crossbeam_channel::{unbounded, Receiver};
 
+    #[test]
+    fn a_value_that_cannot_be_read_takes_no_other_settings_along() {
+        let mut library = Library {
+            schema: 1,
+            ..Default::default()
+        };
+        library.settings.order = crate::model::Order::Shuffle;
+        library.settings.destination = "/kept".into();
+        library.settings.watched_folders = ["/a", "/b"]
+            .map(|path| serde_json::from_value(serde_json::json!({ "path": path })).unwrap())
+            .into();
+        library.create_manual_tag("sky".into());
+        library.last_folder = Some("/a".into());
+        let whole = serde_json::to_value(&library).unwrap();
+        let read = |header: &Value| readable_header(&header.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(read(&whole)).unwrap(), whole);
+        // Values of another kind: one setting, one folder of a list, one of
+        // the library's own.
+        let mut broken = whole.clone();
+        broken["settings"]["slideshow_secs"] = "five".into();
+        broken["settings"]["watched_folders"][0] = "/a".into();
+        broken["last_grid"] = 7.into();
+        let new = read(&broken);
+        let mut wanted = library.clone();
+        wanted.settings.slideshow_secs = Library::default().settings.slideshow_secs;
+        wanted.settings.watched_folders.remove(0);
+        wanted.last_grid = Library::default().last_grid;
+        assert_eq!(
+            serde_json::to_value(new).unwrap(),
+            serde_json::to_value(wanted).unwrap()
+        );
+        assert!(readable_header("{\"schema\": 1, \"sett").is_none());
+    }
     #[test]
     fn a_new_library_keeps_what_can_be_read_of_a_broken_one() {
         let dir = tempfile::tempdir().unwrap();
