@@ -1544,8 +1544,8 @@ fn stored_name(path: &Path) -> Option<std::ffi::OsString> {
 pub fn path_under(path: &Path, root: &Path) -> bool {
     if cfg!(windows) {
         let norm = |p: &Path| {
-            let s = p.to_string_lossy().replace('/', "\\");
-            let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            // (Also `\\?\UNC\server\share` is `\\server\share`.)
+            let s = shown_path(p).replace('/', "\\");
             s.trim_end_matches('\\').to_lowercase()
         };
         let (path, root) = (norm(path), norm(root));
@@ -3303,6 +3303,24 @@ mod tests {
             PathBuf::from("/photos/Summer/x/Long name.jpg")
         );
         assert_eq!(respell(Path::new("/"), stored), PathBuf::from("/"));
+    }
+    /// A moved image's path (`\\?\` before it) and the listed folder's.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_the_same_in_both_of_its_forms() {
+        for (path, root, under) in [
+            (r"\\?\C:\Photos\a.jpg", r"c:\photos\", true),
+            (r"\\?\UNC\nas\Photos\a.jpg", r"\\NAS\photos", true),
+            (r"\\nas\photos\a.jpg", r"\\?\UNC\nas\photos", true),
+            (r"\\nas\photos2\a.jpg", r"\\?\UNC\nas\photos", false),
+            (r"C:\Photos\a.jpg", r"C:\", true),
+        ] {
+            assert_eq!(
+                path_under(Path::new(path), Path::new(root)),
+                under,
+                "{path}"
+            );
+        }
     }
     /// The same folder and image have one path, however they were typed.
     #[cfg(windows)]

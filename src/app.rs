@@ -958,7 +958,7 @@ enum Popup {
     Favorites,
     /// Go to held: an image or page number.
     GoTo,
-    /// The Move dialog's Favourites: a favorite folder as the destination.
+    /// The Move dialog's Favorites: a favorite folder as the destination.
     Destination,
     /// The Profile button: the profiles as text.
     Profiles,
@@ -1861,6 +1861,34 @@ fn small_path_label(
     job
 }
 /// A path label in the body font and text colour (or `color`).
+/// The path, or when it does not fit: its start, `…` and as many of its last
+/// folders as fit (the last one in any case).
+fn shortened_path(path: &Path, fits: impl Fn(&Path) -> bool) -> PathBuf {
+    use std::path::Component;
+    if fits(path) {
+        return path.to_path_buf();
+    }
+    let start: PathBuf = path
+        .components()
+        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        .collect();
+    let folders: Vec<_> = path
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .collect();
+    let ending = |from: usize| {
+        let mut short = start.join("…");
+        short.extend(&folders[from..]);
+        short
+    };
+    (1..folders.len())
+        .map(ending)
+        .find(|short| fits(short))
+        .unwrap_or_else(|| match folders.len() {
+            0 | 1 => path.to_path_buf(),
+            n => ending(n - 1),
+        })
+}
 fn path_label(
     ui: &egui::Ui,
     prefix: &str,
@@ -2220,6 +2248,9 @@ fn marks_chosen(old: (bool, bool), clicked: (bool, bool)) -> (bool, bool) {
 }
 /// NoirView's own look: colours, and the room in and around buttons.
 fn set_app_style(ctx: &egui::Context) {
+    // Dark also where the system's programs are light (Windows' own setting):
+    // the style is that of the theme in use.
+    ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(egui::Visuals::dark());
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8., 8.);
@@ -7457,7 +7488,7 @@ impl Viewer {
         self.changed();
     }
     /// Favorite folders (Open folder held) and Go to (held), above their
-    /// button. A press elsewhere, Escape or the action closes them.
+    /// button. A press elsewhere, Escape (`keyboard`) or the action closes them.
     /// `late`: the Move dialog's Favourites, drawn after the dialogs so
     /// that it is above the dialog.
     fn button_popups(&mut self, ctx: &egui::Context, late: bool) {
@@ -7728,11 +7759,10 @@ impl Viewer {
             }
         };
         let elsewhere = ctx.input(|i| {
-            i.key_pressed(egui::Key::Escape)
-                || i.pointer.any_pressed()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| !rect.contains(p) && !button.contains(p))
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !rect.contains(p) && !button.contains(p))
         });
         self.popup_rect = Some(rect);
         if done || elsewhere {
@@ -18097,13 +18127,19 @@ if self.hover.button(ui,"OK",false,true,false){close=true;}},
                 ui.horizontal(|ui| {
                     let dest = self.lib.settings.destination.clone();
                     let tail = self.lib.settings.path_tail_other;
+                    // A long path is told by its end, instead of widening
+                    // the dialog.
+                    let width = (ui.available_width() - 190.).max(120.);
+                    let label =
+                        |path: &Path| path_label(ui, "Destination: ", path, false, &tail, None);
                     let text = if dest.as_os_str().is_empty() {
                         egui::WidgetText::from("Destination: (none)")
                     } else {
-                        path_label(ui, "Destination: ", &dest, false, &tail, None).into()
+                        let shown = shortened_path(&dest, |path| {
+                            ui.fonts(|f| f.layout_job(label(path))).size().x <= width
+                        });
+                        label(&shown).into()
                     };
-                    // Long paths end in "…" instead of widening the dialog.
-                    let width = (ui.available_width() - 190.).max(120.);
                     ui.allocate_ui(Vec2::new(width, 20.), |ui| {
                         ui.add(egui::Label::new(text).truncate())
                             .on_hover_text(dest.display().to_string());
@@ -18114,7 +18150,7 @@ if self.hover.button(ui,"OK",false,true,false){close=true;}},
                     // A favorite folder as the destination, listed above (or
                     // below) the button.
                     let open = self.popup.is_some_and(|(p, _)| p == Popup::Destination);
-                    let r = ui.add_enabled(!self.busy, egui::Button::new("Favourites…").selected(open));
+                    let r = ui.add_enabled(!self.busy, egui::Button::new("Favorites…").selected(open));
                     let rect = r.rect;
                     if self.hover.watch(r, false).clicked() {
                         if open {
@@ -19086,9 +19122,32 @@ ui.separator();for(action,key)in &self.lib.settings.shortcuts{ui.label(format!("
 ui.label("Animated GIFs play in the single image view and in the big image from the grid; grid thumbnails show the first frame. AI upscaling requires a compatible model and ONNX Runtime supplied separately.");});
         self.help = open && !close;
     }
+    /// Closes the choices open above a button. False: none were open.
+    fn close_menu(&mut self) -> bool {
+        let open = self.popup.is_some()
+            || self.tag_favorite_popup.is_some()
+            || self.grid_menu.is_some()
+            || self.clear_menu.is_some()
+            || self.order_menu.is_some()
+            || self.sort_menu.is_some();
+        self.popup = None;
+        self.popup_rect = None;
+        self.tag_favorite_popup = None;
+        self.grid_menu = None;
+        self.clear_menu = None;
+        self.order_menu = None;
+        self.sort_menu = None;
+        open
+    }
     fn keyboard(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.hover.pending = None;
+            // An open menu closes alone, not also what is behind it (the
+            // library's own menus close by themselves).
+            if self.close_menu() || ctx.is_context_menu_open() || ctx.memory(|m| m.any_popup_open())
+            {
+                return;
+            }
             if self.recent_open {
                 self.recent_open = false;
             } else if self.preview.is_some() {
@@ -19105,12 +19164,16 @@ ui.label("Animated GIFs play in the single image view and in the big image from 
                 self.keyword_editor = None;
             } else if self.dialog.is_some() {
                 self.dialog = None;
+            } else if self.move_history.is_some() {
+                self.move_history = None;
             } else if self.settings {
                 self.settings = false;
             } else if self.help {
                 self.help = false;
             } else if self.info {
                 self.info = false;
+            } else if self.prompt_window.is_some() {
+                self.prompt_window = None;
             } else if self.panel != Panel::None {
                 self.panel = Panel::None;
             } else if self.bar && !self.bar_locked() {
@@ -24486,6 +24549,137 @@ mod tests {
         assert_eq!((v.lib.mark(&to), v.lib.ratings.get(&to)), (elite, elite));
         assert_eq!(v.lib.photos.get(&to).unwrap().tags, words);
         assert_eq!((v.lib.mark(&from), v.lib.ratings.get(&from)), (None, None));
+    }
+    #[test]
+    fn a_long_path_is_told_by_its_last_folders() {
+        let short = |path: &str, most: usize| {
+            let short = shortened_path(Path::new(path), |p| {
+                p.to_string_lossy().chars().count() <= most
+            });
+            short.to_string_lossy().replace('\\', "/")
+        };
+        let path = "/one/two/three/four";
+        assert_eq!(short(path, 99), path);
+        assert_eq!(short(path, 18), "/…/two/three/four");
+        assert_eq!(short(path, 16), "/…/three/four");
+        assert_eq!(short(path, 9), "/…/four");
+        assert_eq!(short(path, 1), "/…/four");
+        assert_eq!(short("/four", 1), "/four");
+        assert_eq!(short("/", 0), "/");
+        #[cfg(windows)]
+        {
+            assert_eq!(short(r"C:\one\two\three", 12), "C:/…/three");
+            assert_eq!(
+                short(r"\\nas\photos\one\two\three", 25),
+                "//nas/photos/…/two/three"
+            );
+        }
+    }
+    /// Escape closes an open menu alone, and the next Escape what is behind.
+    #[test]
+    fn escape_closes_the_open_menu_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.files = (0..12)
+            .map(|i| dir.path().join(format!("{i}.jpg")))
+            .collect::<Vec<_>>()
+            .into();
+        v.current = Some(v.files[0].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.grid = true;
+        v.lib.settings.gestures = false;
+        let frame = |v: &mut Viewer, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                v.keyboard(ctx);
+                v.central(ctx);
+                v.button_popups(ctx, false);
+            });
+        };
+        let escape = |v: &mut Viewer| {
+            for pressed in [true, false] {
+                frame(
+                    v,
+                    vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        let at = Rect::from_center_size(Pos2::new(640., 700.), Vec2::splat(30.));
+        type Open = fn(&mut Viewer, Rect);
+        let menus: [(&str, Open); 6] = [
+            ("profiles", |v, at| v.open_popup(Popup::Profiles, at)),
+            ("marks", |v, at| v.tag_favorite_popup = Some(at.center())),
+            ("page order", |v, at| {
+                v.grid_menu = Some((GridMenu::Pages, at))
+            }),
+            ("clear", |v, at| v.clear_menu = Some(at)),
+            ("order", |v, at| v.order_menu = Some(at)),
+            ("sort", |v, at| v.sort_menu = Some(at)),
+        ];
+        for (name, open) in menus {
+            v.info = true;
+            open(&mut v, at);
+            escape(&mut v);
+            assert!(v.info, "{name}: closed what was behind it");
+            assert!(!v.close_menu(), "{name}: still open");
+            escape(&mut v);
+            assert!(!v.info, "{name}: the next one closes that");
+        }
+        // The right-click menu.
+        for _ in 0..3 {
+            frame(&mut v, vec![]);
+        }
+        let tile = Pos2::new(300., 200.);
+        for pressed in [true, false] {
+            frame(
+                &mut v,
+                vec![
+                    egui::Event::PointerMoved(tile),
+                    egui::Event::PointerButton {
+                        pos: tile,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        frame(&mut v, vec![]);
+        assert!(ctx.is_context_menu_open());
+        v.info = true;
+        escape(&mut v);
+        assert!(!ctx.is_context_menu_open());
+        assert!(v.info);
+        escape(&mut v);
+        assert!(!v.info);
+    }
+    #[test]
+    fn the_look_is_the_same_on_a_light_system() {
+        let ctx = egui::Context::default();
+        set_app_style(&ctx);
+        let set = ctx.style();
+        for system in [egui::Theme::Light, egui::Theme::Dark] {
+            let input = egui::RawInput {
+                system_theme: Some(system),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                assert!(ctx.style().visuals.dark_mode, "{system:?}");
+                assert_eq!(*ctx.style(), *set, "{system:?}");
+            });
+        }
     }
     /// The move history has a moved image's path as the move made it: a save
     /// under way to that image is still found by it.

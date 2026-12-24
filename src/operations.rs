@@ -747,8 +747,34 @@ fn recycle_one(p: &Path, done: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
             "The image is no longer in its folder: {}",
             p.display()
         )),
-        Err(e) => errors.push(format!("{}: {e}", p.display())),
+        Err(e) => errors.push(format!(
+            "{}: not moved to the Recycle Bin: {}",
+            p.display(),
+            bin_reason(&e, &p)
+        )),
     }
+}
+/// Why the Recycle Bin did not take or give the image at `path`, in words
+/// (the library's own text of an error is for programmers).
+fn bin_reason(error: &trash::Error, path: &Path) -> String {
+    let told = match error {
+        trash::Error::Os { description, .. } | trash::Error::Unknown { description } => description,
+        trash::Error::CouldNotAccess { .. } => {
+            return "it cannot be reached, or there is no permission to change it".into()
+        }
+        trash::Error::RestoreCollision { .. } => return "a file with this name exists".into(),
+        #[cfg(all(unix, not(target_os = "macos")))]
+        trash::Error::FileSystem { source, .. } => return source.to_string(),
+        _ => return error.to_string(),
+    };
+    let told = told.trim();
+    let told = told.strip_prefix("windows error: ").unwrap_or(told);
+    // Its path is told already.
+    let path = path.display().to_string();
+    told.strip_prefix(path.as_str())
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or(told)
+        .to_owned()
 }
 /// Moves `paths` (and their sidecars) back from the Recycle Bin: for each,
 /// the newest trashed item with that original path deleted at `since`
@@ -887,7 +913,15 @@ fn restore_through_trash(paths: &[PathBuf], since: i64) -> (Vec<PathBuf>, Vec<St
     {
         let items = match trash::os_limited::list() {
             Ok(items) => items,
-            Err(e) => return (vec![], vec![format!("Cannot read the Recycle Bin: {e}")]),
+            Err(e) => {
+                return (
+                    vec![],
+                    vec![format!(
+                        "Cannot read the Recycle Bin: {}",
+                        bin_reason(&e, Path::new(""))
+                    )],
+                )
+            }
         };
         let items = Trashed::new(items, since);
         let mut done = vec![];
@@ -910,7 +944,11 @@ fn restore_through_trash(paths: &[PathBuf], since: i64) -> (Vec<PathBuf>, Vec<St
             }
             match trash::os_limited::restore_all(picked) {
                 Ok(()) => done.push(p.clone()),
-                Err(e) => errors.push(format!("{}: {e}", p.display())),
+                Err(e) => errors.push(format!(
+                    "{}: not restored from the Recycle Bin: {}",
+                    p.display(),
+                    bin_reason(&e, p)
+                )),
             }
         }
         (done, errors)
@@ -1219,6 +1257,34 @@ mod tests {
             restore_from_bins(std::slice::from_ref(&bin), std::slice::from_ref(&a), 990);
         assert!(done.is_empty() && rest == [a.clone()]);
         assert_eq!(fs::read(&a).unwrap(), b"new");
+    }
+    #[test]
+    fn a_recycle_bin_error_is_told_in_words() {
+        let image = Path::new(r"C:\Photos\a.jpg");
+        for (error, told) in [
+            (
+                trash::Error::Os {
+                    code: 1,
+                    description: r"windows error: C:\Photos\a.jpg: the source is in use by another process (0x80270024)".into(),
+                },
+                "the source is in use by another process (0x80270024)",
+            ),
+            (
+                trash::Error::Os {
+                    code: 1,
+                    description: "windows error: Not implemented. (0x80004001)".into(),
+                },
+                "Not implemented. (0x80004001)",
+            ),
+            (
+                trash::Error::Unknown {
+                    description: "Some operations were aborted".into(),
+                },
+                "Some operations were aborted",
+            ),
+        ] {
+            assert_eq!(bin_reason(&error, image), told);
+        }
     }
     #[test]
     fn restoring_picks_the_newest_trashed_copy_since_the_deletion() {
