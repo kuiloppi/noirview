@@ -338,6 +338,8 @@ pub struct Plan {
     /// Marked images whose path holds another file now: their marks are kept
     /// aside (`Library::marks_aside`).
     pub replaced: usize,
+    /// Other old places of images found elsewhere: nothing is known of them.
+    pub gone: Vec<PathBuf>,
 }
 
 // Called on the state worker after the latest UI delta has committed. Filesystem
@@ -352,10 +354,14 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
             found.entry(id.clone()).or_default().push(path.clone());
         }
     }
-    let mut owners: BTreeMap<String, usize> = BTreeMap::new();
-    for meta in original.photos.values().filter(|m| m.favorite || m.elite) {
-        if let Some(id) = &meta.identity {
-            *owners.entry(id.clone()).or_default() += 1;
+    let mut owners: BTreeMap<&str, Vec<&PathBuf>> = BTreeMap::new();
+    for (path, meta) in original.photos.iter() {
+        if let Some(id) = meta
+            .identity
+            .as_ref()
+            .filter(|_| meta.favorite || meta.elite)
+        {
+            owners.entry(id).or_default().push(path);
         }
     }
     // Bind legacy path marks only while that exact path can actually be observed.
@@ -383,6 +389,26 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
             }),
         );
     }
+    // The image had its mark in it (or beside it) at `from`, and says at `to`
+    // that it has none.
+    let taken_off = |from: &Path, to: &Path| {
+        original.settings.marks_in_images
+            && original.ratings.get(from).is_some()
+            && crate::metadata::read_all(to)
+                .is_ok_and(|now| now.rating.is_some_and(|r| Mark::from_rating(r).is_none()))
+    };
+    // What is at `path` now, where the file `id` (found at `target`) was:
+    // nothing or another file. None: not known, or the same file still.
+    let now_at = |path: &Path, target: &Path, id: &String| match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Ok(_) => match capture(path) {
+            Some(same) if &same == id => case_rename(path, target).then_some(None),
+            other => other.map(Some),
+        },
+        // Permission errors and unsupported identity are not proof of absence.
+        Err(_) => None,
+    };
+    let mut gone = Vec::new();
     let mut relocated = 0;
     let mut replaced = 0;
     let mut guard = BTreeMap::new();
@@ -395,60 +421,63 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         let Some(paths) = found.get(&id).filter(|p| p.len() == 1) else {
             continue;
         };
-        if owners.get(&id).copied().unwrap_or(0) > 1 {
-            continue;
-        }
         let target = &paths[0];
-        guard.insert(
-            record.path.clone(),
-            original.photos.get(&record.path).cloned(),
-        );
+        let from = record.path.clone();
+        guard.insert(from.clone(), original.photos.get(&from).cloned());
         guard.insert(target.clone(), original.photos.get(target).cloned());
         if capture(target).as_ref() != Some(&id) {
             continue;
         }
+        // All its other places: its mark can have been read at a new one
+        // before the file was known to be the same.
+        let mut others: std::collections::BTreeSet<&PathBuf> =
+            (owners.get(id.as_str()).into_iter().flatten().copied()).collect();
+        others.insert(&from);
+        others.remove(target);
+        let Some(others) = (others.into_iter())
+            .map(|path| Some((path, now_at(path, target, &id)?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let there = (next.photos.get(target)).filter(|m| m.favorite || m.elite);
+        if target != &from && there.is_some_and(|m| m.identity.as_ref().is_some_and(|i| i != &id)) {
+            continue;
+        }
+        // Marked at its new place too (its own rating was read there, or
+        // it was marked by hand): that is the newer mark.
+        let marked = there.map(|m| (m.favorite, m.elite));
         // The file itself is found: from now on the marks are the file's.
         let by_path = std::mem::take(&mut record.by_path);
-        if target != &record.path {
-            // Permission errors and unsupported identity are not proof of absence.
-            let mut source = match fs::symlink_metadata(&record.path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
-                Ok(_) => capture(&record.path).map(Some),
-                Err(_) => None,
-            };
-            if source.as_ref().is_some_and(|s| s.as_ref() == Some(&id))
-                && case_rename(&record.path, target)
-            {
-                source = Some(None);
-            }
-            if source.is_none() || source.as_ref().is_some_and(|s| s.as_ref() == Some(&id)) {
-                continue;
-            }
-            if let Some(destination) = next.photos.get(target) {
-                if (destination.favorite || destination.elite)
-                    && destination.identity.as_ref() != Some(&id)
-                {
-                    continue;
-                }
-            }
+        for (path, now) in others {
             // Retire the old projection, retaining durable identity ownership.
-            if next
-                .photos
-                .get(&record.path)
-                .is_some_and(|m| m.identity.as_ref() == Some(&id))
-            {
-                if let Some(Some(other)) = source {
-                    let meta = next.photos.entry(record.path.clone()).or_default();
+            if (next.photos.get(path)).is_some_and(|m| m.identity.as_ref() == Some(&id)) {
+                if now.is_some() {
+                    let meta = next.photos.entry(path.clone()).or_default();
                     meta.favorite = false;
                     meta.elite = false;
-                    meta.identity = Some(other);
+                    meta.identity = now;
                 } else {
-                    next.photos.remove(&record.path);
+                    next.photos.remove(path);
                 }
+            }
+            if path != &from {
+                gone.push(path.clone());
+            }
+        }
+        if target != &from {
+            // The mark it had in it has been taken off since.
+            if marked.is_none() && taken_off(&from, target) {
+                gone.push(from);
+                next.tracked_marks.set(id, None);
+                continue;
+            }
+            match marked {
+                Some((favorite, elite)) => (record.favorite, record.elite) = (favorite, elite),
+                None => relocated += 1,
             }
             record.path = target.clone();
             next.tracked_marks.set(id.clone(), Some(record.clone()));
-            relocated += 1;
         } else if by_path {
             next.tracked_marks.set(id.clone(), Some(record.clone()));
         }
@@ -548,6 +577,7 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         snapshot,
         relocated,
         replaced,
+        gone,
     }
 }
 
@@ -698,6 +728,102 @@ mod tests {
         assert!(lib.photos[&b].elite);
         assert_eq!(lib.tracked_marks.get(&id).unwrap().path, b);
         assert_eq!(plan(&lib, snapshot(&[&b])).relocated, 0);
+    }
+    /// What a renamed image's own rating says at its new name is newer than
+    /// the record of its old name, which must not come back later.
+    #[test]
+    fn a_renamed_images_mark_is_what_was_last_made_of_it() {
+        use crate::ratings::Mark;
+        let dir = tempfile::tempdir().unwrap();
+        // (The mark is beside the image: the file itself stays the same.)
+        let (a, b) = (dir.path().join("a.bmp"), dir.path().join("b.bmp"));
+        let beside = crate::metadata::sidecar;
+        let planned = |lib: &mut Library| {
+            lib.sync_marks(Some(&snapshot(&[&b])));
+            let p = plan(lib, snapshot(&[&b]));
+            let (moves, left) = (p.moves(), p.gone.clone());
+            p.apply(lib).unwrap();
+            lib.ratings_follow(&moves, &left);
+            lib.sync_marks(Some(&snapshot(&[&b])));
+        };
+        let renamed = || {
+            let _ = fs::remove_file(&b);
+            image::RgbImage::new(4, 4).save(&a).unwrap();
+            crate::metadata::write_mark(&a, Some(Mark::Elite)).unwrap();
+            let mut lib = marked(&a);
+            lib.ratings.set(&a, Some(Mark::Elite));
+            fs::rename(&a, &b).unwrap();
+            fs::rename(beside(&a), beside(&b)).unwrap();
+            lib
+        };
+        // Read at its new name before its identity is looked at.
+        for bound in [false, true] {
+            let mut lib = renamed();
+            assert!(lib.rating_read(&b, Some(5)));
+            if bound {
+                lib.sync_marks(Some(&snapshot(&[&b])));
+            }
+            planned(&mut lib);
+            assert!(!lib.photos.contains_key(&a), "nothing left of the old name");
+            assert_eq!(lib.tracked_marks.iter().next().unwrap().1.path, b);
+            assert_eq!(lib.mark(&b), Some(Mark::Elite));
+            assert_eq!(
+                (lib.ratings.get(&a), lib.ratings.get(&b)),
+                (None, Some(Mark::Elite))
+            );
+            assert!(lib.marks_not_in_images().is_empty());
+            // Taken off now: it stays off.
+            lib.set_mark(&b, None);
+            crate::metadata::write_mark(&b, None).unwrap();
+            lib.ratings.set(&b, None);
+            planned(&mut lib);
+            assert_eq!(lib.mark(&b), None);
+        }
+        // Its record is at the new name already (the mark had just been saved
+        // to the image), and a name before that was left too.
+        let mut lib = renamed();
+        let id = capture(&b).unwrap();
+        lib.tracked_marks.set(id.clone(), None);
+        lib.photos.clear_changes();
+        let before = dir.path().join("before.bmp");
+        let meta = lib.photos.get(&a).unwrap().clone();
+        lib.photos.insert(before.clone(), meta);
+        lib.photos.clear_changes();
+        lib.ratings.set(&before, Some(Mark::Elite));
+        assert!(lib.rating_read(&b, Some(5)));
+        lib.sync_marks(Some(&snapshot(&[&b])));
+        assert_eq!(lib.tracked_marks.get(&id).unwrap().path, b);
+        planned(&mut lib);
+        let paths: Vec<_> = lib.photos.keys().cloned().collect();
+        assert_eq!(paths, std::slice::from_ref(&b));
+        assert_eq!(lib.mark(&b), Some(Mark::Elite));
+        assert_eq!(
+            (lib.ratings.get(&a), lib.ratings.get(&before)),
+            (None, None)
+        );
+        assert_eq!(lib.ratings.get(&b), Some(Mark::Elite));
+        // Another mark given at the new name.
+        let mut lib = renamed();
+        lib.set_mark(&b, Some(Mark::Favorite));
+        planned(&mut lib);
+        assert_eq!(lib.mark(&b), Some(Mark::Favorite));
+        // Taken off before its identity was looked at.
+        let mut lib = renamed();
+        assert!(lib.rating_read(&b, Some(5)));
+        lib.set_mark(&b, None);
+        crate::metadata::write_mark(&b, None).unwrap();
+        lib.ratings.set(&b, None);
+        planned(&mut lib);
+        assert_eq!(lib.mark(&b), None);
+        assert!(lib.tracked_marks.iter().next().is_none());
+        assert_eq!((lib.ratings.get(&a), lib.ratings.get(&b)), (None, None));
+        // Its mark was never in the file (which has a rating of its own, as
+        // from a camera): kept.
+        let mut lib = renamed();
+        crate::metadata::write_mark(&b, None).unwrap();
+        lib.ratings.set(&a, None);
+        planned(&mut lib);
+        assert_eq!(lib.mark(&b), Some(Mark::Elite));
     }
     #[test]
     fn copy_and_same_name_different_object_never_receive_original_marks() {

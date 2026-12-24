@@ -597,20 +597,28 @@ fn found_in<R: std::io::Read + std::io::Seek>(
     side: Option<Vec<u8>>,
     open: impl FnOnce() -> Result<R>,
 ) -> Result<Found> {
+    use std::io::Read;
     let mut found = Found::default();
     let xmp = match side.filter(|side| !side.is_empty()) {
         Some(side) => Some(side),
-        None => match ext {
-            "png" => png_stream(&mut open()?)?,
-            "jpg" | "jpeg" => {
-                let (xmp, words) = jpeg_stream(&mut open()?)?;
-                found.tags.extend(words);
-                xmp
+        // Formats using sidecars need no access to image pixels at all.
+        None if !embeds(ext) => None,
+        None => {
+            let mut file = open()?;
+            let mut head = Vec::with_capacity(HEAD as usize);
+            file.by_ref().take(HEAD).read_to_end(&mut head)?;
+            file.rewind()?;
+            match kind(ext, &head) {
+                "png" => png_stream(&mut file)?,
+                "jpg" => {
+                    let (xmp, words) = jpeg_stream(&mut file)?;
+                    found.tags.extend(words);
+                    xmp
+                }
+                "webp" => webp_stream(&mut file)?,
+                _ => None,
             }
-            "webp" => webp_stream(&mut open()?)?,
-            // Formats using sidecars need no access to image pixels at all.
-            _ => None,
-        },
+        }
     };
     if let Some(bytes) = xmp {
         let root = Element::parse(bytes.as_slice())?;
@@ -618,6 +626,28 @@ fn found_in<R: std::io::Read + std::io::Seek>(
         found.rating = rating_of(&bytes);
     }
     Ok(found)
+}
+/// Keywords and the rating of images with this extension are in the image.
+fn embeds(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp")
+}
+/// The bytes `kind` needs from the start of a file.
+const HEAD: u64 = 16;
+/// The format of a file that begins with `head`: a `.jpg` from the web can be
+/// a PNG or a WebP inside. Empty: one that has its keywords in an `.xmp` file.
+fn kind<'a>(ext: &'a str, head: &[u8]) -> &'a str {
+    if !embeds(ext) {
+        return "";
+    }
+    match image::guess_format(head) {
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::Jpeg) => "jpg",
+        Ok(image::ImageFormat::WebP) => "webp",
+        Ok(_) => "",
+        // Damaged or empty: an error of the format it should be.
+        Err(_) if ext == "jpeg" => "jpg",
+        Err(_) => ext,
+    }
 }
 fn extension(path: &Path) -> String {
     path.extension()
@@ -633,6 +663,29 @@ impl std::fmt::Display for ImageReplaced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("The change is in the image, but saving it was not finished")
     }
+}
+/// Another program changed the file between its reading and its writing:
+/// nothing was written.
+#[derive(Debug)]
+struct Collided(&'static str);
+impl std::fmt::Display for Collided {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Collided {}
+/// Does `work` (which reads the file and writes it) again, for a moment, when
+/// another program changed the file in between.
+pub fn again<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
+    for wait in [20, 50, 100, 200] {
+        match work() {
+            Err(e) if e.is::<Collided>() => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    work()
 }
 pub fn write(path: &Path, tags: &BTreeSet<String>) -> Result<()> {
     ensure!(
@@ -675,7 +728,7 @@ fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
             .filter(|(kind, body)| *kind != b"iTXt" || !body.starts_with(XMP_KEY.as_bytes()))
             .flat_map(|(kind, body)| [kind, body])
             .collect(),
-        "jpg" | "jpeg" => {
+        "jpg" => {
             let (parts, scan) = jpeg_parts(data)?;
             parts
                 .iter()
@@ -714,8 +767,9 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
     let side = sidecar(path);
     let old_side = side_bytes(&side)?;
     let ext = extension(path);
+    let ext = kind(&ext, &original[..original.len().min(HEAD as usize)]);
     let mut jpeg_digest = None;
-    let output = match ext.as_str() {
+    let output = match ext {
         "png" => {
             let parts = png_parts(&original)?;
             let xmp = merge_xmp(png_xmp(&parts)?, edit)?;
@@ -737,7 +791,7 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
             }
             Some(out)
         }
-        "jpg" | "jpeg" => {
+        "jpg" => {
             let (parts, scan) = jpeg_parts(&original)?;
             let mut old_xmp = None;
             let mut old_exif = None;
@@ -812,7 +866,11 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
         }
         "webp" => {
             let xmp = merge_xmp(webp_xmp(&original)?, edit)?;
-            let (w, h) = image::image_dimensions(path)?;
+            let (w, h) = image::ImageReader::with_format(
+                std::io::Cursor::new(&original),
+                image::ImageFormat::WebP,
+            )
+            .into_dimensions()?;
             ensure!(
                 w > 0 && h > 0 && w <= 0x1000000 && h <= 0x1000000,
                 "WebP dimensions out of range"
@@ -882,7 +940,7 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
     }
     // Verify what the image will say before publishing either file. What it
     // said may be unreadable only where new keywords replace it.
-    let said = found_in(&ext, old_side.clone(), || {
+    let said = found_in(ext, old_side.clone(), || {
         Ok(std::io::Cursor::new(&original[..]))
     });
     let expected = match (edit.tags, said) {
@@ -901,7 +959,7 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
             "XMP exceeds the 4 MiB editing limit"
         );
     }
-    let prepared = found_in(&ext, side_output.clone(), || {
+    let prepared = found_in(ext, side_output.clone(), || {
         Ok(std::io::Cursor::new(output.as_deref().unwrap_or_default()))
     })?;
     ensure!(
@@ -911,7 +969,7 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
     if let (None, Some(bytes)) = (edit.tags, &output) {
         // Nothing but the XMP differs: no need to decode the image.
         ensure!(
-            payload(&ext, &original)? == payload(&ext, bytes)?,
+            payload(ext, &original)? == payload(ext, bytes)?,
             "Image data changed during metadata update; original preserved"
         );
     } else if let Some(bytes) = &output {
@@ -944,11 +1002,11 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
     match &old_side {
         Some(bytes) => ensure!(
             side_bytes(&side)?.as_ref() == Some(bytes),
-            "XMP sidecar changed while editing; retry"
+            Collided("XMP sidecar changed while editing; retry")
         ),
         None => ensure!(
             !side.try_exists()?,
-            "XMP sidecar appeared while editing; retry"
+            Collided("XMP sidecar appeared while editing; retry")
         ),
     }
     // The new files are as readable as the ones they replace (a temporary
@@ -992,11 +1050,25 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
     }
     let replaced = image_temp.is_some();
     if let Some(temp) = image_temp {
-        put_in_place(temp, path, || ensure_unchanged(path, &before, &original))?;
+        // Looked at once more right before: an image deleted or renamed by
+        // another program since the comparison must not come back.
+        let there = || {
+            let now = fs::metadata(path)?;
+            ensure!(
+                now.len() == before.len() && now.modified()? == before.modified()?,
+                Collided("Image changed while editing; retry")
+            );
+            Ok(())
+        };
+        put_in_place(temp, path, there, || {
+            ensure_unchanged(path, &before, &original)
+        })?;
     }
     let finished = (|| -> Result<()> {
         if let Some(temp) = side_temp {
-            put_in_place(temp, &side, || Ok(()))?;
+            // (No keyword file for an image that has gone.)
+            let there = || Ok(fs::metadata(path).map(drop)?);
+            put_in_place(temp, &side, there, || Ok(()))?;
         }
         #[cfg(unix)]
         fs::File::open(path.parent().context("Missing parent directory")?)?.sync_all()?;
@@ -1032,14 +1104,17 @@ fn keep_created(new: &fs::File, old: &fs::Metadata) {
 }
 /// `temp` takes the place of `path`. Windows refuses that while a program has
 /// the file open (reading its thumbnail, say): tried for a while, as long as
-/// the file is still the one that was read.
+/// the file is still the one that was read (`unchanged`). `there` is the
+/// quick check made right before each try.
 fn put_in_place(
     mut temp: tempfile::NamedTempFile,
     path: &Path,
+    there: impl Fn() -> Result<()>,
     unchanged: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let mut tries = 0;
     loop {
+        there()?;
         match temp.persist(path) {
             Ok(_) => return Ok(()),
             Err(e) if cfg!(windows) && tries < 20 && in_use(&e.error) => {
@@ -1062,7 +1137,7 @@ fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Resu
     let after = file.metadata()?;
     ensure!(
         before.len() == after.len() && before.modified()? == after.modified()?,
-        "Image changed while editing; retry"
+        Collided("Image changed while editing; retry")
     );
     #[cfg(unix)]
     {
@@ -1074,7 +1149,7 @@ fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Resu
                 before.ctime(),
                 before.ctime_nsec()
             ) == (after.dev(), after.ino(), after.ctime(), after.ctime_nsec()),
-            "Image replaced while editing; retry"
+            Collided("Image replaced while editing; retry")
         );
     }
     #[cfg(windows)]
@@ -1082,7 +1157,7 @@ fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Resu
         use std::os::windows::fs::MetadataExt;
         ensure!(
             before.creation_time() == after.creation_time(),
-            "Image replaced while editing; retry"
+            Collided("Image replaced while editing; retry")
         );
     }
     let mut offset = 0;
@@ -1094,18 +1169,18 @@ fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Resu
         }
         ensure!(
             original.get(offset..offset + n) == Some(&buf[..n]),
-            "Image contents changed while editing; retry"
+            Collided("Image contents changed while editing; retry")
         );
         offset += n;
     }
     ensure!(
         offset == original.len(),
-        "Image contents changed while editing; retry"
+        Collided("Image contents changed while editing; retry")
     );
     let current = fs::metadata(path)?;
     ensure!(
         current.len() == after.len() && current.modified()? == after.modified()?,
-        "Image changed during final check; retry"
+        Collided("Image changed during final check; retry")
     );
     #[cfg(unix)]
     {
@@ -1117,7 +1192,7 @@ fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Resu
                 current.ctime(),
                 current.ctime_nsec()
             ) == (after.dev(), after.ino(), after.ctime(), after.ctime_nsec()),
-            "Image replaced during final check; retry"
+            Collided("Image replaced during final check; retry")
         );
     }
     #[cfg(windows)]
@@ -1125,10 +1200,15 @@ fn ensure_unchanged(path: &Path, before: &fs::Metadata, original: &[u8]) -> Resu
         use std::os::windows::fs::MetadataExt;
         ensure!(
             current.creation_time() == after.creation_time(),
-            "Image replaced during final check; retry"
+            Collided("Image replaced during final check; retry")
         );
     }
     Ok(())
+}
+/// A keyword file's contents.
+#[cfg(test)]
+pub fn packet(tags: &BTreeSet<String>) -> Vec<u8> {
+    merge_xmp(None, Edit::tags(tags)).unwrap()
 }
 #[cfg(test)]
 mod tests {
@@ -1460,6 +1540,67 @@ mod tests {
             );
         }
     }
+    /// Both changes are in the file when two programs write it at once.
+    #[test]
+    fn a_change_made_by_another_program_meanwhile_is_read_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let words = BTreeSet::from(["theirs".to_owned()]);
+        for name in ["a.jpg", "a.png", "a.webp", "a.bmp"] {
+            let path = dir.path().join(name);
+            image::RgbImage::new(8, 8).save(&path).unwrap();
+            let mark = |others: &mut u32| {
+                let edit = Edit {
+                    tags: None,
+                    rating: Some(5),
+                };
+                write_with_check(&path, edit, || {
+                    if *others > 0 {
+                        *others -= 1;
+                        let words = (0..=*others).map(|n| format!("theirs {n}"));
+                        write(&path, &words.collect()).unwrap();
+                        if *others == 0 {
+                            write(&path, &BTreeSet::from(["theirs".to_owned()])).unwrap();
+                        }
+                    }
+                })
+            };
+            let error = mark(&mut 1).unwrap_err();
+            assert!(error.is::<Collided>(), "{name}: {error:#}");
+            assert_eq!(read_all(&path).unwrap().rating, None, "{name}");
+            let mut others = 2;
+            again(|| mark(&mut others)).unwrap();
+            let now = read_all(&path).unwrap();
+            assert_eq!((now.rating, &now.tags), (Some(5), &words), "{name}");
+        }
+        // Not for ever, and no other error is tried again.
+        let mut tries = 0;
+        let mut fail = |error: fn() -> anyhow::Error| {
+            tries = 0;
+            again(|| -> Result<()> {
+                tries += 1;
+                Err(error())
+            })
+            .unwrap_err();
+            tries
+        };
+        assert_eq!(fail(|| Collided("changed").into()), 5);
+        assert_eq!(fail(|| anyhow::anyhow!("no room")), 1);
+    }
+    #[test]
+    fn a_file_deleted_right_before_it_is_replaced_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        let place = |path: &Path| {
+            let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            let there = || Ok(std::fs::metadata(path).map(drop)?);
+            put_in_place(temp, path, there, || Ok(()))
+        };
+        assert!(place(&path).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        std::fs::write(&path, b"old").unwrap();
+        place(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+    }
     #[test]
     fn concurrent_image_or_sidecar_edits_abort_before_either_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -1603,6 +1744,33 @@ mod tests {
                 write(&path, &words).unwrap();
                 let now = read_all(&path).unwrap();
                 assert_eq!((now.rating, &now.tags), (Some(4), &words), "{ext}");
+            }
+        }
+    }
+    /// The content decides, as it does when the image is shown.
+    #[test]
+    fn an_image_named_as_another_format_keeps_its_keywords_and_mark() {
+        use crate::ratings::Mark;
+        use image::ImageFormat::{Bmp, Gif, Jpeg, Png, WebP};
+        let dir = tempfile::tempdir().unwrap();
+        let words = BTreeSet::from(["sky".to_string()]);
+        for inside in [Png, Jpeg, WebP, Bmp, Gif] {
+            for ext in ["png", "jpg", "jpeg", "webp"] {
+                let path = dir.path().join(format!("{inside:?}.{ext}"));
+                image::RgbImage::from_fn(9, 7, |x, y| image::Rgb([x as u8 * 9, y as u8, 3]))
+                    .save_with_format(&path, inside)
+                    .unwrap();
+                let what = format!("{inside:?} as {ext}");
+                assert_eq!(read_all(&path).unwrap(), Found::default(), "{what}");
+                let picture = image::load_from_memory(&fs::read(&path).unwrap()).unwrap();
+                write(&path, &words).unwrap();
+                assert!(write_mark(&path, Some(Mark::Elite)).unwrap().1, "{what}");
+                let now = read_all(&path).unwrap();
+                assert_eq!((now.rating, &now.tags), (Some(5), &words), "{what}");
+                let bytes = fs::read(&path).unwrap();
+                assert_eq!(image::guess_format(&bytes).unwrap(), inside, "{what}");
+                assert_eq!(image::load_from_memory(&bytes).unwrap(), picture, "{what}");
+                assert_eq!(sidecar(&path).exists(), matches!(inside, Bmp | Gif));
             }
         }
     }

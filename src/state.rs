@@ -305,11 +305,26 @@ fn read_identity_library(
     }
     // (By each image's identity: comparing every record with every image
     // took seconds with tens of thousands of both.)
+    let mut moved = Vec::new();
     for (path, o) in &snapshot.paths {
         let id = o.identity.as_ref();
-        if id.is_some_and(|id| library.tracked_marks.get(id).is_some()) {
+        if let Some(record) = id.and_then(|id| library.tracked_marks.get(id)) {
             paths.insert(path.clone());
+            if &record.path != path {
+                moved.push(record.path.clone());
+            }
         }
+    }
+    // What the images found elsewhere were last known to say of their marks.
+    if !moved.is_empty() && exists("image_ratings")? {
+        let mut query = tx.prepare("SELECT rating FROM image_ratings WHERE path=?1")?;
+        for path in moved {
+            let key = serde_json::to_string(&path)?;
+            let rating: Option<i8> = query.query_row([key], |r| r.get(0)).optional()?;
+            let mark = rating.and_then(Mark::from_rating);
+            library.ratings.set(&path, mark);
+        }
+        library.ratings.clear_changes();
     }
     {
         let mut query = tx.prepare(&format!("{select} WHERE i.path=?1"))?;
@@ -787,7 +802,7 @@ struct Request {
     action: Action,
 }
 pub enum Notice {
-    Identified(Result<identity::Plan, String>, u64),
+    Identified(Result<Box<identity::Plan>, String>, u64),
     Saved(Result<(), String>, bool),
     /// Another NoirView window has the library: nothing was saved (`flush`:
     /// before closing), and `marks` or identities changed here wait for it.
@@ -921,7 +936,7 @@ impl StateWriter {
                     Action::Identify(snapshot, token) => {
                         let plan = result.and_then(|()| {
                             read_identity_library(connection.as_ref().unwrap(), &snapshot)
-                                .map(|lib| identity::plan(&lib, snapshot))
+                                .map(|lib| Box::new(identity::plan(&lib, snapshot)))
                                 .map_err(|e| format!("{e:#}"))
                         });
                         notify(Notice::Identified(plan, token));

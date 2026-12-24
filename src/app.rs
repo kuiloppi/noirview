@@ -2204,6 +2204,21 @@ fn arrow_mark(ui: &mut egui::Ui) -> egui::Response {
     p.line_segment([Pos2::new(r - 3., y + 3.), Pos2::new(r, y)], stroke);
     response
 }
+/// NoirView's own look: colours, and the room in and around buttons.
+fn set_app_style(ctx: &egui::Context) {
+    ctx.set_visuals(egui::Visuals::dark());
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8., 8.);
+    style.spacing.button_padding = Vec2::new(12., 8.);
+    style.visuals.panel_fill = Color32::from_rgb(12, 15, 20);
+    style.visuals.window_fill = Color32::from_rgb(23, 28, 35);
+    style.visuals.extreme_bg_color = Color32::from_rgb(14, 18, 24);
+    style.visuals.selection.bg_fill = Color32::from_rgb(36, 83, 66);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, GREEN);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(41, 83, 68);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 57, 68);
+    ctx.set_style(style);
+}
 /// Clickable text without a button's frame: no box on hover or when chosen,
 /// only the text's colour changes (chosen: green, hovered: bright).
 fn plain_text_link(ui: &mut egui::Ui, text: String, chosen: bool, enabled: bool) -> egui::Response {
@@ -3676,18 +3691,7 @@ pub struct Viewer {
 }
 impl Viewer {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(8., 8.);
-        style.spacing.button_padding = Vec2::new(12., 8.);
-        style.visuals.panel_fill = Color32::from_rgb(12, 15, 20);
-        style.visuals.window_fill = Color32::from_rgb(23, 28, 35);
-        style.visuals.extreme_bg_color = Color32::from_rgb(14, 18, 24);
-        style.visuals.selection.bg_fill = Color32::from_rgb(36, 83, 66);
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, GREEN);
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(41, 83, 68);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 57, 68);
-        cc.egui_ctx.set_style(style);
+        set_app_style(&cc.egui_ctx);
         let startup = Startup::new({
             let ctx = cc.egui_ctx.clone();
             move || ctx.request_repaint()
@@ -5439,9 +5443,10 @@ impl Viewer {
                             let changed = !plan.photos.is_empty() || !plan.marks.is_empty();
                             let replaced = plan.replaced;
                             let moved = plan.moves();
+                            let gone = plan.gone.clone();
                             match plan.apply(&mut self.lib) {
                                 Ok(count) => {
-                                    self.lib.ratings_follow(&moved);
+                                    self.lib.ratings_follow(&moved, &gone);
                                     // Renamed before its mark was written.
                                     let left: Vec<_> = (moved.into_iter())
                                         .filter(|(from, _)| self.marks_left.remove(from))
@@ -6237,10 +6242,12 @@ impl Viewer {
                         let r = if let TagChange::Mark(mark) = change {
                             if control.begin_mark(&p) {
                                 let found = std::cell::RefCell::default();
-                                let written = rewrite(&|| {
-                                    let (now, written) = metadata::write_mark(&p, mark)?;
-                                    found.replace(now);
-                                    Ok(written)
+                                let written = metadata::again(|| {
+                                    rewrite(&|| {
+                                        let (now, written) = metadata::write_mark(&p, mark)?;
+                                        found.replace(now);
+                                        Ok(written)
+                                    })
                                 });
                                 control.end_mark();
                                 written
@@ -6253,8 +6260,8 @@ impl Viewer {
                                 Err(None)
                             }
                         } else {
-                            (|| {
-                                let tags = match changed_keywords(&p, change, tags)? {
+                            let work = || {
+                                let tags = match changed_keywords(&p, change, tags.clone())? {
                                     Ok(tags) => tags,
                                     // Nothing to remove: the file is not touched.
                                     Err(tags) => {
@@ -6266,7 +6273,14 @@ impl Viewer {
                                 };
                                 rewrite(&|| metadata::write(&p, &tags).map(|()| true))?;
                                 Ok(tags.into())
-                            })()
+                            };
+                            // (The editor's list would undo what the other
+                            // program just did: that is for the user to see.)
+                            if change == TagChange::Replace {
+                                work()
+                            } else {
+                                metadata::again(work)
+                            }
                             .map_err(Some)
                         }
                         .map_err(|e: Option<anyhow::Error>| {
@@ -8039,6 +8053,32 @@ impl Viewer {
             self.tag_mode = true;
             self.panel = Panel::Tags;
         }
+    }
+    /// The grid's Restore selection: that of the trash or of the tags.
+    fn restore_selection(&mut self) {
+        let Some((trash, tags)) = self.last_selection.take() else {
+            return;
+        };
+        let n = trash.len() + tags.len();
+        if self.move_mode {
+            // One kind of choosing at a time.
+            self.toggle_move_mode();
+        }
+        self.delete_selection = trash
+            .iter()
+            .filter(|p| self.visible.position_of_path(p).is_some())
+            .cloned()
+            .collect();
+        self.tag_selection = tags
+            .iter()
+            .filter(|p| self.visible.position_of_path(p).is_some())
+            .cloned()
+            .collect();
+        if !self.tag_selection.is_empty() && !self.tag_mode {
+            self.tag_mode = true;
+            self.panel = Panel::Tags;
+        }
+        self.selection_feedback("restore", format!("Restored {n} selected images"));
     }
     fn leave_tag_mode(&mut self) {
         self.tag_mode = false;
@@ -11532,24 +11572,7 @@ impl Viewer {
                     false,
                     restorable,
                 ) {
-                    if let Some((trash, tags)) = self.last_selection.take() {
-                        let n = trash.len() + tags.len();
-                        self.delete_selection = trash
-                            .iter()
-                            .filter(|p| self.visible.position_of_path(p).is_some())
-                            .cloned()
-                            .collect();
-                        self.tag_selection = tags
-                            .iter()
-                            .filter(|p| self.visible.position_of_path(p).is_some())
-                            .cloned()
-                            .collect();
-                        if !self.tag_selection.is_empty() && !self.tag_mode {
-                            self.tag_mode = true;
-                            self.panel = Panel::Tags;
-                        }
-                        self.selection_feedback("restore", format!("Restored {n} selected images"));
-                    }
+                    self.restore_selection();
                 }
             }
             CloseGrid => {
@@ -11989,7 +12012,8 @@ impl Viewer {
         self.move_mode = !self.move_mode;
         if self.move_mode {
             self.grid_normal = false;
-            if self.tag_mode {
+            // (Also one that waits for normal mode to end.)
+            if self.tag_mode || std::mem::take(&mut self.tag_mode_paused) {
                 self.leave_tag_mode();
             }
         } else {
@@ -14365,67 +14389,74 @@ impl Viewer {
                             }
                         }
                     }
-                    for (i, name) in SETTINGS_PAGES.iter().enumerate() {
-                        // Nothing found: no page is chosen.
-                        let chosen = self.settings_tab == i && !none;
-                        let label = match counts.get(i) {
-                            Some(&n) if n > 0 => format!("{name}  ({n})"),
-                            _ => (*name).to_owned(),
-                        };
-                        let text = RichText::new(label).size(14.);
-                        let text = if chosen {
-                            text.color(GREEN).strong()
-                        } else if counts.get(i) == Some(&0) {
-                            text.color(MUTED.gamma_multiply(0.6))
-                        } else {
-                            text
-                        };
-                        // The chosen page: a smaller button after its name
-                        // folds or unfolds all its sections.
-                        let fold = chosen
-                            && counts.is_empty()
-                            && self.settings_sections.len() > 1
-                            && self
-                                .settings_sections
-                                .first()
-                                .is_some_and(|(k, _)| k.starts_with(&format!("{i}/")));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.;
-                            let r = ui.add_sized(
-                                [if fold { 132. } else { 160. }, 26.],
-                                egui::Button::new(text).selected(chosen).frame(chosen),
-                            );
-                            if self.hover.watch(r, false).clicked() {
-                                self.settings_tab = i;
-                            }
-                            if fold {
-                                let any_open = self.settings_sections.iter().any(|(_, o)| *o);
-                                let r = ui
-                                    .add_sized(
-                                        [26., 22.],
-                                        egui::Button::new(
-                                            RichText::new(if any_open { "−" } else { "+" })
-                                                .size(13.),
-                                        ),
-                                    )
-                                    .on_hover_text(if any_open {
-                                        "Fold all sections of this page"
-                                    } else {
-                                        "Unfold all sections of this page"
-                                    });
-                                if self.hover.watch(r, false).clicked() {
-                                    let folded = &mut self.lib.settings.settings_folded;
-                                    for (key, _) in &self.settings_sections {
-                                        if any_open {
-                                            folded.insert(key.clone());
-                                        } else {
-                                            folded.remove(key);
+                    // Scrolls in a low window: a taller column would push the
+                    // buttons below out of it.
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_pages")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (i, name) in SETTINGS_PAGES.iter().enumerate() {
+                                // Nothing found: no page is chosen.
+                                let chosen = self.settings_tab == i && !none;
+                                let label = match counts.get(i) {
+                                    Some(&n) if n > 0 => format!("{name}  ({n})"),
+                                    _ => (*name).to_owned(),
+                                };
+                                let text = RichText::new(label).size(14.);
+                                let text = if chosen {
+                                    text.color(GREEN).strong()
+                                } else if counts.get(i) == Some(&0) {
+                                    text.color(MUTED.gamma_multiply(0.6))
+                                } else {
+                                    text
+                                };
+                                // The chosen page: a smaller button after its name
+                                // folds or unfolds all its sections.
+                                let fold = chosen
+                                    && counts.is_empty()
+                                    && self.settings_sections.len() > 1
+                                    && self
+                                        .settings_sections
+                                        .first()
+                                        .is_some_and(|(k, _)| k.starts_with(&format!("{i}/")));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.;
+                                    let r = ui.add_sized(
+                                        [if fold { 132. } else { 160. }, 26.],
+                                        egui::Button::new(text).selected(chosen).frame(chosen),
+                                    );
+                                    if self.hover.watch(r, false).clicked() {
+                                        self.settings_tab = i;
+                                    }
+                                    if fold {
+                                        let any_open = self.settings_sections.iter().any(|(_, o)| *o);
+                                        let r = ui
+                                            .add_sized(
+                                                [26., 22.],
+                                                egui::Button::new(
+                                                    RichText::new(if any_open { "−" } else { "+" })
+                                                        .size(13.),
+                                                ),
+                                            )
+                                            .on_hover_text(if any_open {
+                                                "Fold all sections of this page"
+                                            } else {
+                                                "Unfold all sections of this page"
+                                            });
+                                        if self.hover.watch(r, false).clicked() {
+                                            let folded = &mut self.lib.settings.settings_folded;
+                                            for (key, _) in &self.settings_sections {
+                                                if any_open {
+                                                    folded.insert(key.clone());
+                                                } else {
+                                                    folded.remove(key);
+                                                }
+                                            }
                                         }
                                     }
-                                }
+                                });
                             }
                         });
-                    }
                 },
             );
             // A line between the pages and the page, as tall as they are (a
@@ -18118,7 +18149,8 @@ if self.hover.button(ui,"Rename",false,!self.busy && !self.view_pending,false){c
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Restore(path)=>{ui.heading("Restore this backup?");
 ui.label(path_label(ui,"",&path,true,&self.lib.settings.path_tail_other,None));
-ui.label("Current settings and library will be replaced after a safety copy is saved. Image files are unchanged.");
+ui.label("Current settings and library will be replaced after a safety copy is saved.");
+ui.label("Favorite and Elite go back to what they were in the backup: marks made after it are taken off. When they are kept in the images too, they change there as well. Nothing else in the image files changes.");
 ui.horizontal(|ui|{if self.hover.button(ui,"Restore",false,!self.busy && !self.backup_busy,true){self.restore_backup(path);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Recover(folders,found)=>{ui.heading("Recover interrupted moves?");
@@ -18930,7 +18962,12 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     let tail = self.lib.settings.path_tail_other;
                     ui.label(path_label(ui, "", &p, true, &tail, None));
                     if let Ok(m) = std::fs::metadata(&p) {
-                        ui.label(format!("Size: {:.2} MiB", m.len() as f64 / 1048576.));
+                        // (0.00 MiB says nothing of a small file.)
+                        ui.label(if m.len() < 1 << 20 {
+                            format!("Size: {}", byte_size(m.len()))
+                        } else {
+                            format!("Size: {:.2} MiB", m.len() as f64 / 1048576.)
+                        });
                         if let Ok(modified) = m.modified() {
                             let date: chrono::DateTime<chrono::Local> = modified.into();
                             ui.label(format!("Modified: {}", date.format("%Y-%m-%d %H:%M:%S")));
@@ -21026,6 +21063,36 @@ mod tests {
         assert_eq!(tags, HashSet::from([a.clone()]));
         v.toggle_grid_normal();
         assert!(!v.tag_mode);
+    }
+    #[test]
+    fn one_kind_of_choosing_is_on_at_a_time() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (a, b) = (PathBuf::from("a.jpg"), PathBuf::from("b.jpg"));
+        v.visible = vec![a.clone(), b.clone()].into();
+        v.grid = true;
+        // Tag mode waits for normal mode to end; Move is held meanwhile.
+        v.toggle_grid_tags();
+        v.tag_selection.insert(a.clone());
+        v.toggle_grid_normal();
+        v.toggle_move_mode();
+        assert!(v.move_mode && !v.grid_normal && v.tag_selection.is_empty());
+        v.toggle_grid_normal();
+        v.toggle_grid_normal();
+        assert!(v.move_mode && !v.tag_mode);
+        // Those chosen for tags are brought back in Move selected mode.
+        v.move_selection.insert(b.clone());
+        v.restore_selection();
+        assert!(v.tag_mode && !v.move_mode && v.panel == Panel::Tags);
+        assert!(v.move_selection.is_empty());
+        assert_eq!(v.tag_selection, HashSet::from([a.clone()]));
+        // Those chosen to be deleted.
+        v.toggle_grid_tags();
+        v.last_selection = Some(([b.clone()].into_iter().collect(), Default::default()));
+        v.toggle_move_mode();
+        v.restore_selection();
+        assert!(!v.move_mode && !v.tag_mode);
+        assert_eq!(v.delete_selection, HashSet::from([b]));
     }
     #[test]
     fn preview_closes_from_enabled_strips_or_a_left_click() {
@@ -25747,6 +25814,41 @@ mod tests {
         run(&mut v, egui::Event::PointerMoved(Pos2::new(640., 500.)));
         run(&mut v, bottom());
         assert!(!v.bar);
+    }
+    #[test]
+    fn the_buttons_of_settings_are_in_view_in_the_smallest_window() {
+        fn find(shape: &egui::Shape, words: &str, found: &mut Option<Rect>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| find(s, words, found)),
+                egui::Shape::Text(text) if text.galley.text() == words => {
+                    *found = Some(text.visual_bounding_rect());
+                }
+                _ => {}
+            }
+        }
+        // The smallest size the window can have (main.rs).
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 540.));
+        for (page, name) in SETTINGS_PAGES.iter().enumerate() {
+            let ctx = egui::Context::default();
+            set_app_style(&ctx);
+            let mut v = viewer(&ctx);
+            v.settings = true;
+            v.settings_tab = page;
+            let mut done = None;
+            for _ in 0..6 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| v.settings_window(ctx));
+                done = None;
+                for shape in &output.shapes {
+                    find(&shape.shape, "Done", &mut done);
+                }
+            }
+            let done = done.unwrap();
+            assert!(screen.contains_rect(done), "{name}: Done at {done:?}");
+        }
     }
     #[test]
     fn settings_cancel_goes_back_to_the_settings_when_the_window_opened() {

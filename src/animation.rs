@@ -30,7 +30,7 @@ pub enum Kind {
     WebP,
 }
 
-/// The animation format by the file's extension (`None`: no animation).
+/// The animation format by the file's extension (`None`: not looked for one).
 pub fn kind(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?;
     [("gif", Kind::Gif), ("png", Kind::Png), ("webp", Kind::WebP)]
@@ -81,7 +81,17 @@ pub fn decode_frames(
         Err(error) if kind == Kind::Gif => return Err(error.into()),
         Err(_) => return Ok(Decoded::default()),
     };
-    let reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::new(file);
+    // The content decides: a WebP from the web may be named `.gif`.
+    use std::io::BufRead;
+    let kind = match image::guess_format(reader.fill_buf().unwrap_or_default()) {
+        Ok(image::ImageFormat::Gif) => Kind::Gif,
+        Ok(image::ImageFormat::Png) => Kind::Png,
+        Ok(image::ImageFormat::WebP) => Kind::WebP,
+        Ok(_) => return Ok(Decoded::default()),
+        // Damaged: as the format it should be says.
+        Err(_) => kind,
+    };
     match kind {
         Kind::Gif => {
             let mut decoder = image::codecs::gif::GifDecoder::new(reader)?;
@@ -544,6 +554,12 @@ mod tests {
                 plays: Some(3)
             }
         );
+        // Named as another format: played all the same.
+        for (from, name) in [(&webp, "webp.gif"), (&gif, "gif.png"), (&apng, "png.webp")] {
+            let path = dir.path().join(name);
+            std::fs::copy(from, &path).unwrap();
+            assert_eq!(decode_all(&path), decode_all(from), "{name}");
+        }
         // Still images, or none at all: nothing to play, no error.
         let still = RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 255]));
         for name in ["still.png", "still.webp"] {
@@ -551,7 +567,8 @@ mod tests {
             still.save(&path).unwrap();
             assert_eq!(decode_all(&path), (Decoded::default(), vec![]));
         }
-        for name in ["none.png", "none.webp", "a.jpg"] {
+        std::fs::copy(dir.path().join("still.png"), dir.path().join("still.gif")).unwrap();
+        for name in ["none.png", "none.webp", "a.jpg", "still.gif"] {
             assert_eq!(decode_all(&dir.path().join(name)).0, Decoded::default());
         }
         assert!(decode_frames(

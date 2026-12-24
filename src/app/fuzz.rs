@@ -56,6 +56,11 @@ struct World {
     /// The notices shown.
     said: std::collections::BTreeMap<String, usize>,
     told: Option<Instant>,
+    /// Saving marks was cancelled: they are in the library only.
+    cancelled: bool,
+    cancels: u64,
+    /// What is open, as last told.
+    open: String,
     settings: bool,
 }
 fn colour(id: u32) -> image::Rgb<u8> {
@@ -146,6 +151,9 @@ impl World {
             seen: Default::default(),
             said: Default::default(),
             told: None,
+            cancelled: false,
+            cancels: 0,
+            open: String::new(),
             close: false,
             damage: false,
             settings,
@@ -225,7 +233,10 @@ impl World {
             std::thread::sleep(Duration::from_millis(3));
         }
         eframe::App::on_exit(&mut self.v, None);
-        let before = serde_json::to_value(&self.v.lib.settings).unwrap();
+        // Closed with the Move grid open: the grid's usual settings back.
+        let mut before = self.v.lib.settings.clone();
+        before.leave_move_grid_settings();
+        let before = serde_json::to_value(&before).unwrap();
         let folder = self.v.folder.clone();
         if self.damage {
             self.damage_own_files();
@@ -292,14 +303,33 @@ impl World {
     }
     fn make(&mut self, folder: &str) {
         let id = self.made.len() as u32 + 1;
-        let ext = ["png", "webp", "bmp", "png"][id as usize % 4];
+        let ext = ["png", "webp", "bmp", "jpg", "jpeg"][id as usize % 5];
         let path = self.dir.path().join(folder).join(format!("i{id:04}.{ext}"));
         let side = 40 + id % 30;
         // Written whole, as a copy ends.
         let part = self.dir.path().join(format!("part.{ext}"));
-        image::RgbImage::from_pixel(side, 33, colour(id))
-            .save(&part)
-            .unwrap();
+        let image = image::RgbImage::from_pixel(side, 33, colour(id));
+        if id.is_multiple_of(11) {
+            // Named as another format than it is.
+            let inside = if ext == "png" {
+                image::ImageFormat::WebP
+            } else {
+                image::ImageFormat::Png
+            };
+            image.save_with_format(&part, inside).unwrap();
+        } else if ext.starts_with('j') {
+            let file = std::fs::File::create(&part).unwrap();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(file, 100)
+                .encode_image(&image)
+                .unwrap();
+        } else {
+            image.save(&part).unwrap();
+        }
+        if id.is_multiple_of(7) {
+            // From a program that keeps keywords beside the image.
+            let words = BTreeSet::from([format!("beside{}", id % 3)]);
+            std::fs::write(metadata::sidecar(&path), metadata::packet(&words)).unwrap();
+        }
         std::fs::rename(&part, &path).unwrap();
         self.made.insert(id, true);
     }
@@ -315,10 +345,24 @@ impl World {
             let window = raw.viewports.entry(raw.viewport_id).or_default();
             window.events.push(egui::ViewportEvent::Close);
         }
+        if self.v.slideshow {
+            *self.said.entry("(slideshow frame)".into()).or_default() += 1;
+            if self.rng.gen_ratio(1, 3) {
+                // The next slide is due.
+                self.v.last_slide -= Duration::from_secs(200);
+            }
+        }
+        let shown = (self.v.slideshow, self.v.current.clone());
         eframe::App::raw_input_hook(&mut self.v, &self.ctx, &mut raw);
         let (v, frame) = (&mut self.v, &mut self.frame);
         let out = self.ctx.run(raw, |ctx| eframe::App::update(v, ctx, frame));
+        if shown.0 && self.v.slideshow && shown.1 != self.v.current {
+            *self.said.entry("(slide changed)".into()).or_default() += 1;
+        }
         self.trace();
+        let cancels = self.v.tag_control.cancel.load(Ordering::SeqCst);
+        self.cancelled |= cancels > 0 && cancels != self.cancels;
+        self.cancels = cancels;
         self.texts.clear();
         for s in &out.shapes {
             collect(&s.shape, s.clip_rect, &mut self.texts);
@@ -332,6 +376,9 @@ impl World {
             let root = self.dir.path().display().to_string();
             let text = text.replace(&root, "");
             let kind = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+            // A mark from a backup went after its renamed image: in the
+            // library only, until "Save the marks made so far".
+            self.cancelled |= text.starts_with("Preserved marks for");
             *self.said.entry(kind).or_default() += 1;
         }
         if let Some(Dialog::Error(e)) = &self.v.dialog {
@@ -352,6 +399,21 @@ impl World {
                 self.log
                     .push_back(format!("    {}", part.replace(&root, "")));
             }
+        }
+        let v = &self.v;
+        let open = format!(
+            "{:?} subfolders {} watched {:?} images {} loading {} opening {:?}",
+            v.folder,
+            v.folder_deep,
+            v.library,
+            v.files.len(),
+            v.loading,
+            v.pending_open
+        );
+        if open != self.open {
+            self.log
+                .push_back(format!("    list {}", open.replace(&root, "")));
+            self.open = open;
         }
         let lib = &self.v.lib;
         let paths: BTreeSet<_> = (lib.photos.keys().cloned())
@@ -416,7 +478,7 @@ impl World {
                 if deep {
                     found.extend(self.images(&path, deep));
                 }
-            } else if [".png", ".webp", ".bmp"]
+            } else if [".png", ".webp", ".bmp", ".jpg", ".jpeg"]
                 .iter()
                 .any(|e| path.to_string_lossy().contains(e))
                 && !path.to_string_lossy().contains(".xmp")
@@ -614,6 +676,11 @@ impl World {
                 self.run(vec![]);
                 return;
             }
+            58 if self.v.tag_saving.is_some() && self.rng.gen_ratio(1, 3) => {
+                self.note("saving cancelled".into());
+                self.v.cancel_tag_saving();
+                return;
+            }
             58 => {
                 let pause = !self.v.tag_control.paused.load(Ordering::SeqCst);
                 self.note(format!("saving paused: {pause}"));
@@ -736,6 +803,7 @@ impl World {
                     Key::Escape,
                     Key::Escape,
                     Key::F11,
+                    Key::Space,
                 ];
                 let key = *keys.choose(&mut self.rng).unwrap();
                 self.note(format!("key {key:?}"));
@@ -763,11 +831,12 @@ impl World {
                 if let Some(path) = self.some_image() {
                     if let Some(id) = self.id(&path) {
                         self.note(format!("deleted from outside {}", path.display()));
-                        std::fs::remove_file(&path).unwrap();
-                        let _ = std::fs::remove_file(metadata::sidecar(&path));
-                        self.made.insert(id, false);
-                        if self.v.move_control.is_some() {
-                            self.either.insert(id);
+                        if std::fs::remove_file(&path).is_ok() {
+                            let _ = std::fs::remove_file(metadata::sidecar(&path));
+                            self.made.insert(id, false);
+                            if self.v.move_control.is_some() {
+                                self.either.insert(id);
+                            }
                         }
                     }
                 }
@@ -780,10 +849,10 @@ impl World {
                     ));
                     self.note(format!("renamed from outside {}", path.display()));
                     let (a, b) = (metadata::sidecar(&path), metadata::sidecar(&to));
-                    if a.exists() {
-                        std::fs::rename(a, b).unwrap();
+                    // (A move under way can have taken it meanwhile.)
+                    if std::fs::rename(&path, &to).is_ok() {
+                        let _ = std::fs::rename(a, b);
                     }
-                    std::fs::rename(&path, &to).unwrap();
                 }
             }
             91 => {
@@ -824,7 +893,9 @@ impl World {
         let data = std::fs::read(path).ok()?;
         let pixel = image::load_from_memory(&data).ok()?.to_rgb8();
         let pixel = pixel.get_pixel(0, 0);
-        self.made.keys().find(|id| colour(**id) == *pixel).copied()
+        // (A JPEG's colours are nearly the ones saved.)
+        let same = |id: &&u32| (0..3).all(|i| colour(**id)[i].abs_diff(pixel[i]) <= 2);
+        self.made.keys().find(same).copied()
     }
     /// Lets everything under way end, then compares with the disk.
     fn check(&mut self) -> Result<(), String> {
@@ -862,6 +933,12 @@ impl World {
                 if stopped == 100 {
                     self.v.relist();
                 }
+            }
+            if quiet >= 20 && std::mem::take(&mut self.cancelled) {
+                // As "Save the marks made so far" does.
+                let paths = self.v.lib.marks_not_in_images();
+                self.v.save_marks(&paths);
+                quiet = 0;
             }
             if quiet >= 20 {
                 match self.compare() {
@@ -919,6 +996,19 @@ impl World {
             }
             if meta.elite && !meta.favorite {
                 return Err(format!("{path:?} is Elite but no Favorite"));
+            }
+        }
+        // An image is marked at its own place only, not where it once was:
+        // that mark would come back later.
+        let mut at = std::collections::BTreeMap::<&String, &PathBuf>::new();
+        for (path, meta) in v.lib.photos.iter() {
+            let Some(id) = meta.identity.as_ref().filter(|_| meta.favorite) else {
+                continue;
+            };
+            if let Some(other) = at.insert(id, path) {
+                if there.contains(path) || there.contains(other) {
+                    return Err(format!("{path:?} is marked at {other:?} too"));
+                }
             }
         }
         // The images shown: those the filter lets through, in the list's
