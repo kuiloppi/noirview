@@ -6164,7 +6164,10 @@ impl Viewer {
     /// Deleting, moving or editing an image whose keywords are still being
     /// saved waits for that save. True (and said) when it must wait.
     fn keywords_pending<'a>(&mut self, mut paths: impl Iterator<Item = &'a Path>) -> bool {
-        if !self.tag_pending.is_empty() && paths.any(|p| self.tag_pending.contains_key(p)) {
+        // (The move history has the paths as the move made them: `\\?\` on
+        // Windows. The list's are plain.)
+        let pending = |p: &Path| (self.tag_pending).contains_key(&crate::model::plain_path(p));
+        if !self.tag_pending.is_empty() && paths.any(pending) {
             self.notify("Wait until the keywords of these images are saved");
             return true;
         }
@@ -6435,7 +6438,7 @@ impl Viewer {
     /// `paths` are about to be moved or deleted: marks not in them yet wait.
     fn hold_marks<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
         // All of them: one marked while it moves waits as well.
-        let paths: Vec<PathBuf> = paths.map(Path::to_path_buf).collect();
+        let paths: Vec<PathBuf> = paths.map(crate::model::plain_path).collect();
         self.marks_held = paths
             .iter()
             .filter(|p| self.mark_pending.contains_key(*p))
@@ -24483,6 +24486,24 @@ mod tests {
         assert_eq!((v.lib.mark(&to), v.lib.ratings.get(&to)), (elite, elite));
         assert_eq!(v.lib.photos.get(&to).unwrap().tags, words);
         assert_eq!((v.lib.mark(&from), v.lib.ratings.get(&from)), (None, None));
+    }
+    /// The move history has a moved image's path as the move made it: a save
+    /// under way to that image is still found by it.
+    #[test]
+    fn a_move_undone_waits_for_the_saves_to_its_images() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let listed = PathBuf::from(r"C:\photos\moved\001.jpg");
+        let kept = PathBuf::from(r"\\?\C:\photos\moved\001.jpg");
+        let other = PathBuf::from(r"\\?\C:\photos\moved\002.jpg");
+        v.tag_pending.insert(listed.clone(), 1);
+        assert!(!v.keywords_pending(std::iter::once(other.as_path())));
+        assert!(v.keywords_pending(std::iter::once(kept.as_path())));
+        // A mark waits until the image has moved.
+        v.mark_pending.insert(listed.clone(), 1);
+        v.hold_marks(std::iter::once(kept.as_path()));
+        assert!(v.tag_control.holds_mark(&listed));
+        assert!(v.marks_held.contains(&listed));
     }
     #[test]
     fn marks_follow_a_move_to_the_path_the_folder_lists() {

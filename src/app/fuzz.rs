@@ -95,6 +95,20 @@ fn odd_name(id: u32, ext: &str) -> String {
         _ => format!("{i}.{ext}"),
     }
 }
+/// As other programs do: Windows refuses a file that is being read, for a
+/// moment.
+fn patiently<T>(mut work: impl FnMut() -> std::io::Result<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match work() {
+            Ok(done) => return done,
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
 fn colour(id: u32) -> image::Rgb<u8> {
     let [_, r, g, b] = (id * 2654435 % (1 << 24)).to_be_bytes();
     image::Rgb([r, g, b])
@@ -422,7 +436,7 @@ impl World {
             let data = std::fs::read(&part).unwrap();
             std::fs::remove_file(&part).unwrap();
             let (first, rest) = data.split_at(self.rng.gen_range(0..data.len()));
-            let mut file = std::fs::File::create(path).unwrap();
+            let mut file = patiently(|| std::fs::File::create(path));
             file.write_all(first).unwrap();
             for _ in 0..self.rng.gen_range(0..40) {
                 self.run(vec![]);
@@ -430,7 +444,7 @@ impl World {
             }
             file.write_all(rest).unwrap();
         } else {
-            std::fs::rename(&part, path).unwrap();
+            patiently(|| std::fs::rename(&part, path));
         }
         self.made.insert(id, true);
     }
@@ -1039,9 +1053,11 @@ impl World {
     }
     /// Lets everything under way end, then compares with the disk.
     fn check(&mut self) -> Result<(), String> {
-        let end = Instant::now() + Duration::from_secs(25);
+        let began = Instant::now();
+        let end = began + Duration::from_secs(25);
         // A notice of a change can take its time: tried until it holds.
         let mut last = String::new();
+        let mut looked = 0;
         let (mut quiet, mut stopped) = (0, 0);
         while Instant::now() < end {
             self.v.dialog = None;
@@ -1091,9 +1107,13 @@ impl World {
                 }
             }
             if quiet >= 20 {
+                looked += 1;
                 match self.compare() {
                     Ok(()) => return Ok(()),
-                    Err(e) => last = e,
+                    Err(e) => {
+                        let at = began.elapsed().as_secs_f32();
+                        last = format!("{e} (look {looked}, after {at:.1} s)");
+                    }
                 }
                 quiet = 0;
                 std::thread::sleep(Duration::from_millis(100));
@@ -1135,8 +1155,15 @@ impl World {
                 let key = v.images.key(path.clone(), v.grid);
                 let kept = (v.grid_ghosts.as_ref())
                     .map(|g| (g.page.len(), g.deleted.len(), g.waiting, g.start));
+                // Whatever is drawn there, the test's own look at it aside.
+                let drawn: Vec<_> = (self.pictures.iter())
+                    .filter(|(r, _)| r.intersects(place))
+                    .map(|(r, texture)| (*r, *texture, self.pixels.get(texture)))
+                    .collect();
+                let near = |(at, _): &&(Pos2, String)| place.contains(*at);
+                let texts: Vec<_> = (self.texts.iter()).filter(near).map(|t| &t.1).collect();
                 return Err(format!(
-                    "{path:?} is image {id} {wanted:?}, on screen {there:?} (grid {}, {}, failed {:?}, listed at {:?}, page kept {kept:?})",
+                    "{path:?} is image {id} {wanted:?}, on screen {there:?} (grid {}, {}, failed {:?}, listed at {:?}, page kept {kept:?}, tile {place:?}, drawn {drawn:?}, texts {texts:?})",
                     v.grid,
                     v.images.describe(&key),
                     v.images.failure(&key),
@@ -1444,7 +1471,7 @@ fn marks_changed_elsewhere_after_a_rename_hold() {
             let to =
                 path.with_file_name(format!("r{}", path.file_name().unwrap().to_string_lossy()));
             let (a, b) = (metadata::sidecar(path), metadata::sidecar(&to));
-            std::fs::rename(path, &to).unwrap();
+            patiently(|| std::fs::rename(path, &to));
             let _ = std::fs::rename(a, b);
             let mark = [None, Some(Mark::Favorite)][w.rng.gen_range(0..2)];
             w.note(format!("renamed {} and marked {mark:?}", to.display()));

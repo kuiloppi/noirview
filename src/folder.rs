@@ -322,6 +322,12 @@ impl Drop for FolderLoader {
 /// one by one).
 #[cfg(test)]
 pub(crate) static TREE_SCANS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    /// The test on this thread records the changes itself: the system's own
+    /// notices, whenever they come, are left out.
+    static TOLD_BY_HAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// How often an idle folder pass checks that the folder still exists.
 const FOLDER_CHECK: Duration = Duration::from_secs(2);
 /// A file changed this recently may still be being written (an image being
@@ -539,7 +545,15 @@ fn run_roots<F: Into<metadata::Found>>(
     };
     let library = roots.len() > 1;
     let notifications = changes.clone();
-    let watcher = notify::recommended_watcher(move |event| notifications.record(event));
+    #[cfg(test)]
+    let told_by_hand = TOLD_BY_HAND.get();
+    let watcher = notify::recommended_watcher(move |event| {
+        #[cfg(test)]
+        if told_by_hand {
+            return;
+        }
+        notifications.record(event)
+    });
     let _watcher = match watcher {
         Ok(mut w) => {
             let mut failed = None;
@@ -2603,6 +2617,7 @@ mod tests {
                 let (tx, images, db, revisions, changes, active) =
                     (&tx, &images, &db, &revisions, changes.clone(), &active);
                 scope.spawn(move || {
+                    TOLD_BY_HAND.set(true);
                     run(
                         images.clone(),
                         true,
