@@ -39,6 +39,8 @@ pub enum Conflict {
 pub struct MoveReport {
     pub moved: Vec<(PathBuf, PathBuf)>,
     pub skipped: usize,
+    /// Images gone from their folder before their turn.
+    pub missing: usize,
     pub error: Option<String>,
     pub conflict: Vec<MoveItem>,
     /// Images left where they were by Stop.
@@ -292,7 +294,9 @@ pub fn move_batch_with(
                 })?,
             )?;
         }
-        for idx in 0..items.len() {
+        let count = items.len();
+        let mut idx = 0;
+        while idx < items.len() {
             // Between two images: each is moved whole or not at all.
             while control.paused.load(Ordering::SeqCst) && !control.stop.load(Ordering::SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(40));
@@ -301,7 +305,16 @@ pub fn move_batch_with(
                 report.stopped = items.len() - idx;
                 break;
             }
-            control.done.store(base + idx, Ordering::SeqCst);
+            let done = base + idx + report.missing;
+            control.done.store(done, Ordering::SeqCst);
+            // Deleted or renamed elsewhere meanwhile: the others still go.
+            if fs::symlink_metadata(&items[idx].source)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                report.missing += 1;
+                items.remove(idx);
+                continue;
+            }
             if items[idx].target.exists() || crate::metadata::sidecar(&items[idx].target).exists() {
                 match policy {
                     Conflict::Skip => {
@@ -316,6 +329,7 @@ pub fn move_batch_with(
                                 })?,
                             )?;
                         }
+                        idx += 1;
                         continue;
                     }
                     Conflict::Rename => {
@@ -354,7 +368,10 @@ pub fn move_batch_with(
                 {
                     report.conflict = items[idx..].to_vec();
                 }
-                return Err(e);
+                return Err(e.context(format!(
+                    "The image could not be moved: {}",
+                    i.source.display()
+                )));
             }
             let source_side = crate::metadata::sidecar(&i.source);
             let target_side = crate::metadata::sidecar(&i.target);
@@ -409,12 +426,13 @@ pub fn move_batch_with(
                     })?,
                 )?;
             }
+            idx += 1;
         }
         if verify {
             fs::remove_file(journal)?;
         }
         if report.stopped == 0 {
-            control.done.store(base + items.len(), Ordering::SeqCst);
+            control.done.store(base + count, Ordering::SeqCst);
         }
         Ok(())
     })();
@@ -493,6 +511,9 @@ pub fn journals(folder: &Path) -> Result<Vec<PathBuf>> {
 fn recover_journal(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
     let journal: Journal = serde_json::from_slice(&fs::read(path)?)?;
     ensure!(journal.version == 1, "Unknown move journal version");
+    // In neither place any more: nothing to recover, and no reason to hold
+    // back the others or to ask again at every start.
+    let mut gone = vec![];
     for i in &journal.items {
         if i.done {
             // Moved before the interruption (one left out by Skip still has
@@ -505,11 +526,17 @@ fn recover_journal(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<(
         let source_side = crate::metadata::sidecar(&i.source);
         let target_side = crate::metadata::sidecar(&i.target);
         if !i.source.exists() {
-            ensure!(
-                i.target.exists(),
-                "Both source and target missing: {}",
-                i.source.display()
-            );
+            if !i.target.exists() {
+                // Its folder out of reach (a drive taken out): kept, to be
+                // tried again.
+                ensure!(
+                    i.source.parent().is_some_and(Path::is_dir),
+                    "The folder is not available: {}",
+                    i.source.display()
+                );
+                gone.push(i.source.display().to_string());
+                continue;
+            }
             if source_side.exists() {
                 if target_side.exists() {
                     ensure!(
@@ -550,6 +577,11 @@ fn recover_journal(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<(
         }
     }
     fs::remove_file(path)?;
+    ensure!(
+        gone.is_empty(),
+        "No longer in their folder nor at the destination:\n{}",
+        gone.join("\n")
+    );
     Ok(())
 }
 pub fn recycle(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
@@ -563,6 +595,10 @@ pub fn recycle(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
         }
         match trash::delete_all(&batch) {
             Ok(_) => done.push(p.clone()),
+            Err(_) if !p.exists() => errors.push(format!(
+                "The image is no longer in its folder: {}",
+                p.display()
+            )),
             Err(e) => errors.push(format!("{}: {e}", p.display())),
         }
     }
@@ -774,6 +810,50 @@ fn same_path(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_image_gone_before_its_turn_does_not_stop_the_move() {
+        for verify in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let (from, to) = (d.path().join("from"), d.path().join("to"));
+            fs::create_dir_all(&from).unwrap();
+            fs::create_dir_all(&to).unwrap();
+            let files: Vec<_> = (0..4).map(|n| from.join(format!("i{n}.jpg"))).collect();
+            for f in &files {
+                fs::write(f, f.display().to_string()).unwrap();
+            }
+            let items = plan(&files, &to).unwrap();
+            fs::remove_file(&files[1]).unwrap();
+            let report = move_batch(items, verify, Conflict::Cancel);
+            assert_eq!(report.error, None);
+            assert_eq!((report.moved.len(), report.missing), (3, 1));
+            assert!(!files[0].exists() && !files[2].exists() && !files[3].exists());
+            assert_eq!(fs::read_dir(&to).unwrap().count(), 3, "no journal left");
+        }
+    }
+    #[test]
+    fn an_interrupted_move_is_recovered_without_an_image_that_is_gone() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, to) = (d.path().join("from"), d.path().join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        let files: Vec<_> = (0..3).map(|n| from.join(format!("i{n}.jpg"))).collect();
+        for f in &files {
+            fs::write(f, f.display().to_string()).unwrap();
+        }
+        let items = plan(&files, &to).unwrap();
+        fs::remove_file(&files[0]).unwrap();
+        let journal = to.join(".noirview-move-1.json");
+        fs::write(
+            &journal,
+            serde_json::to_vec(&Journal { version: 1, items }).unwrap(),
+        )
+        .unwrap();
+        let (moved, errors) = recover(&to);
+        assert_eq!((moved.len(), errors.len()), (2, 1), "{errors:?}");
+        assert!(errors[0].contains("i0.jpg"));
+        assert!(!files[1].exists() && !files[2].exists());
+        assert!(!journal.exists(), "asked once, not at every start");
+    }
     /// Uses the real Recycle Bin / trash: run by hand
     /// (`cargo test -- --ignored a_recycled_image_comes_back`).
     #[test]
@@ -1120,7 +1200,15 @@ mod tests {
             ],
         );
         // An earlier one that cannot be recovered does not hold it back.
-        write(".noirview-move-1.json", vec![item("missing", false)]);
+        // (its folder is out of reach: kept for another try).
+        write(
+            ".noirview-move-1.json",
+            vec![MoveItem {
+                source: p("unplugged/from.bmp"),
+                target: p("to.bmp"),
+                done: false,
+            }],
+        );
         let (moved, errors) = recover(d.path());
         assert_eq!(
             moved,

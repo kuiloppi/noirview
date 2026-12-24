@@ -123,6 +123,18 @@ impl Library {
         self.set_mark(path, read);
         true
     }
+    /// Images found at another place carry the marks they had: `from`, `to`.
+    pub fn ratings_follow(&mut self, moved: &[(PathBuf, PathBuf)]) {
+        let known: Vec<_> = (moved.iter())
+            .filter_map(|(from, to)| Some((from, to, self.ratings.get(from)?)))
+            .collect();
+        for (from, ..) in &known {
+            self.ratings.set(from, None);
+        }
+        for (_, to, mark) in known {
+            self.ratings.set(to, Some(mark));
+        }
+    }
     pub fn marks_not_in_images(&self) -> Vec<PathBuf> {
         not_in_images(&self.photos, &self.ratings)
     }

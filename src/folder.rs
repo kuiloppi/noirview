@@ -91,6 +91,9 @@ struct RevisionState {
     paths: HashMap<PathBuf, u64>,
     generation: u64,
     serial: u64,
+    /// Images taken off the open list by a move or a delete, before the
+    /// folder was seen to change.
+    dropped: HashSet<PathBuf>,
 }
 #[derive(Clone, Default)]
 struct Revisions(Arc<Mutex<RevisionState>>);
@@ -114,6 +117,10 @@ impl Revisions {
         state.generation += 1;
         state.serial += 1;
         state.paths.retain(|_, v| !v.is_multiple_of(2));
+    }
+    /// Whether the open list had `path` taken off (asked once).
+    fn was_dropped(&self, path: &Path) -> bool {
+        self.0.lock().unwrap().dropped.remove(path)
     }
     fn accepts(&self, item: &Keywords) -> bool {
         let now = self.snapshot(&item.path);
@@ -269,6 +276,12 @@ impl FolderLoader {
         if let Some(changes) = &self.changes {
             changes.internal(path.to_path_buf());
         }
+    }
+    /// `paths` left the open list ahead of the folder's own notice: one
+    /// that is back by then (a move undone at once) is listed again.
+    pub fn dropped(&self, paths: &[PathBuf]) {
+        let mut state = self.revisions.0.lock().unwrap();
+        state.dropped.extend(paths.iter().cloned());
     }
     pub fn accepts(&self, item: &Keywords) -> bool {
         self.revisions.accepts(item)
@@ -766,12 +779,15 @@ fn run_roots<F: Into<metadata::Found>>(
             if !incoming.rescan && !incoming.members.is_empty() {
                 let mut removed = HashSet::new();
                 let mut new = Vec::new();
+                let mut returned = false;
                 for path in &incoming.members {
                     let in_scope = in_roots(&roots, path);
                     let present = in_scope
                         && model::supported(path)
                         && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
-                    if present && !files.contains(path) && !new.contains(path) {
+                    let back = revisions.was_dropped(path) && present && files.contains(path);
+                    returned |= back;
+                    if present && (back || !files.contains(path)) && !new.contains(path) {
                         work.changed(path.clone());
                         new.push(path.clone());
                     } else if !present && files.contains(path) && !removed.contains(path) {
@@ -782,7 +798,7 @@ fn run_roots<F: Into<metadata::Found>>(
                         removed.insert(path.clone());
                     }
                 }
-                let added = files.extend(new) > 0;
+                let added = files.extend(new) > 0 || returned;
                 if !removed.is_empty() {
                     files.retain(|p| !removed.contains(p));
                 }
@@ -807,7 +823,14 @@ fn run_roots<F: Into<metadata::Found>>(
                             send(Update::Warning(note));
                         }
                         let next = scanned.paths.clone();
-                        if next.as_slice() != &files[..] {
+                        let mut returned = false;
+                        for path in &next {
+                            if revisions.was_dropped(path) && files.contains(path) {
+                                work.changed(path.clone());
+                                returned = true;
+                            }
+                        }
+                        if returned || next.as_slice() != &files[..] {
                             let valid: HashSet<_> =
                                 next.iter().map(|p| keyword_index::key(p)).collect();
                             cached.retain(|p, _| valid.contains(p));
@@ -2894,6 +2917,43 @@ mod tests {
         fs::rename(folder.join(".tmpABC123"), folder.join("c.bmp")).unwrap();
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(scans(), 0, "no folder listing for image changes");
+    }
+    #[test]
+    fn an_image_moved_away_and_back_at_once_is_listed_again() {
+        let outer = tempfile::tempdir().unwrap();
+        let folder = outer.path().join("open");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["a.png", "b.png"] {
+            image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+                .save(folder.join(name))
+                .unwrap();
+        }
+        let a = folder.join("a.png");
+        metadata::write(&a, &BTreeSet::from(["sky".into()])).unwrap();
+        let mut loader = FolderLoader::new(|| {});
+        loader.start(folder.clone(), false, None, false);
+        while !matches!(
+            loader.rx.recv_timeout(Duration::from_secs(8)).unwrap(),
+            Update::Complete(_)
+        ) {}
+        // The view took it off its list; the move was undone before the
+        // folder was looked at.
+        loader.dropped(std::slice::from_ref(&a));
+        let away = outer.path().join("a.png");
+        fs::rename(&a, &away).unwrap();
+        fs::rename(&away, &a).unwrap();
+        let (mut listed, mut read) = (false, false);
+        while !(listed && read) {
+            match loader.rx.recv_timeout(Duration::from_secs(8)).unwrap() {
+                Update::Files(files) => listed |= files.files.contains(&a),
+                Update::Keywords(entries) => {
+                    read |= entries
+                        .iter()
+                        .any(|k| k.path == a && k.tags.contains("sky"));
+                }
+                _ => {}
+            }
+        }
     }
     #[test]
     fn a_folder_of_images_moved_in_joins_the_list() {

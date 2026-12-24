@@ -673,6 +673,10 @@ impl TagControl {
         let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
         marks.held.clear();
     }
+    fn holds_mark(&self, path: &Path) -> bool {
+        let marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.held.contains(path)
+    }
     /// False: the image is held, or gone from its place.
     fn begin_mark(&self, path: &Path) -> bool {
         let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
@@ -977,6 +981,8 @@ enum Dialog {
     Rescan,
     Reindex,
     Error(String),
+    /// The library could not be read at start: a backup, or a new one?
+    Unreadable(String),
     /// Closing: the library, or (`backup`) only the backup made on closing,
     /// could not be saved. Close anyway?
     CloseFailed {
@@ -3240,6 +3246,8 @@ pub struct Viewer {
     persist_allowed: bool,
     writer: Option<StateWriter>,
     restoring: bool,
+    /// The library being put in use is a new one, not a backup.
+    renewing: bool,
     dirty: bool,
     last_save: Instant,
     /// When the image on screen last changed (saves wait while browsing).
@@ -3326,13 +3334,17 @@ pub struct Viewer {
     tag_report: TagReport,
     /// Images with a mark queued or being written (how many times each).
     mark_pending: HashMap<PathBuf, usize>,
-    /// Those of them being moved or deleted: written after that.
-    marks_held: Vec<PathBuf>,
+    /// Marked just before or while they are moved or deleted: written after
+    /// that.
+    marks_held: HashSet<PathBuf>,
     /// The queued saves are marks only, since then (`save_note_text`).
     marks_only: Option<Instant>,
     /// Images whose Favorite/Elite is not in the image (Settings), and when
     /// they were counted.
     marks_missing: Option<(usize, Instant)>,
+    /// Images not at their place when their mark was to be written: if
+    /// they turn up elsewhere, it is written there.
+    marks_left: HashSet<PathBuf>,
     /// `marks_in_images` when the open list was last read.
     marks_were_on: bool,
     /// Another NoirView window has the library; said once.
@@ -3719,6 +3731,7 @@ impl Viewer {
             persist_allowed: false,
             writer: None,
             restoring: false,
+            renewing: false,
             dirty: false,
             last_save: Instant::now(),
             image_changed: Instant::now(),
@@ -3769,9 +3782,10 @@ impl Viewer {
             tag_queue_kept: false,
             tag_report: TagReport::default(),
             mark_pending: HashMap::new(),
-            marks_held: vec![],
+            marks_held: HashSet::new(),
             marks_only: None,
             marks_missing: None,
+            marks_left: HashSet::new(),
             marks_were_on: true,
             other_window: false,
             settings_saved: vec![],
@@ -3973,7 +3987,7 @@ impl Viewer {
             }
             Err(error) => {
                 self.persist_allowed = false;
-                self.dialog = Some(Dialog::Error(error));
+                self.dialog = Some(Dialog::Unreadable(error));
             }
         }
         if std::env::var_os("NOIRVIEW_FRAME_TRACE").is_some() {
@@ -5364,6 +5378,7 @@ impl Viewer {
             self.grid_viewer = None;
         }
         self.files.retain(|p| !removed.contains(p));
+        self.folders.dropped(paths);
         // A new image may come under a freed name: it is not seen yet.
         self.round_seen.retain(|p| !removed.contains(p));
         self.delete_selection.retain(|p| !removed.contains(p));
@@ -5397,8 +5412,16 @@ impl Viewer {
                         Ok(plan) if plan.snapshot.serial == self.folders.identity_serial() => {
                             let changed = !plan.photos.is_empty() || !plan.marks.is_empty();
                             let replaced = plan.replaced;
+                            let moved = plan.moves();
                             match plan.apply(&mut self.lib) {
                                 Ok(count) => {
+                                    self.lib.ratings_follow(&moved);
+                                    // Renamed before its mark was written.
+                                    let left: Vec<_> = (moved.into_iter())
+                                        .filter(|(from, _)| self.marks_left.remove(from))
+                                        .map(|(_, to)| to)
+                                        .collect();
+                                    self.save_marks(&left);
                                     if changed {
                                         self.changed();
                                         self.refresh_index_filter();
@@ -5647,6 +5670,7 @@ impl Viewer {
                                 }
                                 if e.message.is_empty() {
                                     self.tag_report.left_out += 1;
+                                    self.marks_left.insert(p);
                                 } else {
                                     self.tag_report.errors.push(e.message);
                                 }
@@ -5721,6 +5745,8 @@ impl Viewer {
                 Event::Moved(report) => {
                     self.busy = false;
                     self.move_control = None;
+                    #[cfg(test)]
+                    crate::fuzz::trace(format!("moved {:?}", report.moved));
                     let paths = self.marks_follow(&report.moved);
                     let to = |p: &Path| crate::model::plain_path(p);
                     let moved = report.moved.iter().map(|(a, b)| (to(a), to(b)));
@@ -5763,9 +5789,14 @@ impl Viewer {
                     } else {
                         String::new()
                     };
+                    let missing = if report.missing > 0 {
+                        format!("; {} no longer in the folder", report.missing)
+                    } else {
+                        String::new()
+                    };
                     let back = if report.undo { " back" } else { "" };
                     self.notify(format!(
-                        "Moved {} image(s){back}{to}; skipped {}{stopped}",
+                        "Moved {} image(s){back}{to}; skipped {}{missing}{stopped}",
                         paths.len(),
                         report.skipped
                     ));
@@ -5899,7 +5930,16 @@ impl Viewer {
                             if !self.reopen_last() {
                                 self.relist();
                             }
-                            self.notify("Backup restored");
+                            let renewed = std::mem::take(&mut self.renewing);
+                            self.notify(if renewed {
+                                let marked = self.lib.photos.values();
+                                let marked = marked.filter(|m| m.favorite || m.elite).count();
+                                format!(
+                                    "New library in use: the marks of {marked} image(s) were kept"
+                                )
+                            } else {
+                                "Backup restored".into()
+                            });
                             if known {
                                 // The images follow the marks the backup changed.
                                 let paths: BTreeSet<&PathBuf> =
@@ -6244,7 +6284,9 @@ impl Viewer {
         let mut by_mark: std::collections::BTreeMap<Option<Mark>, Vec<_>> = Default::default();
         for path in paths {
             let mark = self.lib.mark(path);
-            if self.lib.ratings.get(path) != mark || self.mark_pending.contains_key(path) {
+            if self.tag_control.holds_mark(path) {
+                self.marks_held.insert(path.clone());
+            } else if self.lib.ratings.get(path) != mark || self.mark_pending.contains_key(path) {
                 by_mark
                     .entry(mark)
                     .or_default()
@@ -6282,11 +6324,14 @@ impl Viewer {
     }
     /// `paths` are about to be moved or deleted: marks not in them yet wait.
     fn hold_marks<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
+        // All of them: one marked while it moves waits as well.
+        let paths: Vec<PathBuf> = paths.map(Path::to_path_buf).collect();
         self.marks_held = paths
+            .iter()
             .filter(|p| self.mark_pending.contains_key(*p))
-            .map(Path::to_path_buf)
+            .cloned()
             .collect();
-        self.tag_control.hold_marks(self.marks_held.iter().cloned());
+        self.tag_control.hold_marks(paths.into_iter());
     }
     /// Moved (`moved`: from, to) or deleted, or left where they were: the
     /// marks that waited are written now.
@@ -7609,16 +7654,30 @@ impl Viewer {
         }
     }
     fn restore_backup(&mut self, path: PathBuf) {
+        self.replace_library(Some(path));
+    }
+    /// A backup in use, or (none) a new library in place of the one that
+    /// could not be read. False: not now.
+    fn replace_library(&mut self, backup: Option<PathBuf>) -> bool {
         if self.wait_for_keywords() {
-            return;
+            return false;
         }
         let Some(writer) = &mut self.writer else {
-            return;
+            return false;
         };
-        match writer.restore(&mut self.lib, path, !self.persist_allowed) {
+        self.renewing = backup.is_none();
+        let sent = match backup {
+            Some(path) => writer.restore(&mut self.lib, path, !self.persist_allowed),
+            None => writer.renew(),
+        };
+        match sent {
             Ok(()) => {
                 self.busy = true;
-                self.busy_what = "Restoring the backup…";
+                self.busy_what = if self.renewing {
+                    "Starting a new library…"
+                } else {
+                    "Restoring the backup…"
+                };
                 self.restoring = true;
                 self.dirty = false;
                 self.folders.cancel();
@@ -7627,8 +7686,12 @@ impl Viewer {
                 self.view_pending = true;
                 self.loading = false;
                 self.index_progress = None;
+                true
             }
-            Err(e) => self.notify(format!("{e:#}")),
+            Err(e) => {
+                self.notify(format!("{e:#}"));
+                false
+            }
         }
     }
     fn finish_close(&mut self, ctx: &egui::Context) {
@@ -18115,6 +18178,28 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     }
                 });
             }
+            Dialog::Unreadable(message) => {
+                ui.heading("NoirView's library could not be read");
+                ui.label("The images are as they were, with the keywords and marks saved in them. But the settings and marks changed now are not kept when NoirView closes.");
+                ui.label("Restore a backup, or start a new library: it keeps the settings and marks that can still be read of the old one. The old files are kept beside it either way.");
+                if message.contains("newer version") || message.contains("Unsupported") {
+                    ui.label("If a newer NoirView made it, close this one and use the newer one.");
+                }
+                egui::ScrollArea::vertical().max_height(120.).show(ui, |ui| {
+                    ui.colored_label(MUTED, &message);
+                });
+                ui.horizontal(|ui| {
+                    if self.hover.button(ui, "Restore backup…", false, !self.busy, false) {
+                        self.pick("restore");
+                    }
+                    if self.hover.button(ui, "Start a new library", false, !self.busy, false) {
+                        close = self.replace_library(None);
+                    }
+                    if self.hover.button(ui, "Not now", false, true, false) {
+                        close = true;
+                    }
+                });
+            }
             Dialog::CloseFailed { message, backup } => {
                 ui.heading(if backup { "The backup on closing is not complete" } else { "NoirView could not save before closing" });
                 egui::ScrollArea::vertical().max_height(300.).show(ui, |ui| {
@@ -18462,6 +18547,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 let r = move_noted(dir.as_deref(), batch, verify, Conflict::Rename, &control);
                 report.moved.extend(r.moved);
                 report.skipped += r.skipped;
+                report.missing += r.missing;
                 report.stopped += r.stopped;
                 report.conflict.extend(r.conflict);
                 if r.error.is_some() {
@@ -20254,6 +20340,8 @@ impl eframe::App for Viewer {
     }
 }
 
+#[cfg(test)]
+mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24797,6 +24885,39 @@ mod tests {
         assert!(!dir.path().join("backups").exists());
     }
     #[test]
+    fn a_new_library_can_be_started_when_the_old_one_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            path: dir.path().join("library.json"),
+            exe_dir: dir.path().into(),
+        };
+        let database = crate::state::database_path(&store);
+        std::fs::write(&database, b"not a database at all").unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.install_library(
+            Loaded {
+                library: store.load().map_err(|e| e.to_string()),
+                store: Some(store.clone()),
+            },
+            &ctx,
+        );
+        assert!(matches!(v.dialog, Some(Dialog::Unreadable(_))));
+        assert!(v.replace_library(None));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !v.persist_allowed {
+            v.poll(&ctx);
+            assert!(Instant::now() < end, "no new library");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!v.busy && !v.restoring && !v.renewing);
+        v.lib.settings.history_limit = 1234;
+        v.changed();
+        v.flush_before_close(&ctx);
+        v.writer.take().unwrap().shutdown();
+        assert_eq!(store.load().unwrap().settings.history_limit, 1234);
+    }
+    #[test]
     fn unreadable_library_error_is_painted_inside_the_viewport() {
         let ctx = egui::Context::default();
         let mut v = viewer(&ctx);
@@ -26175,6 +26296,45 @@ mod tests {
         // Moved with its mark: known at the new place.
         assert_eq!(v.lib.ratings.get(&images[0]), None);
         assert_eq!(v.lib.ratings.get(&gone[0]), Some(Mark::Elite));
+    }
+    /// Marked while they are on their way: not written into the files being
+    /// copied, but once they have arrived.
+    #[test]
+    fn a_mark_made_during_a_move_is_written_when_it_has_ended() {
+        let ctx = egui::Context::default();
+        let (dir, images) = tagged_images(3);
+        let images: Vec<PathBuf> = images.iter().map(|p| crate::model::real_path(p)).collect();
+        let folder = crate::model::real_path(dir.path());
+        let to = folder.join("kept");
+        std::fs::create_dir(&to).unwrap();
+        let mut v = viewer(&ctx);
+        v.open(folder);
+        settle(&mut v, &ctx);
+        let items: Vec<MoveItem> = images[..2]
+            .iter()
+            .map(|p| MoveItem {
+                source: p.clone(),
+                target: to.join(p.file_name().unwrap()),
+                done: false,
+            })
+            .collect();
+        let gone = items.iter().map(|i| i.target.clone()).collect::<Vec<_>>();
+        assert!(v.start_move(items, Conflict::Cancel));
+        v.mark_paths(&images, false, true);
+        v.mark_paths(&images[1..2], true, true);
+        assert_eq!(v.mark_pending.len(), 1, "only the one that stays");
+        let end = Instant::now() + Duration::from_secs(20);
+        while v.busy {
+            v.poll(&ctx);
+            assert!(Instant::now() < end, "still moving");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(v.dialog.is_none(), "the move went through");
+        settle(&mut v, &ctx);
+        assert_eq!((stars(&gone[0]), stars(&gone[1])), (Some(4), Some(5)));
+        assert_eq!(stars(&images[2]), Some(4));
+        assert_eq!(v.lib.mark(&gone[1]), Some(Mark::Elite));
+        assert!(v.marks_held.is_empty() && v.lib.marks_not_in_images().is_empty());
     }
     /// A backup's marks replace those made since, in the images too.
     #[test]

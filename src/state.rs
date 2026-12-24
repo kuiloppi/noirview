@@ -550,6 +550,72 @@ fn replace_connection(connection: &mut Connection, library: &Library) -> Result<
     tx.commit()?;
     Ok(())
 }
+/// What can still be read of a library that cannot be read as a whole:
+/// the settings, and the marks on both sides of a broken place.
+fn salvage(store: &Store) -> Library {
+    let mut library = Library {
+        schema: 1,
+        ..Default::default()
+    };
+    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let Ok(connection) = Connection::open_with_flags(database_path(store), read_only) else {
+        return library;
+    };
+    let _ = configure(&connection);
+    let header = connection.query_row("SELECT header FROM app_state WHERE id=1", [], |r| {
+        r.get::<_, String>(0)
+    });
+    if let Some(read) = (header.ok())
+        .and_then(|header| serde_json::from_str::<Library>(&header).ok())
+        .filter(|read| read.schema <= 1)
+    {
+        library = read;
+    }
+    // As many rows as there are before one that cannot be read.
+    let rows = |sql: String, take: &mut dyn FnMut(&rusqlite::Row) -> Result<()>| {
+        let Ok(mut query) = connection.prepare(&sql) else {
+            return;
+        };
+        let Ok(mut rows) = query.query([]) else {
+            return;
+        };
+        while let Ok(Some(row)) = rows.next() {
+            let _ = take(row);
+        }
+    };
+    for order in ["ASC", "DESC"] {
+        rows(
+            format!(
+                "SELECT path,favorite,elite FROM images WHERE favorite=1 OR elite=1 ORDER BY id {order}"
+            ),
+            &mut |row| {
+                let path: PathBuf = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+                let (favorite, elite) = (row.get(1)?, row.get(2)?);
+                let meta = library.photos.entry(path).or_default();
+                (meta.favorite, meta.elite) = (favorite, elite);
+                Ok(())
+            },
+        );
+        rows(
+            format!("SELECT identity,record FROM file_marks ORDER BY identity {order}"),
+            &mut |row| {
+                let record = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+                library.tracked_marks.set(row.get(0)?, Some(record));
+                Ok(())
+            },
+        );
+        rows(
+            format!("SELECT path,rating FROM image_ratings ORDER BY path {order}"),
+            &mut |row| {
+                let path: PathBuf = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+                let mark = i8::try_from(row.get::<_, i64>(1)?).ok();
+                library.ratings.set(&path, mark.and_then(Mark::from_rating));
+                Ok(())
+            },
+        );
+    }
+    library
+}
 fn preserve_unreadable(store: &Store) -> Result<()> {
     let parent = store.path.parent().context("Missing state directory")?;
     let copy = tempfile::Builder::new()
@@ -657,6 +723,9 @@ enum Action {
     Flush,
     Backup(Option<String>),
     Restore(PathBuf, bool),
+    /// A new library in place of one that cannot be read, with what can
+    /// still be read of it.
+    Renew,
 }
 struct Request {
     patch: Patch,
@@ -745,15 +814,25 @@ impl StateWriter {
                         Action::Save => notify(Notice::Saved(Err(error), false)),
                         Action::Flush => notify(Notice::Saved(Err(error), true)),
                         Action::Backup(slot) => notify(Notice::BackedUp(Err(error), slot)),
-                        Action::Restore(_, _) => notify(Notice::Restored(Err(error))),
+                        Action::Restore(_, _) | Action::Renew => {
+                            notify(Notice::Restored(Err(error)))
+                        }
                     }
                     continue;
                 }
-                if let Action::Restore(path, true) = &request.action {
+                let repair = match &request.action {
+                    Action::Restore(path, true) => Some(Some(path)),
+                    Action::Renew => Some(None),
+                    _ => None,
+                };
+                if let Some(from) = repair {
                     connection = None;
                     let result = (|| -> Result<Box<Library>> {
                         // A backup that cannot be read changes nothing.
-                        let library = store.read_backup(path)?;
+                        let library = match from {
+                            Some(backup) => store.read_backup(backup)?,
+                            None => salvage(&store),
+                        };
                         // Explicit repair preserves raw files before touching an unreadable state.
                         preserve_unreadable(&store)?;
                         rebuild(&store, &library)?;
@@ -807,6 +886,8 @@ impl StateWriter {
                         });
                         notify(Notice::BackedUp(result, slot));
                     }
+                    // Done above.
+                    Action::Renew => {}
                     Action::Restore(path, _) => {
                         let result = result.and_then(|()| {
                             (|| -> Result<Box<Library>> {
@@ -879,6 +960,17 @@ impl StateWriter {
             self.request(library, Action::Restore(path, false))
         }
     }
+    /// A new library in place of the unreadable one (its files are kept);
+    /// `Notice::Restored` tells when it is in use.
+    pub fn renew(&mut self) -> Result<()> {
+        let request = Request {
+            patch: Patch::default(),
+            action: Action::Renew,
+        };
+        self.tx
+            .try_send(request)
+            .map_err(|_| anyhow::anyhow!("State writer is busy; try again"))
+    }
     pub fn shutdown(mut self) {
         drop(self.tx);
         if let Some(thread) = self.thread.take() {
@@ -892,6 +984,77 @@ mod tests {
     use super::*;
     use crate::model::PhotoMeta;
     use crossbeam_channel::{unbounded, Receiver};
+
+    #[test]
+    fn a_new_library_keeps_what_can_be_read_of_a_broken_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mut library = Library {
+            schema: 1,
+            ..Default::default()
+        };
+        library.settings.order = crate::model::Order::Shuffle;
+        library.create_manual_tag("sky".into());
+        for n in 0..4000 {
+            let path = PathBuf::from(format!("/images/{n:05}-with-a-longer-name.jpg"));
+            library.photos.entry(path).or_default().favorite = true;
+        }
+        rebuild(&store, &library).unwrap();
+        // A page in the middle of the images' table is gone.
+        let database = database_path(&store);
+        let page: usize = {
+            let connection = Connection::open(&database).unwrap();
+            let read = |sql: &str| {
+                connection
+                    .query_row(sql, [], |r| r.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(read("PRAGMA page_size"), 4096);
+            let root = read("SELECT rootpage FROM sqlite_master WHERE name='images'");
+            // The root's cells name the leaves: one in the middle.
+            let data = std::fs::read(&database).unwrap();
+            let root = &data[(root as usize - 1) * 4096..][..4096];
+            assert_eq!(root[0], 5, "a page of pages");
+            let cells = u16::from_be_bytes([root[3], root[4]]) as usize;
+            assert!(cells > 10, "{cells}");
+            let at = 12 + cells / 2 * 2;
+            let cell = u16::from_be_bytes([root[at], root[at + 1]]) as usize;
+            u32::from_be_bytes(root[cell..cell + 4].try_into().unwrap()) as usize
+        };
+        let mut data = std::fs::read(&database).unwrap();
+        data[(page - 1) * 4096..page * 4096].fill(0xa5);
+        std::fs::write(&database, &data).unwrap();
+        assert!(load(&store).is_err());
+        let (mut writer, rx) = writer(&store);
+        writer.renew().unwrap();
+        let new = match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+            Notice::Restored(Ok(library)) => library,
+            Notice::Restored(Err(e)) => panic!("{e}"),
+            _ => panic!("another notice"),
+        };
+        writer.shutdown();
+        assert!(
+            (3800..4000).contains(&new.photos.len()),
+            "{}",
+            new.photos.len()
+        );
+        assert!(new
+            .photos
+            .contains_key(Path::new("/images/00000-with-a-longer-name.jpg")));
+        assert!(new
+            .photos
+            .contains_key(Path::new("/images/03999-with-a-longer-name.jpg")));
+        assert_eq!(new.settings.order, crate::model::Order::Shuffle);
+        assert!(new.tags.contains("sky"));
+        // Read as any library now, and the broken file is kept as it was.
+        assert_eq!(load(&store).unwrap().photos.len(), new.photos.len());
+        let kept = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().contains("before-restore-unreadable-"))
+            .unwrap();
+        assert_eq!(std::fs::read(kept.join("library.sqlite3")).unwrap(), data);
+    }
 
     fn store(dir: &Path) -> Store {
         Store {

@@ -552,6 +552,14 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
 }
 
 impl Plan {
+    /// The marked images found elsewhere: from, to.
+    pub fn moves(&self) -> Vec<(PathBuf, PathBuf)> {
+        (self.marks.values())
+            .filter_map(|(old, new)| Some((old.as_ref()?, new.as_ref()?)))
+            .filter(|(old, new)| old.path != new.path && (new.favorite || new.elite))
+            .map(|(old, new)| (old.path.clone(), new.path.clone()))
+            .collect()
+    }
     pub fn apply(self, lib: &mut Library) -> Result<usize, ()> {
         for (path, expected) in &self.guard {
             let actual = lib.photos.get(path);

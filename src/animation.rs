@@ -84,7 +84,8 @@ pub fn decode_frames(
     let reader = std::io::BufReader::new(file);
     match kind {
         Kind::Gif => {
-            let decoder = image::codecs::gif::GifDecoder::new(reader)?;
+            let mut decoder = image::codecs::gif::GifDecoder::new(reader)?;
+            admit(&mut decoder, budget)?;
             let plays = plays(decoder.loop_count(), kind);
             let frames = decoder.into_frames();
             play_frames(frames, plays, None, budget, cancel, &mut frame)
@@ -96,6 +97,7 @@ pub fn decode_frames(
             if !decoder.is_apng().unwrap_or(false) {
                 return Ok(Decoded::default());
             }
+            admit(&mut decoder, budget)?;
             let conversion = conversion(colour, &mut decoder);
             let decoder = decoder.apng()?;
             let plays = plays(decoder.loop_count(), kind);
@@ -109,12 +111,33 @@ pub fn decode_frames(
             if !decoder.has_animation() {
                 return Ok(Decoded::default());
             }
+            admit(&mut decoder, budget)?;
             let conversion = conversion(colour, &mut decoder);
             let plays = plays(decoder.loop_count(), kind);
             let frames = decoder.into_frames();
             play_frames(frames, plays, conversion, budget, cancel, &mut frame)
         }
     }
+}
+
+/// Refuses an animation whose one frame is over the `budget`, before any
+/// memory is taken for it: a damaged file may claim 65535 x 65535 pixels,
+/// and running out of memory ends the program. The decoder may take a few
+/// frames' worth while it works.
+fn admit(decoder: &mut impl image::ImageDecoder, budget: usize) -> anyhow::Result<()> {
+    let (width, height) = decoder.dimensions();
+    let frame = u64::from(width) * u64::from(height) * 4;
+    anyhow::ensure!(frame <= budget as u64, too_large(budget));
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(frame * 4 + (16 << 20));
+    decoder.set_limits(limits)?;
+    Ok(())
+}
+fn too_large(budget: usize) -> String {
+    format!(
+        "the animation needs more than {} MB (limit in Settings); showing the first frame",
+        budget >> 20
+    )
 }
 
 /// The conversion of the animation's embedded colour profile to sRGB.
@@ -153,11 +176,7 @@ fn play_frames(
         }
         let size = [buffer.width() as usize, buffer.height() as usize];
         bytes = bytes.saturating_add(size[0] * size[1] * 4);
-        anyhow::ensure!(
-            bytes <= budget,
-            "the animation needs more than {} MB (limit in Settings); showing the first frame",
-            budget >> 20
-        );
+        anyhow::ensure!(bytes <= budget, too_large(budget));
         let color = egui::ColorImage::from_rgba_unmultiplied(size, buffer.as_raw());
         count += 1;
         if !frame(color, frame_delay(numer, denom)) {
@@ -451,6 +470,38 @@ mod tests {
         (decoded, seen)
     }
 
+    /// A damaged header claiming a huge screen, or a frame larger than it:
+    /// an error, not all the memory there is.
+    #[test]
+    fn a_gif_claiming_a_huge_size_is_refused_before_memory_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.gif");
+        let mut plain = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut plain);
+            for shade in [10, 200] {
+                let frame = image::RgbaImage::from_pixel(8, 6, image::Rgba([shade, 0, 0, 255]));
+                encoder.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        let run = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            let cancel = AtomicBool::new(false);
+            decode_frames(&path, 64 << 20, true, &cancel, |_, _| true)
+        };
+        assert_eq!(run(&plain).unwrap().frames, 2);
+        let mut screen = plain.clone();
+        screen[6..10].fill(0xff);
+        let error = run(&screen).unwrap_err().to_string();
+        assert!(error.contains("more than 64 MB"), "{error}");
+        // The first frame's own width and height.
+        let mut frame = plain.clone();
+        let at = (13..frame.len())
+            .find(|i| frame[*i..].starts_with(&[0x2c, 0, 0, 0, 0, 8, 0, 6, 0]))
+            .unwrap();
+        frame[at + 5..at + 9].fill(0xff);
+        assert!(run(&frame).is_err());
+    }
     #[test]
     fn apng_and_webp_animations_decode_with_their_delays_and_plays() {
         let dir = tempfile::tempdir().unwrap();

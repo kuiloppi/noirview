@@ -14,6 +14,8 @@ mod dialog_place;
 mod disk;
 mod failures;
 mod folder;
+#[cfg(test)]
+mod fuzz;
 mod gesture;
 mod grid_layout;
 mod grid_pages;

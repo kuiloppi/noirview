@@ -1,0 +1,959 @@
+//! The whole window used at random: clicks on what is on screen, keys and the
+//! wheel, with files changed from outside meanwhile. At every pause what
+//! NoirView shows is compared with what is on the disk. Run by hand:
+//! `NOIRVIEW_FUZZ_SECONDS=60 cargo test random_use -- --ignored --nocapture`.
+use super::*;
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+
+const SCREEN: Vec2 = Vec2::new(1280., 820.);
+/// Not clicked: dialogs of the system, other programs, the end of the test.
+const LEFT_ALONE: [&str; 3] = ["Settings", "Close NoirView", "Reset"];
+
+/// Answers to a question, clicked more often than other texts.
+const ANSWERS: [&str; 12] = [
+    "Move", "Remove", "Restore", "Delete", "OK", "Undo", "Cancel", "Rename", "Skip", "Rescan",
+    "Rebuild", "Create",
+];
+/// Buttons that do something to the images chosen.
+const WANTED: [&str; 14] = [
+    "★ Elite",
+    "♥ Favorite",
+    "Remove ♥/★",
+    "Save keywords",
+    "Fav./Elite",
+    "Remove from images",
+    "Additional",
+    "sky",
+    "sea",
+    "w1",
+    "Random",
+    "Shuffle",
+    "Add to",
+    "Move this",
+];
+
+struct World {
+    dir: tempfile::TempDir,
+    ctx: egui::Context,
+    v: Viewer,
+    frame: eframe::Frame,
+    rng: StdRng,
+    began: Instant,
+    /// Texts on screen and where.
+    texts: Vec<(Pos2, String)>,
+    log: std::collections::VecDeque<String>,
+    /// Every image made, by its colour; false: deleted from outside.
+    made: std::collections::BTreeMap<u32, bool>,
+    errors: std::collections::BTreeMap<String, usize>,
+    seen: std::collections::BTreeMap<PathBuf, String>,
+    /// Its own files are broken each time it is closed.
+    damage: bool,
+    /// The window is asked to close in the next frame.
+    close: bool,
+    /// The notices shown.
+    said: std::collections::BTreeMap<String, usize>,
+    told: Option<Instant>,
+    settings: bool,
+}
+fn colour(id: u32) -> image::Rgb<u8> {
+    let [_, r, g, b] = (id * 2654435 % (1 << 24)).to_be_bytes();
+    image::Rgb([r, g, b])
+}
+fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Pos2, String)>) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, out)),
+        egui::Shape::Text(t) => {
+            let at = Rect::from_min_size(t.pos, t.galley.size()).center();
+            if clip.contains(at) {
+                out.push((at, t.galley.text().to_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+impl World {
+    fn new(seed: u64, settings: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["photos/sub", "other", "dest", "data"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        // The Recycle Bin of these images.
+        std::env::set_var("XDG_DATA_HOME", dir.path().join("home"));
+        let ctx = egui::Context::default();
+        let (data, exe) = (dir.path().join("data"), dir.path().to_path_buf());
+        let dest = dir.path().join("dest");
+        let mut rng = StdRng::seed_from_u64(seed);
+        let (recursive, confirm) = (rng.gen(), rng.gen());
+        let startup = Startup::with_reader(
+            move || {
+                let mut library = Library::default();
+                library.settings.recursive = recursive;
+                library.settings.confirm_delete = confirm;
+                library.settings.confirm_restore = confirm;
+                library.settings.destination = dest;
+                library.create_manual_tag("sky".into());
+                library.create_manual_tag("sea".into());
+                Loaded {
+                    store: Some(crate::storage::Store {
+                        path: data.join("library.json"),
+                        exe_dir: exe,
+                    }),
+                    library: Ok(library),
+                }
+            },
+            || {},
+        );
+        let photos = dir.path().join("photos");
+        let v = Viewer::bootstrap(ctx.clone(), "test GPU".into(), Some(photos), startup);
+        // The system's file dialogs stay shut.
+        v.picking.store(true, Ordering::SeqCst);
+        let mut w = Self {
+            dir,
+            ctx,
+            v,
+            frame: eframe::Frame::_new_kittest(),
+            rng,
+            began: Instant::now(),
+            texts: vec![],
+            log: Default::default(),
+            made: Default::default(),
+            errors: Default::default(),
+            seen: Default::default(),
+            said: Default::default(),
+            told: None,
+            close: false,
+            damage: false,
+            settings,
+        };
+        for i in 0..40 {
+            w.make(if i < 28 { "photos" } else { "other" });
+        }
+        w
+    }
+    /// One of the files NoirView keeps for itself, broken while it is closed.
+    fn damage_own_files(&mut self) {
+        let (mut files, mut open) = (vec![], vec![]);
+        let mut folders = vec![self.dir.path().join("data")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.to_string_lossy().ends_with("-shm") {
+                    // Memory shared by those who have the database open: a
+                    // thread of the window just closed.
+                    open.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        if !open.is_empty() {
+            *self.said.entry("(still open)".into()).or_default() += 1;
+            println!("still open: {open:?}");
+        }
+        files.sort();
+        let Some(path) = files.choose(&mut self.rng) else {
+            return;
+        };
+        let mut data = std::fs::read(path).unwrap();
+        let name = path.strip_prefix(self.dir.path()).unwrap().to_path_buf();
+        for _ in 0..self.rng.gen_range(1..6) {
+            crate::fuzz::damage(&mut data, &mut self.rng);
+        }
+        std::fs::write(path, data).unwrap();
+        self.note(format!("damaged {name:?}"));
+        let kind: String = (name.to_string_lossy().chars())
+            .filter(|c| !c.is_ascii_digit())
+            .collect();
+        *self.said.entry(format!("(damaged {kind})")).or_default() += 1;
+    }
+    /// NoirView closed in the middle of it all, and started again.
+    fn restart(&mut self) -> Result<(), String> {
+        self.note("closed".into());
+        // Would start the test program as the background watcher.
+        self.v.lib.settings.watch_background = false;
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut asked = Instant::now() - Duration::from_secs(9);
+        while !self.v.close_allowed {
+            if let Some(Dialog::CloseFailed { message, .. }) = &self.v.dialog {
+                return Err(format!("cannot close: {message}"));
+            }
+            if Instant::now() > end {
+                return Err(format!(
+                    "never closed: busy {} saving {:?} closing {}",
+                    self.v.busy, self.v.tag_saving, self.v.closing
+                ));
+            }
+            // Again, should a move have been under way.
+            if !self.v.closing && asked.elapsed() > Duration::from_millis(300) {
+                asked = Instant::now();
+                self.close = true;
+                if let Some(control) = &self.v.move_control {
+                    control.paused.store(false, Ordering::SeqCst);
+                }
+                if self.v.tag_control.paused.load(Ordering::SeqCst) {
+                    self.v.pause_tag_saving(false);
+                }
+            }
+            self.run(vec![]);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        eframe::App::on_exit(&mut self.v, None);
+        let before = serde_json::to_value(&self.v.lib.settings).unwrap();
+        let folder = self.v.folder.clone();
+        if self.damage {
+            self.damage_own_files();
+        }
+        let store = crate::storage::Store {
+            path: self.dir.path().join("data/library.json"),
+            exe_dir: self.dir.path().to_path_buf(),
+        };
+        let startup = Startup::with_reader(
+            move || Loaded {
+                library: store.load().map_err(|e| format!("{e:#}")),
+                store: Some(store),
+            },
+            || {},
+        );
+        crate::keyword_index::check_again();
+        self.ctx = egui::Context::default();
+        self.v = Viewer::bootstrap(self.ctx.clone(), "test GPU".into(), folder, startup);
+        self.v.picking.store(true, Ordering::SeqCst);
+        self.texts.clear();
+        self.note("started again".into());
+        while self.v.startup.is_some() {
+            if Instant::now() > end {
+                return Err("never started".into());
+            }
+            self.run(vec![]);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        if self.damage {
+            self.note(format!("library read: {}", self.v.persist_allowed));
+            if !self.v.persist_allowed && self.rng.gen_ratio(3, 4) {
+                self.run(vec![]);
+                self.run(vec![]);
+                if !self.click_one_of(&["Start a new library"]) {
+                    return Err(format!("nothing to choose: {:?}", self.texts));
+                }
+                while !self.v.persist_allowed {
+                    if Instant::now() > end {
+                        return Err("no new library".into());
+                    }
+                    self.run(vec![]);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
+            let read = if self.v.persist_allowed {
+                "read"
+            } else {
+                "not read"
+            };
+            *self.said.entry(format!("(library {read})")).or_default() += 1;
+            return Ok(());
+        }
+        let after = serde_json::to_value(&self.v.lib.settings).unwrap();
+        for (name, value) in before.as_object().unwrap() {
+            if after.get(name) != Some(value) {
+                return Err(format!("{name} was {value}, now {:?}", after.get(name)));
+            }
+        }
+        Ok(())
+    }
+    fn note(&mut self, text: String) {
+        self.log.push_back(text);
+    }
+    fn make(&mut self, folder: &str) {
+        let id = self.made.len() as u32 + 1;
+        let ext = ["png", "webp", "bmp", "png"][id as usize % 4];
+        let path = self.dir.path().join(folder).join(format!("i{id:04}.{ext}"));
+        let side = 40 + id % 30;
+        // Written whole, as a copy ends.
+        let part = self.dir.path().join(format!("part.{ext}"));
+        image::RgbImage::from_pixel(side, 33, colour(id))
+            .save(&part)
+            .unwrap();
+        std::fs::rename(&part, &path).unwrap();
+        self.made.insert(id, true);
+    }
+    fn run(&mut self, events: Vec<egui::Event>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            time: Some(self.began.elapsed().as_secs_f64()),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        if std::mem::take(&mut self.close) {
+            let window = raw.viewports.entry(raw.viewport_id).or_default();
+            window.events.push(egui::ViewportEvent::Close);
+        }
+        eframe::App::raw_input_hook(&mut self.v, &self.ctx, &mut raw);
+        let (v, frame) = (&mut self.v, &mut self.frame);
+        let out = self.ctx.run(raw, |ctx| eframe::App::update(v, ctx, frame));
+        self.trace();
+        self.texts.clear();
+        for s in &out.shapes {
+            collect(&s.shape, s.clip_rect, &mut self.texts);
+        }
+        if !self.settings {
+            self.v.settings = false;
+        }
+        if let Some((text, at)) = self.v.toast.as_ref().filter(|t| self.told != Some(t.1)) {
+            self.told = Some(*at);
+            // Without numbers: what was done, how many times.
+            let root = self.dir.path().display().to_string();
+            let text = text.replace(&root, "");
+            let kind = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+            *self.said.entry(kind).or_default() += 1;
+        }
+        if let Some(Dialog::Error(e)) = &self.v.dialog {
+            let root = self.dir.path().display().to_string();
+            let last: Vec<_> = self.log.iter().rev().take(4).cloned().collect();
+            let said = format!("{}\n    after {last:?}", e.replace(&root, ""));
+            *self.errors.entry(said).or_default() += 1;
+            self.v.dialog = None;
+        }
+    }
+    /// Every change of an image's mark, of the one known to be in the file
+    /// and of its keywords.
+    fn trace(&mut self) {
+        let root = self.dir.path().display().to_string() + "/";
+        for what in crate::fuzz::traced() {
+            // A line per image, to be found by its name.
+            for part in what.split("), (") {
+                self.log
+                    .push_back(format!("    {}", part.replace(&root, "")));
+            }
+        }
+        let lib = &self.v.lib;
+        let paths: BTreeSet<_> = (lib.photos.keys().cloned())
+            .chain(lib.ratings.iter().map(|(p, _)| p.clone()))
+            .chain(self.seen.keys().cloned())
+            .collect();
+        for path in paths {
+            let tags = lib
+                .photos
+                .get(&path)
+                .map(|m| m.tags.iter().collect::<Vec<_>>().join(" "));
+            let now = format!(
+                "{:?} known {:?} words {:?} waiting {:?}",
+                lib.mark(&path),
+                lib.ratings.get(&path),
+                tags.unwrap_or_default(),
+                self.v.mark_pending.get(&path)
+            );
+            if self.seen.get(&path) != Some(&now) {
+                let file = metadata::read_all(&path).map(|f| f.rating).ok();
+                let name = path.strip_prefix(self.dir.path()).unwrap_or(&path);
+                self.log
+                    .push_back(format!("    {name:?}: {now}; file {file:?}"));
+                self.seen.insert(path, now);
+            }
+        }
+    }
+    fn click(&mut self, at: Pos2, button: egui::PointerButton, hold: bool) {
+        self.run(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            self.run(vec![egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            }]);
+            if hold && pressed {
+                for _ in 0..12 {
+                    std::thread::sleep(Duration::from_millis(60));
+                    self.run(vec![]);
+                }
+            }
+        }
+        self.run(vec![]);
+    }
+    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        for pressed in [true, false] {
+            self.run(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+    }
+    fn images(&self, folder: &Path, deep: bool) -> Vec<PathBuf> {
+        let mut found = vec![];
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if deep {
+                    found.extend(self.images(&path, deep));
+                }
+            } else if [".png", ".webp", ".bmp"]
+                .iter()
+                .any(|e| path.to_string_lossy().contains(e))
+                && !path.to_string_lossy().contains(".xmp")
+                && !path.starts_with(self.dir.path().join("home/Trash/info"))
+            {
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+    fn some_image(&mut self) -> Option<PathBuf> {
+        let folder = self
+            .dir
+            .path()
+            .join(["photos", "other"][self.rng.gen_range(0..2)]);
+        self.images(&folder, true).choose(&mut self.rng).cloned()
+    }
+    /// Clicks a text that begins with one of `starts`.
+    fn click_one_of(&mut self, starts: &[&str]) -> bool {
+        let texts: Vec<_> = (self.texts.iter())
+            .filter(|(_, t)| starts.iter().any(|n| t.starts_with(n)))
+            .cloned()
+            .collect();
+        let Some((at, text)) = texts.choose(&mut self.rng) else {
+            return false;
+        };
+        self.note(format!("choose {text:?}"));
+        self.click(*at, egui::PointerButton::Primary, false);
+        true
+    }
+    /// Any control of any page of the settings.
+    fn step_in_settings(&mut self) {
+        if !self.v.settings || self.rng.gen_ratio(1, 12) {
+            self.v.settings = true;
+            self.v.settings_tab = self.rng.gen_range(0..SETTINGS_PAGES.len());
+            self.note(format!("settings: {}", SETTINGS_PAGES[self.v.settings_tab]));
+            self.run(vec![]);
+            self.run(vec![]);
+        }
+        match self.rng.gen_range(0..20) {
+            0..=8 => {
+                // Not the window beneath: its texts are clicked elsewhere.
+                if let Some((at, text)) = self.texts.choose(&mut self.rng).cloned() {
+                    self.note(format!("settings click {text:?}"));
+                    self.click(at, egui::PointerButton::Primary, false);
+                }
+            }
+            9..=13 => {
+                let at = Pos2::new(
+                    self.rng.gen_range(300. ..1100.),
+                    self.rng.gen_range(80. ..740.),
+                );
+                self.note(format!("settings click {at:?}"));
+                self.click(at, egui::PointerButton::Primary, false);
+            }
+            14..=15 => {
+                // A slider or a number dragged.
+                let from = Pos2::new(
+                    self.rng.gen_range(300. ..1100.),
+                    self.rng.gen_range(80. ..740.),
+                );
+                let to = from + Vec2::new(self.rng.gen_range(-300. ..300.), 0.);
+                self.note(format!("settings drag {from:?} {to:?}"));
+                let button = |pos, pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                self.run(vec![egui::Event::PointerMoved(from)]);
+                self.run(vec![button(from, true)]);
+                self.run(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+                self.run(vec![egui::Event::PointerMoved(to)]);
+                self.run(vec![button(to, false)]);
+            }
+            16 => {
+                let texts = ["0", "12", "-5", "99999999999", "1e9", "abc", "ä;,", "*", ""];
+                let text = texts.choose(&mut self.rng).unwrap().to_string();
+                self.note(format!("settings text {text:?}"));
+                self.run(vec![egui::Event::Text(text)]);
+                self.key(egui::Key::Enter, Default::default());
+            }
+            17..=18 => {
+                let y = self.rng.gen_range(-8. ..8.);
+                self.note(format!("settings wheel {y:.0}"));
+                self.run(vec![
+                    egui::Event::PointerMoved(Pos2::new(700., 400.)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0., y),
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            _ => {
+                let keys = [egui::Key::Tab, egui::Key::Escape, egui::Key::Enter];
+                let key = *keys.choose(&mut self.rng).unwrap();
+                self.note(format!("settings key {key:?}"));
+                self.key(key, Default::default());
+            }
+        }
+    }
+    fn step(&mut self) {
+        if self.v.dialog.is_some() && self.rng.gen_ratio(9, 10) && self.click_one_of(&ANSWERS) {
+            return;
+        }
+        if self.settings && self.rng.gen_ratio(6, 10) {
+            self.step_in_settings();
+            return;
+        }
+        match self.rng.gen_range(0..100) {
+            0..=17 if self.v.grid && self.v.grid_viewer.is_none() => {
+                for _ in 0..self.rng.gen_range(1..8) {
+                    if let Some((tile, path)) = self.v.grid_tiles.choose(&mut self.rng).cloned() {
+                        let name = path.file_name().unwrap().to_owned();
+                        self.note(format!("tile {name:?}"));
+                        self.click(tile.center(), egui::PointerButton::Primary, false);
+                    }
+                }
+                return;
+            }
+            18..=42 => {
+                if self.click_one_of(&WANTED) {
+                    return;
+                }
+            }
+            43..=45 => {
+                self.note("Move".into());
+                self.v.move_clicked();
+                self.run(vec![]);
+                return;
+            }
+            46..=47 => {
+                self.note("Move mode".into());
+                self.v.toggle_move_mode();
+                self.run(vec![]);
+                return;
+            }
+            48..=49 => {
+                let paths = self.v.delete_key_targets();
+                self.note(format!("Delete {} images", paths.len()));
+                self.v.request_delete(paths);
+                self.run(vec![]);
+                return;
+            }
+            50 => {
+                let to = ["dest", "other", "photos", "photos/sub"][self.rng.gen_range(0..4)];
+                self.note(format!("moves go to {to}"));
+                self.v.lib.settings.destination = self.dir.path().join(to);
+                return;
+            }
+            51 => {
+                self.note("Select all shown".into());
+                self.v.select_all_shown();
+                self.run(vec![]);
+                return;
+            }
+            52..=57 => {
+                let shown: Vec<_> = self.v.visible.iter().map(|p| p.to_path_buf()).collect();
+                let n = self.rng.gen_range(1..14);
+                let some: Vec<_> = shown.choose_multiple(&mut self.rng, n).cloned().collect();
+                let names: Vec<_> = some.iter().map(|p| p.file_name().unwrap()).collect();
+                let what = self.rng.gen_range(0..6);
+                self.note(format!(
+                    "{what} (mark, elite, off, words, no words, move) {names:?}"
+                ));
+                let words = BTreeSet::from([["sky", "sea", "w1"][self.rng.gen_range(0..3)].into()]);
+                if self.v.busy || self.v.view_pending || some.is_empty() {
+                    return;
+                }
+                match what {
+                    0 => self.v.mark_paths(&some, false, true),
+                    1 => self.v.mark_paths(&some, true, true),
+                    2 => self.v.remove_marks(&some),
+                    3 => {
+                        let entries = some.iter().map(|p| (p.clone(), words.clone())).collect();
+                        self.v.queue_tag_job(entries, TagChange::Add, false);
+                    }
+                    4 => self.v.remove_keywords(some, words),
+                    _ => {
+                        // Marked, then moved at once.
+                        let elite = self.rng.gen();
+                        self.v.mark_paths(&some, elite, true);
+                        self.v.grid = true;
+                        self.v.grid_viewer = None;
+                        self.v.move_mode = true;
+                        self.v.tag_mode = false;
+                        self.v.move_selection = some.into_iter().collect();
+                        self.v.move_clicked();
+                        self.run(vec![]);
+                        self.click_one_of(&["Move"]);
+                    }
+                }
+                self.run(vec![]);
+                return;
+            }
+            58 => {
+                let pause = !self.v.tag_control.paused.load(Ordering::SeqCst);
+                self.note(format!("saving paused: {pause}"));
+                self.v.pause_tag_saving(pause);
+                return;
+            }
+            59 => {
+                self.note("tags".into());
+                self.v.toggle_tags();
+                self.run(vec![]);
+                return;
+            }
+            _ => {}
+        }
+        let what = self.rng.gen_range(0..100);
+        match what {
+            0..=34 => {
+                let texts: Vec<_> = (self.texts.iter())
+                    .filter(|(_, t)| !t.is_empty() && !LEFT_ALONE.iter().any(|n| t.contains(n)))
+                    .cloned()
+                    .collect();
+                if let Some((at, text)) = texts.choose(&mut self.rng) {
+                    let button = if self.rng.gen_ratio(1, 12) {
+                        egui::PointerButton::Secondary
+                    } else {
+                        egui::PointerButton::Primary
+                    };
+                    let hold = self.rng.gen_ratio(1, 25);
+                    self.note(format!("click {text:?} {button:?} hold {hold}"));
+                    self.click(*at, button, hold);
+                }
+            }
+            35..=54 => {
+                // The bar at the bottom.
+                let at = Pos2::new(self.rng.gen_range(20. ..1260.), 780.);
+                let hold = self.rng.gen_ratio(1, 25);
+                self.note(format!("bar {:.0} hold {hold}", at.x));
+                self.click(at, egui::PointerButton::Primary, hold);
+            }
+            55..=69 => {
+                let at = Pos2::new(
+                    self.rng.gen_range(60. ..1220.),
+                    self.rng.gen_range(60. ..720.),
+                );
+                self.note(format!("click {at:?}"));
+                self.click(at, egui::PointerButton::Primary, false);
+            }
+            70..=79 => {
+                use egui::Key;
+                let keys = [
+                    Key::ArrowRight,
+                    Key::ArrowLeft,
+                    Key::G,
+                    Key::T,
+                    Key::I,
+                    Key::Tab,
+                    Key::Delete,
+                    Key::Escape,
+                    Key::Escape,
+                    Key::F11,
+                ];
+                let key = *keys.choose(&mut self.rng).unwrap();
+                self.note(format!("key {key:?}"));
+                self.key(key, Default::default());
+            }
+            80..=81 => {
+                self.note("Ctrl+Z".into());
+                self.key(egui::Key::Z, egui::Modifiers::COMMAND);
+            }
+            82..=86 => {
+                let y = if self.rng.gen() { -1. } else { 1. };
+                self.note(format!("wheel {y}"));
+                self.run(vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: Vec2::new(0., y),
+                    modifiers: Default::default(),
+                }]);
+            }
+            87..=88 => {
+                let folder = ["photos", "other", "photos/sub"][self.rng.gen_range(0..3)];
+                self.note(format!("new image in {folder}: {}", self.made.len() + 1));
+                self.make(folder);
+            }
+            89 => {
+                if let Some(path) = self.some_image() {
+                    if let Some(id) = self.id(&path) {
+                        self.note(format!("deleted from outside {}", path.display()));
+                        std::fs::remove_file(&path).unwrap();
+                        let _ = std::fs::remove_file(metadata::sidecar(&path));
+                        self.made.insert(id, false);
+                    }
+                }
+            }
+            90 => {
+                if let Some(path) = self.some_image() {
+                    let to = path.with_file_name(format!(
+                        "r{}",
+                        path.file_name().unwrap().to_string_lossy()
+                    ));
+                    self.note(format!("renamed from outside {}", path.display()));
+                    let (a, b) = (metadata::sidecar(&path), metadata::sidecar(&to));
+                    if a.exists() {
+                        std::fs::rename(a, b).unwrap();
+                    }
+                    std::fs::rename(&path, &to).unwrap();
+                }
+            }
+            91 => {
+                let words = BTreeSet::from([format!("w{}", self.rng.gen_range(0..5))]);
+                if let Some(path) = self.some_image() {
+                    self.note(format!(
+                        "keywords from outside {} {words:?}",
+                        path.display()
+                    ));
+                    let _ = metadata::write(&path, &words);
+                }
+            }
+            92 => {
+                let mark =
+                    [None, Some(Mark::Favorite), Some(Mark::Elite)][self.rng.gen_range(0..3)];
+                if let Some(path) = self.some_image() {
+                    self.note(format!("mark from outside {} {mark:?}", path.display()));
+                    let _ = metadata::write_mark(&path, mark);
+                }
+            }
+            93..=94 => {
+                let folder = ["photos", "other", "dest", "photos/sub"][self.rng.gen_range(0..4)];
+                self.note(format!("open {folder}"));
+                self.v.open(self.dir.path().join(folder));
+            }
+            _ => {
+                let n = self.rng.gen_range(1..12);
+                self.note(format!("{n} frames"));
+                for _ in 0..n {
+                    std::thread::sleep(Duration::from_millis(4));
+                    self.run(vec![]);
+                }
+            }
+        }
+    }
+    fn id(&self, path: &Path) -> Option<u32> {
+        // By its content: a name taken in the Recycle Bin gets a number added.
+        let data = std::fs::read(path).ok()?;
+        let pixel = image::load_from_memory(&data).ok()?.to_rgb8();
+        let pixel = pixel.get_pixel(0, 0);
+        self.made.keys().find(|id| colour(**id) == *pixel).copied()
+    }
+    /// Lets everything under way end, then compares with the disk.
+    fn check(&mut self) -> Result<(), String> {
+        let end = Instant::now() + Duration::from_secs(25);
+        // A notice of a change can take its time: tried until it holds.
+        let mut last = String::new();
+        let (mut quiet, mut stopped) = (0, 0);
+        while Instant::now() < end {
+            self.v.dialog = None;
+            self.v.slideshow = false;
+            if let Some(control) = &self.v.move_control {
+                if control.paused.swap(false, Ordering::SeqCst) {
+                    *self.said.entry("(a move was paused)".into()).or_default() += 1;
+                }
+            }
+            if self.v.tag_control.paused.load(Ordering::SeqCst) {
+                self.v.pause_tag_saving(false);
+            }
+            self.run(vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+            let v = &self.v;
+            let still = v.tag_saving.is_none()
+                && v.pending_open.is_none()
+                && v.index_progress.is_none()
+                && v.last_index.is_some()
+                && !v.view_pending
+                // (Not looked at while the library cannot be saved.)
+                && !(v.identity_pending && v.persist_allowed)
+                && !v.loading
+                && !v.busy;
+            quiet = if still { quiet + 1 } else { 0 };
+            if quiet == 0 && v.last_index.is_none() && v.index_progress.is_none() && !v.loading {
+                // "Stop indexing" was clicked.
+                stopped += 1;
+                if stopped == 100 {
+                    self.v.relist();
+                }
+            }
+            if quiet >= 20 {
+                match self.compare() {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last = e,
+                }
+                quiet = 0;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if last.is_empty() {
+            let v = &self.v;
+            last = format!(
+                "not settled: saving {:?} opening {:?} index {:?} last {} view {} identity {} loading {} busy {} {}",
+                v.tag_saving, v.pending_open, v.index_progress, v.last_index.is_some(),
+                v.view_pending, v.identity_pending, v.loading, v.busy, v.busy_what
+            );
+        }
+        Err(last)
+    }
+    fn compare(&mut self) -> Result<(), String> {
+        let v = &self.v;
+        let folder = v.folder.clone().ok_or("no folder")?;
+        let deep = v.lib.settings.recursive;
+        let there: BTreeSet<_> = self.images(&folder, deep).into_iter().collect();
+        let listed: BTreeSet<_> = v.files.iter().map(|p| p.to_path_buf()).collect();
+        let differ: Vec<_> = there.symmetric_difference(&listed).collect();
+        if !differ.is_empty() || listed.len() != v.files.len() {
+            return Err(format!("the list differs from the folder: {differ:?}"));
+        }
+        let kept = Default::default();
+        for path in &there {
+            let Ok(now) = metadata::read_all(path) else {
+                continue;
+            };
+            let meta = v.lib.photos.get(path).unwrap_or(&kept);
+            if !(meta.tags.iter()).eq(now.tags.iter()) {
+                let shown: Vec<_> = meta.tags.iter().collect();
+                return Err(format!(
+                    "keywords of {path:?}: {shown:?}, in the file {:?}",
+                    now.tags
+                ));
+            }
+            let mark = now.rating.and_then(Mark::from_rating);
+            if v.lib.mark(path) != mark && v.lib.settings.marks_in_images {
+                return Err(format!(
+                    "mark of {path:?}: {:?}, in the file {:?}",
+                    v.lib.mark(path),
+                    now.rating
+                ));
+            }
+            if meta.elite && !meta.favorite {
+                return Err(format!("{path:?} is Elite but no Favorite"));
+            }
+        }
+        for (name, selection) in [
+            ("trash", &v.delete_selection),
+            ("tags", &v.tag_selection),
+            ("move", &v.move_selection),
+        ] {
+            if let Some(p) = selection.iter().find(|p| !there.contains(*p)) {
+                return Err(format!("{name} selection holds {p:?}, not in the folder"));
+            }
+        }
+        if v.tag_mode && v.move_mode {
+            return Err("tag mode and move mode at once".into());
+        }
+        if let Some(p) = v.current.as_ref().filter(|p| !there.contains(*p)) {
+            return Err(format!("the image shown is not in the folder: {p:?}"));
+        }
+        if v.current.is_none() && !v.visible.is_empty() {
+            return Err("no image is shown though there are some".into());
+        }
+        // No image is lost (the Recycle Bin has some), and none is there twice.
+        let mut seen = std::collections::BTreeMap::<u32, Vec<PathBuf>>::new();
+        for path in self.images(self.dir.path(), true) {
+            if path.starts_with(self.dir.path().join("data")) {
+                continue;
+            }
+            match self.id(&path) {
+                Some(id) => seen.entry(id).or_default().push(path),
+                None => return Err(format!("{path:?} is no image made here")),
+            }
+        }
+        for (id, kept) in &self.made {
+            let places = seen.get(id).map_or(0, Vec::len);
+            if places != usize::from(*kept) {
+                return Err(format!(
+                    "image {id} is in {places} places: {:?}",
+                    seen.get(id)
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+fn use_at_random(settings: bool, damage: bool) {
+    let end = Instant::now() + crate::fuzz::seconds();
+    let first = crate::fuzz::seed();
+    let mut round = 0;
+    let standard = serde_json::to_value(crate::model::Settings::default()).unwrap();
+    let mut set = std::collections::BTreeMap::<String, BTreeSet<String>>::new();
+    let mut errors = std::collections::BTreeMap::<String, usize>::new();
+    let mut said = std::collections::BTreeMap::<String, usize>::new();
+    while Instant::now() < end {
+        let seed = first.wrapping_add(round);
+        round += 1;
+        let mut w = World::new(seed, settings);
+        w.damage = damage;
+        let mut steps = 0;
+        while Instant::now() < end && steps < 600 {
+            for _ in 0..w.rng.gen_range(5..40) {
+                w.step();
+                steps += 1;
+            }
+            // The settings are saved and read back as they are.
+            let now = serde_json::to_value(&w.v.lib.settings).unwrap();
+            let read: crate::model::Settings = serde_json::from_value(now.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&read).unwrap(), now, "seed {seed}");
+            for (name, value) in now.as_object().unwrap() {
+                if standard.get(name) != Some(value) {
+                    let values = set.entry(name.clone()).or_default();
+                    values.insert(value.to_string().chars().take(40).collect::<String>());
+                }
+            }
+            let ended = if w.rng.gen_ratio(if damage { 3 } else { 1 }, 4) {
+                w.restart().and_then(|()| w.check())
+            } else {
+                w.check()
+            };
+            if let Err(error) = ended {
+                // All that touched the image named, and the last steps.
+                let name = error
+                    .split('"')
+                    .nth(1)
+                    .and_then(|p| Path::new(p).file_name());
+                let name = name.map(|n| n.to_string_lossy().into_owned());
+                let last = w.log.len().saturating_sub(25);
+                for (n, line) in w.log.iter().enumerate() {
+                    if n >= last || name.as_ref().is_some_and(|name| line.contains(name)) {
+                        println!("  {n} {line}");
+                    }
+                }
+                panic!("seed {seed}, after {steps} steps: {error}");
+            }
+        }
+        for (error, n) in std::mem::take(&mut w.errors) {
+            *errors.entry(error).or_default() += n;
+        }
+        for (text, n) in std::mem::take(&mut w.said) {
+            *said.entry(text).or_default() += n;
+        }
+        println!("seed {seed}: {steps} steps ok");
+    }
+    if settings {
+        println!(
+            "{} of {} settings changed",
+            set.len(),
+            standard.as_object().unwrap().len()
+        );
+        for (name, values) in set {
+            println!("set {name}: {values:?}");
+        }
+    }
+    for (text, n) in said {
+        println!("{n:5} {text}");
+    }
+    for (error, n) in errors {
+        println!("said {n} times: {}", error.replace('\n', " | "));
+    }
+}
+#[test]
+#[ignore = "random use, by hand"]
+fn random_use_of_the_settings_breaks_nothing() {
+    use_at_random(true, false);
+}
+#[test]
+#[ignore = "random use, by hand"]
+fn random_use_keeps_images_marks_and_keywords() {
+    use_at_random(false, false);
+}
+#[test]
+#[ignore = "random use, by hand"]
+fn damage_to_its_own_files_breaks_no_image() {
+    use_at_random(false, true);
+}

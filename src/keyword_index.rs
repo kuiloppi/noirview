@@ -146,14 +146,20 @@ fn cached(entry: crate::catalog::Entry) -> CachedKeywords {
         rating: entry.rating,
     }
 }
+/// The catalogs checked in this run.
+static CHECKED: std::sync::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> =
+    std::sync::Mutex::new(None);
+/// As at the next start: every catalog is checked again.
+#[cfg(test)]
+pub fn check_again() {
+    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
 impl KeywordIndex {
     /// The catalog beside an old keyword index path.
     /// Opens the catalog; once a session it is checked first, and a damaged
     /// one (copied while NoirView was writing it, a crash, a disk fault) is
     /// removed: the keywords are read from the images again.
     fn open_sound(catalog_path: &Path) -> Result<crate::catalog::Catalog> {
-        static CHECKED: std::sync::Mutex<Option<std::collections::HashSet<std::path::PathBuf>>> =
-            std::sync::Mutex::new(None);
         let first = CHECKED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
