@@ -1005,8 +1005,8 @@ impl Trashed {
 /// Paths as Windows compares them: case-insensitive, without `\\?\`.
 fn path_key(p: &Path) -> PathBuf {
     if cfg!(windows) {
-        let s = p.to_string_lossy().replace('/', "\\");
-        s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase().into()
+        let s = crate::model::shown_path(p).replace('/', "\\");
+        s.to_lowercase().into()
     } else {
         p.to_path_buf()
     }

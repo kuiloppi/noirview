@@ -7,7 +7,16 @@
 
 #![allow(clippy::undocumented_unsafe_blocks)]
 
-use std::{cell::RefCell, num::NonZeroU32, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    num::NonZeroU32,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use egui_winit::ActionRequested;
 use glutin::{
@@ -40,6 +49,9 @@ use super::{
     epi_integration, event_loop_context,
     winit_integration::{create_egui_context, EventResult, UserEvent, WinitApp},
 };
+
+/// NoirView patch: a frame has been shown in this run.
+static FRAME_SHOWN: AtomicBool = AtomicBool::new(false);
 
 // ----------------------------------------------------------------------------
 // Types:
@@ -147,7 +159,11 @@ impl<'app> GlowWinitApp<'app> {
         native_options: &mut NativeOptions,
     ) -> Result<(GlutinWindowContext, egui_glow::Painter)> {
         profiling::function_scope!();
-        let window_settings = epi_integration::load_window_settings(storage);
+        // NoirView patch: not the one stored before this was turned off.
+        let window_settings = native_options
+            .persist_window
+            .then(|| epi_integration::load_window_settings(storage))
+            .flatten();
 
         let winit_window_builder = epi_integration::viewport_builder(
             egui_ctx.zoom_factor(),
@@ -728,8 +744,20 @@ impl GlowWinitRunning<'_> {
                     "failed to get current context to swap buffers".to_owned(),
                 ))?;
 
-            gl_surface.swap_buffers(context)?;
+            let swapped = gl_surface.swap_buffers(context);
             frame_timer.resume();
+            // NoirView patch: one frame Windows does not take (a display that
+            // wakes up, a remote desktop that connects) closed the program.
+            // Tried again soon, unless none was ever shown.
+            match swapped {
+                Ok(()) => FRAME_SHOWN.store(true, Ordering::Relaxed),
+                Err(err) if FRAME_SHOWN.load(Ordering::Relaxed) => {
+                    log::warn!("Dropped frame with error: {err}");
+                    let again = Duration::from_millis(500);
+                    integration.egui_ctx.request_repaint_after(again);
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
 
         // give it time to settle:

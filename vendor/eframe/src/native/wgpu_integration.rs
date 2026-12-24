@@ -5,7 +5,16 @@
 //! There is a bunch of improvements we could do,
 //! like removing a bunch of `unwraps`.
 
-use std::{cell::RefCell, num::NonZeroU32, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    num::NonZeroU32,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use egui_winit::ActionRequested;
 use parking_lot::Mutex;
@@ -30,6 +39,12 @@ fn surface_sizes() -> &'static Mutex<HashMap<ViewportId, winit::dpi::PhysicalSiz
         std::sync::OnceLock::new();
     SIZES.get_or_init(Default::default)
 }
+
+/// NoirView patch: what came of the last frame (0: shown).
+static FRAME_SKIPPED: AtomicU8 = AtomicU8::new(0);
+/// The surface did not fit the window any more, or another reason.
+const OUTDATED: u8 = 1;
+const SKIPPED: u8 = 2;
 
 use crate::{
     native::{epi_integration::EpiIntegration, winit_integration::EventResult},
@@ -189,10 +204,19 @@ impl<'app> WgpuWinitApp<'app> {
         builder: ViewportBuilder,
     ) -> crate::Result<&mut WgpuWinitRunning<'app>> {
         profiling::function_scope!();
+        // NoirView patch: a frame the surface had no room for is noted.
+        let mut wgpu_options = self.native_options.wgpu_options.clone();
+        let on_surface_error = wgpu_options.on_surface_error.clone();
+        wgpu_options.on_surface_error = Arc::new(move |error| {
+            let outdated = error == egui_wgpu::wgpu::SurfaceError::Outdated;
+            let what = if outdated { OUTDATED } else { SKIPPED };
+            FRAME_SKIPPED.store(what, Ordering::Relaxed);
+            on_surface_error(error)
+        });
         #[allow(unsafe_code, unused_mut, unused_unsafe)]
         let mut painter = pollster::block_on(egui_wgpu::winit::Painter::new(
             egui_ctx.clone(),
-            self.native_options.wgpu_options.clone(),
+            wgpu_options,
             self.native_options.multisampling.max(1) as _,
             egui_wgpu::depth_format_from_bits(
                 self.native_options.depth_buffer,
@@ -713,6 +737,33 @@ impl WgpuWinitRunning<'_> {
             &textures_delta,
             screenshot_commands,
         );
+        // NoirView patch: egui-wgpu leaves such a frame (every one of a window
+        // minimized on Windows) before it sends what was uploaded and lets go
+        // of the textures no longer used: they stayed in memory for good.
+        let skipped = FRAME_SKIPPED.swap(0, Ordering::Relaxed);
+        if skipped != 0 {
+            if let Some(state) = painter.render_state() {
+                state.queue.submit(std::iter::empty());
+                let mut renderer = state.renderer.write();
+                for id in &textures_delta.free {
+                    renderer.free_texture(id);
+                }
+            }
+            // In sight all the same: tried again soon, and an outdated
+            // surface is set up anew (else no frame would show before the
+            // window's size changes).
+            let size = window.inner_size();
+            if let (false, Some(width), Some(height)) = (
+                window.is_minimized() == Some(true),
+                NonZeroU32::new(size.width),
+                NonZeroU32::new(size.height),
+            ) {
+                if skipped == OUTDATED {
+                    painter.on_window_resized(viewport_id, width, height);
+                }
+                egui_ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
         if viewport_id == ViewportId::ROOT {
             let secs = (paint_started.elapsed().as_secs_f64() - f64::from(vsync_secs)).max(0.0);
             crate::noirview_diag::record_paint_time(&textures_delta, secs * 1000.0);
@@ -949,7 +1000,11 @@ fn create_window(
 ) -> Result<(Window, ViewportBuilder), winit::error::OsError> {
     profiling::function_scope!();
 
-    let window_settings = epi_integration::load_window_settings(storage);
+    // NoirView patch: not the one stored before this was turned off.
+        let window_settings = native_options
+            .persist_window
+            .then(|| epi_integration::load_window_settings(storage))
+            .flatten();
     let viewport_builder = epi_integration::viewport_builder(
         egui_ctx.zoom_factor(),
         event_loop,

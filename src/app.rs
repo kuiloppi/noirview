@@ -779,7 +779,7 @@ enum Panel {
 }
 enum Event {
     /// Copy image: the decoded pixels, ready for the clipboard.
-    CopyImage(Result<egui::ColorImage, String>),
+    CopyImage(Result<Option<egui::ColorImage>, String>),
     Open(PathBuf),
     Destination(PathBuf),
     Tracks(Vec<PathBuf>),
@@ -3445,6 +3445,8 @@ pub struct Viewer {
     info: bool,
     help: bool,
     fullscreen: bool,
+    /// The window has told at the start whether it is in fullscreen.
+    fullscreen_known: bool,
     /// The last viewed images, newest first (right-click menu window).
     recent: std::collections::VecDeque<PathBuf>,
     recent_open: bool,
@@ -3485,6 +3487,8 @@ pub struct Viewer {
     sort_menu: Option<Rect>,
     /// Fullscreen: hides the resting pointer.
     pointer_hider: crate::pointer::Hider,
+    /// Double clicks on the image (fullscreen).
+    double_click: crate::clicks::DoubleClick,
     /// Where the image or the tiles were drawn this frame (none: neither
     /// was): the fullscreen dot or ring is the pointer only there.
     pictures_area: Option<Rect>,
@@ -3870,6 +3874,7 @@ impl Viewer {
             info: false,
             help: false,
             fullscreen: false,
+            fullscreen_known: false,
             recent: Default::default(),
             recent_open: false,
             last_pointer: None,
@@ -3892,6 +3897,7 @@ impl Viewer {
             order_menu: None,
             sort_menu: None,
             pointer_hider: Default::default(),
+            double_click: Default::default(),
             pictures_area: None,
             prompt_window: None,
             prompt_follows: false,
@@ -5558,7 +5564,9 @@ impl Viewer {
                 }
                 Event::CopyImage(result) => match result {
                     Ok(image) => {
-                        ctx.copy_image(image);
+                        if let Some(image) = image {
+                            ctx.copy_image(image);
+                        }
                         self.notify("Image copied");
                     }
                     Err(e) => self.notify(format!("Copy image failed: {e}")),
@@ -8605,7 +8613,7 @@ impl Viewer {
                 ui.id().with("photo"),
                 Sense::click_and_drag(),
             );
-            if response.double_clicked() && self.grid_viewer.is_none() {
+            if self.grid_viewer.is_none() && self.double_click.update(ctx, &response) {
                 self.toggle_fullscreen(ctx);
             }
             response.context_menu(|ui| {
@@ -12579,12 +12587,7 @@ impl Viewer {
         self.notify("Copying image…");
         std::thread::spawn(move || {
             let result = crate::imaging::at_full_size(&path, &settings)
-                .map(|rgba| {
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [rgba.width() as usize, rgba.height() as usize],
-                        rgba.as_raw(),
-                    )
-                })
+                .and_then(crate::clipboard::copy_image)
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::CopyImage(result));
             tx.ctx.request_repaint();
@@ -20341,10 +20344,21 @@ impl eframe::App for Viewer {
             return;
         }
         self.rekey_selections();
+        // Closed in fullscreen, it starts there.
+        if !self.fullscreen_known {
+            if let Some(fullscreen) = ctx.input(|i| i.viewport().fullscreen) {
+                self.fullscreen_known = true;
+                self.fullscreen = fullscreen;
+            }
+        }
+        // Once a frame has been shown (OpenGL can fail at that too); a frame
+        // takes two passes at most.
+        if ctx.cumulative_pass_nr() > 1 {
+            self.check_backend();
+        }
         // After the window's size changes draw once more: the graphics
         // driver can show a frame of the old size (seen on Windows as a
         // transparent strip and clicks below the buttons).
-        self.check_backend();
         let screen = ctx.screen_rect().size();
         if screen != self.last_screen {
             self.last_screen = screen;
@@ -24698,6 +24712,71 @@ mod tests {
         assert!(v.info);
         escape(&mut v);
         assert!(!v.info);
+    }
+    #[test]
+    fn each_double_click_on_the_image_changes_fullscreen() {
+        let ctx = egui::Context::default();
+        let (_dir, images) = tagged_images(1);
+        let mut v = viewer(&ctx);
+        v.files = images.clone().into();
+        v.current = Some(images[0].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        let frame = |v: &mut Viewer, time: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut window = eframe::Frame::_new_kittest();
+            let _ = ctx.run(raw, |ctx| eframe::App::update(v, ctx, &mut window));
+        };
+        let end = Instant::now() + Duration::from_secs(20);
+        while v.image_rect.is_none() {
+            assert!(Instant::now() < end, "the image never showed");
+            std::thread::sleep(Duration::from_millis(5));
+            frame(&mut v, 0., vec![]);
+        }
+        let at = v.image_rect.unwrap().center();
+        frame(&mut v, 0., vec![egui::Event::PointerMoved(at)]);
+        // In and right back out; a slow one; and one just after a click.
+        let clicks = [
+            (1.0, false),
+            (1.15, true),
+            (1.35, true),
+            (1.5, false),
+            (3.0, false),
+            (3.38, true),
+            (5.0, true),
+            (5.5, true),
+            (5.65, false),
+        ];
+        for (time, fullscreen) in clicks {
+            for (pressed, time) in [(true, time - 0.05), (false, time)] {
+                let event = egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(&mut v, time, vec![event]);
+            }
+            assert_eq!(v.fullscreen, fullscreen, "after the click at {time} s");
+        }
+        // Both clicks during one slow frame.
+        let pair = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut v,
+            9.,
+            vec![pair(true), pair(false), pair(true), pair(false)],
+        );
+        assert!(v.fullscreen);
     }
     #[test]
     fn the_look_is_the_same_on_a_light_system() {

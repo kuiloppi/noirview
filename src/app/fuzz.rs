@@ -1002,11 +1002,18 @@ impl World {
             }
             90 => {
                 if let Some(path) = self.some_image() {
-                    let to = path.with_file_name(format!(
-                        "r{}",
-                        path.file_name().unwrap().to_string_lossy()
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    // On Windows, another letter case is the same file.
+                    let to = path.with_file_name(match self.rng.gen_range(0..4) {
+                        0 => name.to_uppercase(),
+                        1 => name.to_lowercase(),
+                        _ => format!("r{name}"),
+                    });
+                    self.note(format!(
+                        "renamed from outside {} to {:?}",
+                        path.display(),
+                        to.file_name().unwrap()
                     ));
-                    self.note(format!("renamed from outside {}", path.display()));
                     let (a, b) = (metadata::sidecar(&path), metadata::sidecar(&to));
                     // (A move under way can have taken it meanwhile.)
                     if std::fs::rename(&path, &to).is_ok() {

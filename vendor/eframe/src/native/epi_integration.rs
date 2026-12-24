@@ -46,6 +46,12 @@ pub fn viewport_builder(
             event_loop,
             viewport_builder,
         );
+        // NoirView patch: put in fullscreen in `EpiIntegration::new`. Asked
+        // for here, the size and place set after it undid it on Windows.
+        #[cfg(feature = "persistence")]
+        {
+            viewport_builder.fullscreen = None;
+        }
         window_settings.inner_size_points()
     } else {
         if let Some(pos) = viewport_builder.position {
@@ -165,6 +171,8 @@ pub struct EpiIntegration {
     can_drag_window: bool,
     #[cfg(feature = "persistence")]
     persist_window: bool,
+    #[cfg(feature = "persistence")]
+    normal_window: NormalWindow,
     app_icon_setter: super::app_icon::AppTitleIconSetter,
 }
 
@@ -182,6 +190,13 @@ impl EpiIntegration {
         >,
         #[cfg(feature = "wgpu")] wgpu_render_state: Option<egui_wgpu::RenderState>,
     ) -> Self {
+        #[cfg(feature = "persistence")]
+        let normal_window = NormalWindow::new(storage.as_deref());
+        #[cfg(feature = "persistence")]
+        if native_options.persist_window && normal_window.last.is_some_and(|w| w.fullscreen) {
+            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
+
         let frame = epi::Frame {
             info: epi::IntegrationInfo { cpu_usage: None },
             storage,
@@ -219,6 +234,8 @@ impl EpiIntegration {
             can_drag_window: false,
             #[cfg(feature = "persistence")]
             persist_window: native_options.persist_window,
+            #[cfg(feature = "persistence")]
+            normal_window,
             app_icon_setter,
             beginning: Instant::now(),
             is_first_frame: true,
@@ -247,6 +264,13 @@ impl EpiIntegration {
         } = event
         {
             self.can_drag_window = true;
+        }
+
+        // NoirView patch: a window only moved draws no frame.
+        #[cfg(feature = "persistence")]
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            self.normal_window
+                .note(self.egui_ctx.zoom_factor(), window, Instant::now());
         }
 
         egui_winit.on_window_event(window, event)
@@ -309,6 +333,9 @@ impl EpiIntegration {
             // We keep hidden until we've painted something. See https://github.com/emilk/egui/pull/2279
             window.set_visible(true);
         }
+        #[cfg(feature = "persistence")]
+        self.normal_window
+            .note(self.egui_ctx.zoom_factor(), window, Instant::now());
     }
 
     // ------------------------------------------------------------------------
@@ -335,11 +362,10 @@ impl EpiIntegration {
             if let Some(window) = _window {
                 if self.persist_window {
                     profiling::scope!("native_window");
-                    epi::set_value(
-                        storage,
-                        STORAGE_WINDOW_KEY,
-                        &WindowSettings::from_window(self.egui_ctx.zoom_factor(), window),
-                    );
+                    let zoom = self.egui_ctx.zoom_factor();
+                    if let Some(settings) = self.normal_window.to_save(zoom, window) {
+                        epi::set_value(storage, STORAGE_WINDOW_KEY, &settings);
+                    }
                 }
             }
             if _app.persist_egui_memory() {
@@ -355,6 +381,120 @@ impl EpiIntegration {
             profiling::scope!("Storage::flush");
             storage.flush();
         }
+    }
+}
+
+/// NoirView patch: what is stored of the window. The same as
+/// [`WindowSettings`], which is read from it, but the size and place are
+/// always those of the ordinary window: a window closed in fullscreen,
+/// maximized or minimized (0 × 0 on Windows) had lost its own.
+#[cfg(feature = "persistence")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+struct SavedWindow {
+    inner_position_pixels: Option<egui::Pos2>,
+    outer_position_pixels: Option<egui::Pos2>,
+    fullscreen: bool,
+    maximized: bool,
+    inner_size_points: Option<egui::Vec2>,
+}
+
+/// NoirView patch: the ordinary window's size and place.
+#[cfg(feature = "persistence")]
+struct NormalWindow {
+    last: Option<SavedWindow>,
+    /// Seen since then, but perhaps on its way to fullscreen: Windows tells
+    /// the new place and size one by one, before the new state.
+    seen: Option<(Instant, SavedWindow)>,
+}
+
+#[cfg(feature = "persistence")]
+impl NormalWindow {
+    fn new(storage: Option<&dyn epi::Storage>) -> Self {
+        let stored = storage.and_then(|s| epi::get_value(s, STORAGE_WINDOW_KEY));
+        Self {
+            last: stored,
+            seen: None,
+        }
+    }
+
+    /// The window as it is, unless it is in fullscreen, maximized or minimized.
+    fn ordinary(zoom: f32, window: &winit::window::Window) -> Option<SavedWindow> {
+        let size = window.inner_size();
+        if size.width == 0
+            || size.height == 0
+            || window.is_minimized() == Some(true)
+            || window.is_maximized()
+            || window.fullscreen().is_some()
+        {
+            return None;
+        }
+        let place = |p: winit::dpi::PhysicalPosition<i32>| egui::pos2(p.x as f32, p.y as f32);
+        let size = size.to_logical::<f32>(zoom as f64 * window.scale_factor());
+        Some(SavedWindow {
+            inner_position_pixels: window.inner_position().ok().map(place),
+            outer_position_pixels: window.outer_position().ok().map(place),
+            fullscreen: false,
+            maximized: false,
+            inner_size_points: Some(egui::vec2(size.width, size.height)),
+        })
+    }
+
+    fn note(&mut self, zoom: f32, window: &winit::window::Window, now: Instant) {
+        self.noted(Self::ordinary(zoom, window), now);
+    }
+
+    fn noted(&mut self, ordinary: Option<SavedWindow>, now: Instant) {
+        // It lasted: not a step on the way to something else.
+        if let Some((since, seen)) = self.seen {
+            if now.duration_since(since) > std::time::Duration::from_millis(300) {
+                self.last = Some(seen);
+            }
+        }
+        match ordinary {
+            Some(window) if self.seen.is_some_and(|(_, seen)| seen == window) => {}
+            other => self.seen = other.map(|window| (now, window)),
+        }
+    }
+
+    fn to_save(&self, zoom: f32, window: &winit::window::Window) -> Option<SavedWindow> {
+        Self::ordinary(zoom, window).or_else(|| {
+            Some(SavedWindow {
+                fullscreen: window.fullscreen().is_some(),
+                maximized: window.is_maximized(),
+                ..self.last?
+            })
+        })
+    }
+}
+
+#[cfg(all(test, feature = "persistence"))]
+mod normal_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_step_on_the_way_to_fullscreen_is_not_the_ordinary_window() {
+        let window = |width| SavedWindow {
+            inner_size_points: Some(egui::vec2(width, 500.0)),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        let mut normal = NormalWindow {
+            last: Some(window(900.0)),
+            seen: None,
+        };
+        normal.noted(Some(window(1000.0)), at(0));
+        assert_eq!(normal.last, Some(window(900.0)));
+        // Much later: the place told of first, then the new state.
+        normal.noted(Some(window(1920.0)), at(9000));
+        normal.noted(None, at(9020));
+        normal.noted(None, at(20000));
+        assert_eq!(normal.last, Some(window(1000.0)));
+        // Straight to it from a window that had not been drawn for long.
+        normal.noted(Some(window(1100.0)), at(21000));
+        normal.noted(None, at(30000));
+        assert_eq!(normal.last, Some(window(1100.0)));
     }
 }
 

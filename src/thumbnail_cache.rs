@@ -169,13 +169,11 @@ impl Pool {
 /// A folder's path as stored with its cache entries (case-insensitive on
 /// Windows).
 pub fn pool_name(path: &Path) -> String {
-    let text = path.to_string_lossy();
     if cfg!(windows) {
-        let text = text.replace('/', "\\");
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        let text = crate::model::shown_path(path).replace('/', "\\");
         text.trim_end_matches('\\').to_lowercase()
     } else {
-        text.trim_end_matches('/').to_string()
+        path.to_string_lossy().trim_end_matches('/').to_string()
     }
 }
 /// A watched folder's share at its limit, or the disk low on space.
