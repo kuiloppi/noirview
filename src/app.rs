@@ -566,6 +566,16 @@ impl FloatLock {
         self.seen = 0;
     }
 }
+/// `NOIRVIEW_FRAME_TRACE`: a frame that took long to prepare is told of.
+struct FrameTime(Instant);
+impl Drop for FrameTime {
+    fn drop(&mut self) {
+        let took = self.0.elapsed().as_millis();
+        if took >= 30 {
+            eprintln!("noirview slow frame: {took} ms");
+        }
+    }
+}
 /// A note placed where it was put (kept in Settings, not in the window's
 /// memory, which a small first frame could move), kept on the screen.
 fn note_area(ctx: &egui::Context, id: Id, at: Pos2, dragging: bool) -> egui::Area {
@@ -5805,11 +5815,15 @@ impl Viewer {
                     } else {
                         String::new()
                     };
+                    let skipped = if report.skipped > 0 {
+                        format!("; skipped {}", report.skipped)
+                    } else {
+                        String::new()
+                    };
                     let back = if report.undo { " back" } else { "" };
                     self.notify(format!(
-                        "Moved {} image(s){back}{to}; skipped {}{missing}{stopped}",
+                        "Moved {} image(s){back}{to}{skipped}{missing}{stopped}",
                         paths.len(),
-                        report.skipped
                     ));
                     if self.move_history.is_some() {
                         self.open_move_history();
@@ -22340,7 +22354,7 @@ mod tests {
         let mut v = viewer(&ctx);
         v.tag_saving = Some((0, 10));
         let id = Id::new(("save_note", v.note_layout));
-        let mut frame = |tags: Option<Rect>, v: &mut Viewer| {
+        let frame = |tags: Option<Rect>, v: &mut Viewer| {
             ctx.begin_pass(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
                 ..Default::default()
@@ -27212,16 +27226,5 @@ mod tests {
         assert!(v.loading && v.view_pending);
         assert_eq!(v.current, Some("chosen.jpg".into()));
         assert_eq!(v.nav.history_limit(), 24);
-    }
-}
-
-/// `NOIRVIEW_FRAME_TRACE`: a frame that took long to prepare is told of.
-struct FrameTime(Instant);
-impl Drop for FrameTime {
-    fn drop(&mut self) {
-        let took = self.0.elapsed().as_millis();
-        if took >= 30 {
-            eprintln!("noirview slow frame: {took} ms");
-        }
     }
 }

@@ -75,6 +75,8 @@ pub fn add(dir: &Path, record: Record, keep: usize) -> Result<()> {
 pub fn forget(dir: &Path, at: i64, back: &[PathBuf]) -> Result<()> {
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut records = read(dir);
+    // (A set: a move can have tens of thousands of images.)
+    let back: std::collections::HashSet<&PathBuf> = back.iter().collect();
     for r in records.iter_mut().filter(|r| r.at == at) {
         r.items.retain(|(_, b)| !back.contains(b));
     }

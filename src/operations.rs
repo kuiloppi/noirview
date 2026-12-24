@@ -3,6 +3,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -699,22 +700,55 @@ fn recover_journal(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<(
 pub fn recycle(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     let mut done = vec![];
     let mut errors = vec![];
-    for p in paths {
-        let mut batch = vec![p.clone()];
-        let side = crate::metadata::sidecar(p);
-        if side.exists() {
-            batch.push(side);
+    // Many at a time: on Windows each call is an operation of the shell's.
+    for some in paths.chunks(100) {
+        let (there, gone): (Vec<PathBuf>, Vec<PathBuf>) =
+            some.iter().cloned().partition(|p| p.exists());
+        let together = there.len() > 1;
+        if together && trash::delete_all(with_sidecars(&there)).is_ok() {
+            done.extend(there);
+        } else {
+            // One by one, to tell which cannot be deleted and why.
+            for p in &there {
+                if !together || p.exists() {
+                    recycle_one(p, &mut done, &mut errors);
+                    continue;
+                }
+                // This one went before another failed.
+                let side = crate::metadata::sidecar(p);
+                if side.exists() {
+                    let _ = trash::delete(side);
+                }
+                done.push(p.clone());
+            }
         }
-        match trash::delete_all(&batch) {
-            Ok(_) => done.push(p.clone()),
-            Err(_) if !p.exists() => errors.push(format!(
-                "The image is no longer in its folder: {}",
-                p.display()
-            )),
-            Err(e) => errors.push(format!("{}: {e}", p.display())),
+        for p in &gone {
+            recycle_one(p, &mut done, &mut errors);
         }
     }
     (done, errors)
+}
+fn with_sidecars(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut all = Vec::with_capacity(paths.len());
+    for p in paths {
+        all.push(p.clone());
+        let side = crate::metadata::sidecar(p);
+        if side.exists() {
+            all.push(side);
+        }
+    }
+    all
+}
+fn recycle_one(p: &Path, done: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+    let p = p.to_path_buf();
+    match trash::delete_all(with_sidecars(std::slice::from_ref(&p))) {
+        Ok(_) => done.push(p),
+        Err(_) if !p.exists() => errors.push(format!(
+            "The image is no longer in its folder: {}",
+            p.display()
+        )),
+        Err(e) => errors.push(format!("{}: {e}", p.display())),
+    }
 }
 /// Moves `paths` (and their sidecars) back from the Recycle Bin: for each,
 /// the newest trashed item with that original path deleted at `since`
@@ -774,7 +808,8 @@ fn restore_from_bins(
     paths: &[PathBuf],
     since: i64,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut records = vec![];
+    // By the original path: the bin may hold thousands, and so may `paths`.
+    let mut records: HashMap<PathBuf, Vec<(i64, PathBuf, PathBuf)>> = HashMap::new();
     for bin in bins {
         let Ok(entries) = fs::read_dir(bin) else {
             continue;
@@ -789,20 +824,20 @@ fn restore_from_bins(
                 continue;
             };
             if at >= since - 5 {
-                records.push((original, at, e.path(), bin.join(format!("$R{rest}"))));
+                let data = bin.join(format!("$R{rest}"));
+                (records.entry(path_key(&original)).or_default()).push((at, e.path(), data));
             }
         }
     }
     let newest = |wanted: &Path| {
-        records
-            .iter()
-            .filter(|(original, _, _, data)| same_path(original, wanted) && data.exists())
-            .max_by_key(|(_, at, _, _)| *at)
+        (records.get(&path_key(wanted)).into_iter().flatten())
+            .filter(|(_, _, data)| data.exists())
+            .max_by_key(|(at, _, _)| *at)
     };
     let mut done = vec![];
     let mut rest = vec![];
     for p in paths {
-        let Some((_, _, info, data)) = newest(p).filter(|_| !p.exists()) else {
+        let Some((_, info, data)) = newest(p).filter(|_| !p.exists()) else {
             rest.push(p.clone());
             continue;
         };
@@ -812,7 +847,7 @@ fn restore_from_bins(
         }
         let _ = fs::remove_file(info);
         let side = crate::metadata::sidecar(p);
-        if let Some((_, _, info, data)) = newest(&side).filter(|_| !side.exists()) {
+        if let Some((_, info, data)) = newest(&side).filter(|_| !side.exists()) {
             if fs::rename(data, &side).is_ok() {
                 let _ = fs::remove_file(info);
             }
@@ -854,6 +889,7 @@ fn restore_through_trash(paths: &[PathBuf], since: i64) -> (Vec<PathBuf>, Vec<St
             Ok(items) => items,
             Err(e) => return (vec![], vec![format!("Cannot read the Recycle Bin: {e}")]),
         };
+        let items = Trashed::new(items, since);
         let mut done = vec![];
         let mut errors = vec![];
         for p in paths {
@@ -863,7 +899,7 @@ fn restore_through_trash(paths: &[PathBuf], since: i64) -> (Vec<PathBuf>, Vec<St
             if !side.exists() {
                 wanted.push(side);
             }
-            let picked = newest_trashed(&items, &wanted, since);
+            let picked = items.newest(&wanted);
             if !picked.iter().any(|i| same_path(&i.original_path(), p)) {
                 errors.push(format!("{}: not in the Recycle Bin", p.display()));
                 continue;
@@ -888,36 +924,44 @@ fn restore_through_trash(paths: &[PathBuf], since: i64) -> (Vec<PathBuf>, Vec<St
         )
     }
 }
-/// For each wanted path, the newest trashed item with that original path
-/// deleted at `since` or later (5 s slack for clock rounding).
+/// The trashed items deleted at `since` or later (5 s slack for clock
+/// rounding), by their original path.
 #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
-fn newest_trashed(
-    items: &[trash::TrashItem],
-    wanted: &[PathBuf],
-    since: i64,
-) -> Vec<trash::TrashItem> {
-    wanted
-        .iter()
-        .filter_map(|w| {
-            items
-                .iter()
-                .filter(|i| i.time_deleted >= since - 5 && same_path(&i.original_path(), w))
-                .max_by_key(|i| i.time_deleted)
-                .cloned()
-        })
-        .collect()
-}
-/// Paths compared as Windows does: case-insensitive, without `\\?\`.
-fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        let norm = |p: &Path| {
-            let s = p.to_string_lossy().replace('/', "\\");
-            s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase()
-        };
-        norm(a) == norm(b)
-    } else {
-        a == b
+struct Trashed(HashMap<PathBuf, Vec<trash::TrashItem>>);
+#[cfg(any(windows, all(unix, not(target_os = "macos"))))]
+impl Trashed {
+    fn new(items: Vec<trash::TrashItem>, since: i64) -> Self {
+        let mut by_path: HashMap<_, Vec<_>> = HashMap::new();
+        for item in items {
+            if item.time_deleted >= since - 5 {
+                let key = path_key(&item.original_path());
+                by_path.entry(key).or_default().push(item);
+            }
+        }
+        Self(by_path)
     }
+    /// For each wanted path, the newest item.
+    fn newest(&self, wanted: &[PathBuf]) -> Vec<trash::TrashItem> {
+        wanted
+            .iter()
+            .filter_map(|w| {
+                let items = self.0.get(&path_key(w))?;
+                items.iter().max_by_key(|i| i.time_deleted).cloned()
+            })
+            .collect()
+    }
+}
+/// Paths as Windows compares them: case-insensitive, without `\\?\`.
+fn path_key(p: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let s = p.to_string_lossy().replace('/', "\\");
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase().into()
+    } else {
+        p.to_path_buf()
+    }
+}
+fn same_path(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
 }
 #[cfg(test)]
 mod tests {
@@ -993,6 +1037,42 @@ mod tests {
         assert!(errors[0].contains("i0.jpg"));
         assert!(!files[1].exists() && !files[2].exists());
         assert!(!journal.exists(), "asked once, not at every start");
+    }
+    /// Uses the real Recycle Bin / trash: run by hand
+    /// (`cargo test -- --ignored many_images_are_recycled`).
+    #[test]
+    #[ignore]
+    fn many_images_are_recycled_and_come_back() {
+        let base = directories::BaseDirs::new().unwrap();
+        let d = tempfile::tempdir_in(base.home_dir()).unwrap();
+        let images: Vec<PathBuf> = (0..250)
+            .map(|i| d.path().join(format!("noirview-recycle-test-{i}.jpg")))
+            .collect();
+        for p in &images {
+            fs::write(p, p.file_name().unwrap().as_encoded_bytes()).unwrap();
+        }
+        let side = crate::metadata::sidecar(&images[7]);
+        fs::write(&side, b"<x/>").unwrap();
+        // One gone before: the others go all the same.
+        fs::remove_file(&images[120]).unwrap();
+        let since = chrono::Utc::now().timestamp();
+        let started = std::time::Instant::now();
+        let (done, errors) = recycle(&images);
+        println!("deleted in {:?}", started.elapsed());
+        assert_eq!((done.len(), errors.len()), (249, 1), "{errors:?}");
+        assert!(errors[0].contains("no longer in its folder"));
+        assert!(images.iter().all(|p| !p.exists()) && !side.exists());
+        let started = std::time::Instant::now();
+        let (back, errors) = restore_deleted(&done, since);
+        println!("restored in {:?}", started.elapsed());
+        assert_eq!((back.len(), errors.len()), (249, 0), "{errors:?}");
+        for p in &done {
+            assert_eq!(
+                fs::read(p).unwrap(),
+                p.file_name().unwrap().as_encoded_bytes()
+            );
+        }
+        assert!(side.exists());
     }
     /// Uses the real Recycle Bin / trash: run by hand
     /// (`cargo test -- --ignored a_recycled_image_comes_back`).
@@ -1156,14 +1236,15 @@ mod tests {
             item("/q", "a.jpg", 600),
         ];
         let wanted = [PathBuf::from("/p/a.jpg"), PathBuf::from("/p/a.xmp")];
-        let picked = newest_trashed(&items, &wanted, 498);
+        let items = Trashed::new(items, 498);
+        let picked = items.newest(&wanted);
         let ids: Vec<_> = picked
             .iter()
             .map(|i| i.id.to_string_lossy().into_owned())
             .collect();
         assert_eq!(ids, ["/p/a.jpg@500", "/p/a.xmp@500"]);
         // Deleted before the last deletion: not restored.
-        assert!(newest_trashed(&items, &[PathBuf::from("/p/b.jpg")], 498).is_empty());
+        assert!(items.newest(&[PathBuf::from("/p/b.jpg")]).is_empty());
     }
     #[test]
     fn numbering_replaces_entire_stem_preserves_extension_and_continues_max() {

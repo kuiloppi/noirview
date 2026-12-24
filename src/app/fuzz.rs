@@ -1057,9 +1057,10 @@ fn use_at_random(settings: bool, damage: bool) {
                     }
                     if n >= last || name.as_ref().is_some_and(|name| line.contains(name)) {
                         // With the steps that led to it.
-                        for before in step.saturating_sub(4).max(told)..n {
-                            if !w.log[before].starts_with("    ") {
-                                println!("  {before} {}", w.log[before]);
+                        let from = step.saturating_sub(4).max(told);
+                        for (before, line) in w.log.iter().enumerate().take(n).skip(from) {
+                            if !line.starts_with("    ") {
+                                println!("  {before} {line}");
                             }
                         }
                         println!("  {n} {line}");

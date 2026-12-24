@@ -48,6 +48,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Get-Content $log; throw "uninstall failed" }
           if (Get-Service NoirViewUsn -ErrorAction SilentlyContinue) { throw "service still present" }
           if (Test-Path (Join-Path $env:ProgramFiles "NoirView/noirview-usn.exe")) { throw "copy still present" }
+      - name: Recycle Bin (delete and restore 250 files)
+        run: cargo test --locked recycled -- --ignored --nocapture
       - name: Thumbnail benchmark (decode and resize)
         run: cargo test --release --locked bench_thumbnails -- --ignored --nocapture
       - name: PNG and full-view benchmark (0.1.30 steps against current)
