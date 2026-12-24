@@ -1525,6 +1525,8 @@ impl Hover {
 /// screen (deleted ones with a red overlay) until the page changes.
 struct GridGhosts {
     page: Vec<PathBuf>,
+    /// Kept for a deletion that is asked about or runs: none is made yet.
+    waiting: bool,
     deleted: HashSet<PathBuf>,
     /// Thumbnails of the deleted images, kept so the overlay covers the image.
     textures: HashMap<PathBuf, (egui::TextureHandle, [u32; 2])>,
@@ -2203,6 +2205,15 @@ fn arrow_mark(ui: &mut egui::Ui) -> egui::Response {
     p.line_segment([Pos2::new(r - 3., y - 3.), Pos2::new(r, y)], stroke);
     p.line_segment([Pos2::new(r - 3., y + 3.), Pos2::new(r, y)], stroke);
     response
+}
+/// Favorite and Elite after a click on one of their boxes: an Elite image is
+/// a Favorite too, and Favorite clicked on one makes it only a Favorite (as in
+/// the tag bar).
+fn marks_chosen(old: (bool, bool), clicked: (bool, bool)) -> (bool, bool) {
+    match (old, clicked) {
+        ((true, true), (false, true)) => (true, false),
+        (_, (favorite, elite)) => (favorite || elite, elite),
+    }
 }
 /// NoirView's own look: colours, and the room in and around buttons.
 fn set_app_style(ctx: &egui::Context) {
@@ -4270,8 +4281,8 @@ impl Viewer {
         self.open_request(path, force, None);
     }
     /// Opens `folder` showing `image`: an image in a subfolder stays in the
-    /// folder (with its subfolders), where opening the image itself would open
-    /// the subfolder.
+    /// folder (if opened with its subfolders), where opening the image itself
+    /// would open the subfolder.
     fn open_in(&mut self, folder: PathBuf, image: PathBuf) {
         self.open_request(folder, false, Some(image));
     }
@@ -4340,7 +4351,9 @@ impl Viewer {
     fn in_open_list(&self, path: &Path) -> bool {
         match (&self.library, &self.folder) {
             (Some(roots), _) => crate::folder::in_roots(roots, path),
-            (None, Some(folder)) => crate::model::path_under(path, folder),
+            (None, Some(folder)) => {
+                crate::folder::in_roots(&[(folder.clone(), self.folder_deep)], path)
+            }
             _ => false,
         }
     }
@@ -4431,6 +4444,19 @@ impl Viewer {
             self.respell_favorite(&given, &path);
         }
         let image = image.map(|image| crate::model::real_path(&image));
+        let roots = [(path.clone(), self.lib.settings.recursive)];
+        let (path, image) = match image {
+            // In a subfolder, and the folder opens without them: the
+            // image is what was asked for, so its own folder opens.
+            Some(image)
+                if crate::model::path_under(&image, &path)
+                    && !crate::folder::in_roots(&roots, &image)
+                    && image.is_file() =>
+            {
+                (image, None)
+            }
+            image => (path, image),
+        };
         let preferred = if path.is_file() {
             Some(path.clone())
         } else {
@@ -4905,10 +4931,13 @@ impl Viewer {
                 }
                 Update::ImagesChangedAll => {
                     self.images.invalidate();
+                    self.generation = None;
                     self.magnifier.reset();
                 }
                 Update::ImagesChanged(paths) => {
                     self.images.invalidate_paths(&paths);
+                    // Its prompt too: made again under the same name.
+                    self.generation.take_if(|(p, _)| paths.contains(p));
                     if self.current.as_ref().is_some_and(|p| paths.contains(p)) {
                         self.magnifier.reset();
                     }
@@ -4928,7 +4957,12 @@ impl Viewer {
                     self.index_progress = None;
                     self.last_index = Some(progress);
                     if progress.failed > 0 {
-                        self.notify(format!("Index ready: {} image(s); keywords unreadable for {}. Images can still be browsed.",progress.total,progress.failed));
+                        // (Those read now can be fewer than the folder has.)
+                        self.notify(format!(
+                            "Keywords cannot be read from {} of the {} images. They can still be browsed.",
+                            progress.failed,
+                            self.files.len().max(progress.total)
+                        ));
                     }
                 }
                 Update::Warning(message) => self.notify(message),
@@ -5326,6 +5360,7 @@ impl Viewer {
         {
             self.grid_ghosts = Some(GridGhosts {
                 page: self.ghost_page(),
+                waiting: true,
                 deleted: HashSet::new(),
                 textures: HashMap::new(),
                 start: self.grid_start,
@@ -5386,6 +5421,7 @@ impl Viewer {
             if !deleted.is_empty() {
                 self.grid_ghosts = Some(GridGhosts {
                     page,
+                    waiting: false,
                     deleted,
                     textures,
                     start,
@@ -5475,6 +5511,8 @@ impl Viewer {
                             }
                         }
                         Ok(_) => {}
+                        // (Told of when something here waits for it.)
+                        Err(error) if error == crate::state::OTHER_WINDOW => {}
                         Err(error) => {
                             self.notify(format!("File identity check unavailable: {error}"))
                         }
@@ -7066,12 +7104,12 @@ impl Viewer {
                 .collect();
             self.save_marks(&marked);
         }
-        let mut added = false;
+        let mut added = vec![];
         for p in &done {
             let inside = self.in_open_list(p);
             if inside && !self.files.contains(p) {
                 self.files.push(p.clone());
-                added = true;
+                added.push(p.clone());
             }
         }
         if let Some(first) = done.first().filter(|p| self.files.contains(p)) {
@@ -7083,9 +7121,10 @@ impl Viewer {
                 self.grid_jump_any = true;
             }
         }
-        if added {
+        if !added.is_empty() {
             self.sort_files();
         }
+        self.folders.joined(added);
         self.rebuild();
         self.changed();
         if !done.is_empty() {
@@ -8207,6 +8246,8 @@ impl Viewer {
     }
     fn central(&mut self, ctx: &egui::Context) {
         self.pictures_area = None;
+        // (Not left from the frame before when the grid is empty now.)
+        self.grid_tiles.clear();
         let grid_tiles = self.grid && self.grid_viewer.is_none();
         if grid_tiles || self.current.is_none() || self.visible.is_empty() {
             self.magnifier.reset();
@@ -8916,6 +8957,7 @@ impl Viewer {
         }
         // The controls may have changed the page or its size: pick the tiles
         // afterwards so this frame draws (and times) the page now selected.
+        self.settle_ghosts();
         let count = self.shown_count();
         let all = self.move_grid_all();
         if !all {
@@ -8924,9 +8966,6 @@ impl Viewer {
                 .min(self.visible.len().saturating_sub(1) / count * count);
         }
         // The scrolling grid shows them too, until it is scrolled.
-        if all {
-            self.settle_ghosts();
-        }
         let ghosts = self
             .grid_ghosts
             .as_ref()
@@ -10902,12 +10941,19 @@ impl Viewer {
     /// were laid out at the deletion (going back to the list's own rows
     /// would move every tile by the images deleted, or show a row again).
     /// A page left another way (the bar, keys, Go to) is given up.
+    /// So is one whose deletion was not made (the question closed), and one
+    /// with an image the list no longer has: a filter leaves it out now, or
+    /// another program took it.
     fn settle_ghosts(&mut self) {
-        if self
-            .grid_ghosts
-            .as_ref()
-            .is_some_and(|g| g.start != self.grid_start)
-        {
+        let Some(g) = &self.grid_ghosts else {
+            return;
+        };
+        // The images of a deletion under way can leave the list before it ends.
+        let deleting = self.busy || matches!(self.dialog, Some(Dialog::Delete(_)));
+        let left =
+            |p: &PathBuf| !g.deleted.contains(p) && self.visible.position_of_path(p).is_none();
+        let over = !deleting && !self.view_pending && (g.waiting || g.page.iter().any(left));
+        if over || (self.move_grid_all() && g.start != self.grid_start) {
             self.grid_ghosts = None;
         }
     }
@@ -18011,7 +18057,7 @@ ui.horizontal(|ui|{if self.hover.button(ui,"Remove",false,true,true){self.remove
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Delete(paths)=>{ui.heading("Move to Recycle Bin?");
 ui.label(format!("{} image(s) and their metadata sidecars will be moved to Recycle Bin.",paths.len()));for line in delete_dialog_lines(&paths){ui.label(line);}ui.horizontal(|ui|{if self.hover.button(ui,"Move to Recycle Bin",false,!self.busy && !self.view_pending,true){self.delete(paths);close=true;}
-if self.hover.button(ui,"Cancel",false,true,false){if self.grid_ghosts.as_ref().is_some_and(|g|g.deleted.is_empty()){self.grid_ghosts=None;}close=true;}});},
+if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::RestoreDeleted(paths)=>{ui.heading("Restore from Recycle Bin?");
 ui.label(format!("{} image(s) deleted last will be moved back to their folders.",paths.len()));for line in delete_dialog_lines(&paths){ui.label(line);}ui.horizontal(|ui|{if self.hover.button(ui,"Restore",false,!self.busy && !self.view_pending,false){self.restore_deleted();close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
@@ -18997,11 +19043,9 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                         self.hover.check(ui, &mut m.favorite, "Favorite");
                         self.hover.check(ui, &mut m.elite, "Elite");
                     });
-                    if m.elite {
-                        m.favorite = true;
-                    }
-                    if old != (m.favorite, m.elite) {
-                        self.set_marks(&p, m.favorite, m.elite);
+                    let new = marks_chosen(old, (m.favorite, m.elite));
+                    if old != new {
+                        self.set_marks(&p, new.0, new.1);
                     }
                     if self.hover.button(
                         ui,
@@ -20980,6 +21024,10 @@ mod tests {
         v.lib.settings.gestures = false;
         right_drag(&ctx, &mut v, Pos2::new(200., 300.), Pos2::new(400., 310.));
         assert!(v.grid_viewer.is_none());
+        // The grid emptied: no tile of the frame before is left to open.
+        v.visible = Vec::<PathBuf>::new().into();
+        let _ = ctx.run(Default::default(), |ctx| v.central(ctx));
+        assert!(v.grid_tiles.is_empty());
     }
     #[test]
     fn normal_mode_keeps_or_clears_the_selection_and_it_can_be_remembered() {
@@ -21063,6 +21111,117 @@ mod tests {
         assert_eq!(tags, HashSet::from([a.clone()]));
         v.toggle_grid_normal();
         assert!(!v.tag_mode);
+    }
+    /// A folder opened without its subfolders lists none of their images,
+    /// and one of them that is to be shown is shown all the same.
+    #[test]
+    fn the_prompt_of_an_image_made_again_under_its_name_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::model::real_path(dir.path());
+        let a = folder.join("a.png");
+        let save = |side: u32| {
+            let part = folder.join("a.part");
+            image::RgbImage::new(side, side)
+                .save_with_format(&part, image::ImageFormat::Png)
+                .unwrap();
+            std::fs::rename(&part, &a).unwrap();
+        };
+        save(4);
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.open(folder.clone());
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut made_again = false;
+        loop {
+            v.poll(&ctx);
+            v.retire.pump();
+            v.begin_open();
+            v.poll_folder(&ctx);
+            v.poll_view(&ctx);
+            if v.pending_open.is_none() && v.last_index.is_some() && !made_again {
+                v.generation = Some((a.clone(), None));
+                save(9);
+                made_again = true;
+            }
+            if made_again && v.generation.is_none() {
+                break;
+            }
+            assert!(Instant::now() < end, "the old prompt is kept");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[test]
+    fn an_image_of_a_subfolder_is_not_listed_with_the_folder_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::model::real_path(dir.path());
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        let (a, b) = (folder.join("a.png"), folder.join("sub").join("b.png"));
+        for path in [&a, &b] {
+            image::RgbImage::new(4, 4).save(path).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let pump = |v: &mut Viewer| {
+            let end = Instant::now() + Duration::from_secs(15);
+            loop {
+                v.poll(&ctx);
+                v.retire.pump();
+                v.begin_open();
+                v.poll_folder(&ctx);
+                v.poll_view(&ctx);
+                if v.pending_open.is_none() && v.last_index.is_some() && !v.view_pending {
+                    break;
+                }
+                assert!(Instant::now() < end, "the folder did not open");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for deep in [false, true] {
+            let mut v = viewer(&ctx);
+            v.lib.settings.recursive = deep;
+            v.open(folder.clone());
+            pump(&mut v);
+            assert_eq!(v.files.len(), if deep { 2 } else { 1 });
+            // Brought back from the Recycle Bin.
+            v.files.retain(|p| p != &b);
+            v.rebuild();
+            finish_view(&mut v, &ctx);
+            v.restored(vec![b.clone()], vec![]);
+            finish_view(&mut v, &ctx);
+            assert_eq!(v.files.contains(&b), deep);
+            assert_eq!(v.current.as_ref() == Some(&b), deep);
+            // Chosen in Recently viewed.
+            v.current = Some(a.clone());
+            v.show_recent(b.clone());
+            if v.pending_open.is_some() {
+                v.last_index = None;
+                pump(&mut v);
+            }
+            let shown = |v: &Viewer| {
+                assert_eq!(v.current.as_ref(), Some(&b));
+                assert_eq!(v.files.len(), if deep { 2 } else { 1 });
+                assert!(v.files.contains(&b));
+                let opened = if deep {
+                    folder.as_path()
+                } else {
+                    b.parent().unwrap()
+                };
+                assert_eq!(v.folder.as_deref(), Some(opened));
+            };
+            shown(&v);
+            // The image shown at the last close, when the folder was open
+            // with its subfolders.
+            let mut lib = Library {
+                last_folder: Some(folder.clone()),
+                last_image: Some(b.clone()),
+                ..Default::default()
+            };
+            lib.settings.recursive = deep;
+            let mut v = viewer(&ctx);
+            v.lib = lib;
+            assert!(v.reopen_last());
+            pump(&mut v);
+            shown(&v);
+        }
     }
     #[test]
     fn one_kind_of_choosing_is_on_at_a_time() {
@@ -21391,12 +21550,54 @@ mod tests {
             .collect::<Vec<_>>()
             .into();
         v.move_grid_scroll = 0.;
+        v.busy = true;
         v.settle_ghosts();
         assert!(v.grid_ghosts.is_some(), "kept while the deletion runs");
+        v.busy = false;
         v.remove_from_view(&gone);
         let g = v.grid_ghosts.as_ref().unwrap();
         assert_eq!(g.deleted, gone.iter().cloned().collect());
         assert!(g.page.contains(&gone[0]));
+    }
+    #[test]
+    fn the_marked_page_goes_with_an_image_a_filter_leaves_out_or_a_question_closed() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 6);
+        let paths: Vec<PathBuf> = v.files.iter().map(|p| p.to_path_buf()).collect();
+        let frame = |v: &mut Viewer| {
+            finish_view(v, &ctx);
+            let _ = ctx.run(Default::default(), |ctx| v.central(ctx));
+            let tiles = v.grid_tiles.iter().map(|(_, p)| p.clone());
+            tiles.collect::<Vec<_>>()
+        };
+        v.grid = true;
+        v.lib.settings.grid_round_full = false;
+        v.lib.settings.thumbnail_count = 12;
+        v.lib.settings.marks_in_images = false;
+        v.mark_paths(&paths, false, true);
+        v.filter.favorite = true;
+        v.rebuild();
+        assert_eq!(frame(&mut v), paths);
+        // Deleted: the page stays, the image marked in its place.
+        v.remove_from_view(std::slice::from_ref(&paths[1]));
+        let shown = frame(&mut v);
+        assert!(v.grid_ghosts.is_some());
+        assert!(shown.contains(&paths[2]) && shown.contains(&paths[5]));
+        // No Favorite any more: the filter leaves it out of this page too.
+        v.remove_marks(std::slice::from_ref(&paths[2]));
+        let shown = frame(&mut v);
+        assert_eq!(
+            shown,
+            [&paths[0], &paths[3], &paths[4], &paths[5]].map(Clone::clone)
+        );
+        // The question about a deletion closed (Escape): the page is not kept.
+        v.lib.settings.confirm_delete = true;
+        v.request_delete(vec![paths[3].clone()]);
+        let _ = frame(&mut v);
+        assert!(v.grid_ghosts.is_some() && v.dialog.is_some());
+        v.dialog = None;
+        let _ = frame(&mut v);
+        assert!(v.grid_ghosts.is_none());
     }
     #[test]
     fn deleted_tiles_stay_until_the_page_changes_and_next_page_skips_nothing() {
@@ -25816,6 +26017,16 @@ mod tests {
         assert!(!v.bar);
     }
     #[test]
+    fn favorite_clicked_on_an_elite_image_makes_it_only_a_favorite() {
+        let (none, favorite, elite) = ((false, false), (true, false), (true, true));
+        assert_eq!(marks_chosen(none, favorite), favorite);
+        assert_eq!(marks_chosen(none, (false, true)), elite);
+        assert_eq!(marks_chosen(favorite, none), none);
+        assert_eq!(marks_chosen(favorite, elite), elite);
+        assert_eq!(marks_chosen(elite, favorite), favorite);
+        assert_eq!(marks_chosen(elite, (false, true)), favorite);
+    }
+    #[test]
     fn the_buttons_of_settings_are_in_view_in_the_smallest_window() {
         fn find(shape: &egui::Shape, words: &str, found: &mut Option<Rect>) {
             match shape {
@@ -26877,7 +27088,18 @@ mod tests {
                 {
                     break;
                 }
-                assert!(Instant::now() < end, "the folder did not open");
+                assert!(
+                    Instant::now() < end,
+                    "the folder did not open: opening {:?}, indexed {}, view pending {}, sorting {}, jump {:?}, loading {}, {} of {}",
+                    v.pending_open,
+                    v.last_index.is_some(),
+                    v.view_pending,
+                    v.sorting,
+                    v.grid_jump_to,
+                    v.loading,
+                    v.visible.len(),
+                    v.files.len()
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
         };

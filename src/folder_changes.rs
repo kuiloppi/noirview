@@ -28,6 +28,8 @@ pub(super) struct Changes {
     pub members: HashSet<PathBuf>,
     pub rescan: bool,
     pub refresh_all: bool,
+    /// The open list put images on by itself: they are looked at.
+    look: bool,
     pub warning: Option<String>,
     /// Why the folder is listed or read again (the diagnostic log).
     pub reason: Option<String>,
@@ -37,6 +39,7 @@ impl Changes {
     fn any(&self) -> bool {
         self.rescan
             || self.refresh_all
+            || self.look
             || !self.dirty.is_empty()
             || !self.members.is_empty()
             || self.warning.is_some()
@@ -198,6 +201,13 @@ impl ChangeInbox {
                 pixels.since.get_or_insert(Instant::now());
             }
         }
+        pending.since.get_or_insert(Instant::now());
+        drop(pending);
+        let _ = self.tx.try_send(());
+    }
+    pub fn look(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.look = true;
         pending.since.get_or_insert(Instant::now());
         drop(pending);
         let _ = self.tx.try_send(());

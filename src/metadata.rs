@@ -607,15 +607,16 @@ fn found_in<R: std::io::Read + std::io::Seek>(
             let mut file = open()?;
             let mut head = Vec::with_capacity(HEAD as usize);
             file.by_ref().take(HEAD).read_to_end(&mut head)?;
+            ensure!(!head.is_empty(), EMPTY);
             file.rewind()?;
             match kind(ext, &head) {
-                "png" => png_stream(&mut file)?,
+                "png" => png_stream(&mut file).map_err(cut_short)?,
                 "jpg" => {
-                    let (xmp, words) = jpeg_stream(&mut file)?;
+                    let (xmp, words) = jpeg_stream(&mut file).map_err(cut_short)?;
                     found.tags.extend(words);
                     xmp
                 }
-                "webp" => webp_stream(&mut file)?,
+                "webp" => webp_stream(&mut file).map_err(cut_short)?,
                 _ => None,
             }
         }
@@ -626,6 +627,18 @@ fn found_in<R: std::io::Read + std::io::Seek>(
         found.rating = rating_of(&bytes);
     }
     Ok(found)
+}
+const EMPTY: &str = "The image file is empty";
+/// "failed to fill whole buffer" says nothing of the image.
+fn cut_short(error: anyhow::Error) -> anyhow::Error {
+    // (Told by several decoders, each with an error type of its own.)
+    let ended = std::io::Read::read_exact(&mut std::io::empty(), &mut [0])
+        .is_err_and(|e| format!("{error:#}").contains(&e.to_string()));
+    if ended {
+        anyhow::anyhow!("The image file is cut short")
+    } else {
+        error
+    }
 }
 /// Keywords and the rating of images with this extension are in the image.
 fn embeds(ext: &str) -> bool {
@@ -767,6 +780,7 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
     let side = sidecar(path);
     let old_side = side_bytes(&side)?;
     let ext = extension(path);
+    ensure!(!original.is_empty() || !embeds(&ext), EMPTY);
     let ext = kind(&ext, &original[..original.len().min(HEAD as usize)]);
     let mut jpeg_digest = None;
     let output = match ext {
@@ -870,7 +884,8 @@ fn write_with_check(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Re
                 std::io::Cursor::new(&original),
                 image::ImageFormat::WebP,
             )
-            .into_dimensions()?;
+            .into_dimensions()
+            .map_err(|e| cut_short(e.into()))?;
             ensure!(
                 w > 0 && h > 0 && w <= 0x1000000 && h <= 0x1000000,
                 "WebP dimensions out of range"
@@ -1538,6 +1553,97 @@ mod tests {
                     .position(|e| *e == ext)
                     .unwrap())
             );
+        }
+    }
+    #[test]
+    fn a_broken_image_says_what_is_wrong_and_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let words = BTreeSet::from(["a".to_owned()]);
+        for ext in ["png", "jpg", "jpeg", "webp"] {
+            let path = dir.path().join(format!("a.{ext}"));
+            image::RgbImage::new(40, 40).save(&path).unwrap();
+            let whole = fs::read(&path).unwrap();
+            for end in [0, 5, 10, 14, 30, whole.len() / 2] {
+                fs::write(&path, &whole[..end]).unwrap();
+                let error = |result: Result<()>| format!("{:#}", result.unwrap_err());
+                for text in [
+                    error(read_all(&path).map(drop)),
+                    error(write_mark(&path, Some(crate::ratings::Mark::Elite)).map(drop)),
+                    error(write(&path, &words)),
+                ] {
+                    assert!(!text.contains("buffer"), "{ext} {end}: {text}");
+                    assert_eq!(text == EMPTY, end == 0, "{ext} {end}: {text}");
+                }
+                assert_eq!(fs::read(&path).unwrap(), whole[..end]);
+                assert!(!sidecar(&path).exists());
+            }
+        }
+    }
+    #[test]
+    fn keywords_with_any_characters_come_back_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let words: BTreeSet<String> = [
+            "a & b",
+            "<tag>",
+            "</rdf:li>",
+            "\"quoted\"",
+            "it's",
+            "]]>",
+            "<!-- x -->",
+            "&amp;",
+            "&#x41;",
+            "a,b",
+            "a;b",
+            "a|b/c\\d",
+            "two  spaces",
+            "line\nbreak",
+            "tab\there",
+            "car\r\nret",
+            "%41%",
+            "{x}",
+            "$1",
+            "järvi",
+            "ja\u{308}rvi",
+            "日本語",
+            "😀👩‍👩‍👧",
+            "\u{200b}zero",
+            "\u{feff}bom",
+            "עברית",
+            "A",
+            "a",
+            "x".repeat(1024).as_str(),
+            "0",
+            "-",
+            "<?xpacket end='w'?>",
+            "xmp:Rating",
+        ]
+        .map(String::from)
+        .into();
+        for ext in ["png", "jpg", "webp", "bmp"] {
+            let path = dir.path().join(format!("a.{ext}"));
+            image::RgbImage::new(8, 8).save(&path).unwrap();
+            // (Windows' own keywords in a JPEG are separated by semicolons,
+            // and an IPTC one has room for 64 bytes.)
+            let mut words = words.clone();
+            if ext == "jpg" {
+                assert!(write(&path, &words).is_err());
+                words.retain(|w| !w.contains(';') && w.len() <= 64);
+            }
+            write(&path, &words).unwrap();
+            write_mark(&path, Some(crate::ratings::Mark::Elite)).unwrap();
+            let now = read_all(&path).unwrap();
+            let lost: Vec<_> = words.difference(&now.tags).collect();
+            let new: Vec<_> = now.tags.difference(&words).collect();
+            assert!(
+                lost.is_empty() && new.is_empty(),
+                "{ext}: lost {lost:?} new {new:?}"
+            );
+            assert_eq!(now.rating, Some(5));
+            for word in &words {
+                let one = BTreeSet::from([word.clone()]);
+                write(&path, &one).unwrap();
+                assert_eq!(read_all(&path).unwrap().tags, one, "{ext}");
+            }
         }
     }
     /// Both changes are in the file when two programs write it at once.

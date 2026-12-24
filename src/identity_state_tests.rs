@@ -337,3 +337,73 @@ fn known_ratings_are_saved_and_reach_a_backup() {
     assert_eq!(restored.ratings.get(&a), Some(Mark::Favorite));
     assert_eq!(store.load().unwrap().ratings.get(&a), Some(Mark::Favorite));
 }
+
+/// Renamed and its mark taken off elsewhere while its folder was not open;
+/// also when NoirView was closed right after marking, before the file behind
+/// the mark was looked at.
+#[test]
+fn a_mark_taken_off_at_a_new_name_does_not_come_back_from_the_library() {
+    use crate::ratings::Mark;
+    // (A library of 0.1.172 or before can lack the file's record.)
+    for (looked_at, recorded) in [(true, true), (false, true), (true, false)] {
+        let (dir, store, _a, mut lib, mut w, rx) = setup();
+        let (a, b) = (dir.path().join("x.bmp"), dir.path().join("rx.bmp"));
+        image::RgbImage::new(4, 4).save(&a).unwrap();
+        crate::metadata::write_mark(&a, Some(Mark::Elite)).unwrap();
+        lib.set_mark(&a, Some(Mark::Elite));
+        lib.ratings.set(&a, Some(Mark::Elite));
+        if looked_at {
+            lib.sync_marks(Some(&snapshot(&[&a])));
+        }
+        flush(&mut w, &mut lib, &rx);
+        drop(w);
+        std::fs::rename(&a, &b).unwrap();
+        std::fs::rename(crate::metadata::sidecar(&a), crate::metadata::sidecar(&b)).unwrap();
+        crate::metadata::write_mark(&b, None).unwrap();
+        let c = open(&store).unwrap();
+        if !recorded {
+            c.execute("DELETE FROM file_marks", []).unwrap();
+        }
+        let snapshot = snapshot(&[&b]);
+        let read = read_identity_library(&c, &snapshot).unwrap();
+        let known = read.ratings.get(&a);
+        assert_eq!(known, Some(Mark::Elite), "{looked_at} {recorded}");
+        let plan = identity::plan(&read, snapshot);
+        assert_eq!(plan.gone, [a]);
+        assert_eq!(plan.relocated, 0);
+    }
+}
+/// Its mark saved beside the image twice (the file itself unchanged) before
+/// the library was.
+#[test]
+fn an_image_saved_again_before_the_library_keeps_the_record_of_its_file() {
+    for between in [true, false] {
+        let (dir, store, _a, mut lib, w, _rx) = setup();
+        drop(w);
+        let a = dir.path().join("x.bmp");
+        image::RgbImage::new(4, 4).save(&a).unwrap();
+        lib.photos.entry(a.clone()).or_default().favorite = true;
+        lib.sync_marks(Some(&snapshot(&[&a])));
+        let mut patch = Patch::default();
+        for _ in 0..2 {
+            lib.rebind_file(&a);
+            if between {
+                patch.capture(&mut lib);
+            }
+        }
+        patch.capture(&mut lib);
+        let mut c = open(&store).unwrap();
+        patch.apply(&mut c).unwrap();
+        let read = read_identity_library(&c, &snapshot(&[&a])).unwrap();
+        let id = identity::capture(&a).unwrap();
+        let rows: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM file_marks WHERE identity=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "{between}");
+        assert_eq!(read.tracked_marks.get(&id).unwrap().path, a);
+    }
+}

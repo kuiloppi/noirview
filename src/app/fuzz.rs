@@ -44,6 +44,13 @@ struct World {
     log: std::collections::VecDeque<String>,
     /// Every image made, by its colour; false: deleted from outside.
     made: std::collections::BTreeMap<u32, bool>,
+    /// The next one is written little by little.
+    slowly: bool,
+    /// Those made in the place of another.
+    replacing: BTreeSet<u32>,
+    /// A backup was restored: its marks go by the place, also to an image
+    /// made there since (in the library only).
+    restored: bool,
     /// Deleted from outside while images were being moved: perhaps after it
     /// was copied (then the copy is the image).
     either: BTreeSet<u32>,
@@ -61,11 +68,28 @@ struct World {
     cancels: u64,
     /// What is open, as last told.
     open: String,
+    /// The middle pixel of every texture, and the pictures of the last frame.
+    pixels: std::collections::HashMap<egui::TextureId, [u8; 3]>,
+    pictures: Vec<(Rect, egui::TextureId)>,
     settings: bool,
 }
 fn colour(id: u32) -> image::Rgb<u8> {
     let [_, r, g, b] = (id * 2654435 % (1 << 24)).to_be_bytes();
     image::Rgb([r, g, b])
+}
+fn pictures(shape: &egui::Shape, out: &mut Vec<(Rect, egui::TextureId)>) {
+    match shape {
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| pictures(s, out)),
+        egui::Shape::Rect(r) => {
+            if let Some(brush) = &r.brush {
+                out.push((r.rect, brush.fill_texture_id));
+            }
+        }
+        egui::Shape::Mesh(m) if m.texture_id != Default::default() => {
+            out.push((m.calc_bounds(), m.texture_id));
+        }
+        _ => {}
+    }
 }
 fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Pos2, String)>) {
     match shape {
@@ -146,6 +170,9 @@ impl World {
             texts: vec![],
             log: Default::default(),
             made: Default::default(),
+            slowly: false,
+            replacing: Default::default(),
+            restored: false,
             either: Default::default(),
             errors: Default::default(),
             seen: Default::default(),
@@ -154,6 +181,8 @@ impl World {
             cancelled: false,
             cancels: 0,
             open: String::new(),
+            pixels: Default::default(),
+            pictures: vec![],
             close: false,
             damage: false,
             settings,
@@ -201,6 +230,27 @@ impl World {
             .collect();
         *self.said.entry(format!("(damaged {kind})")).or_default() += 1;
     }
+    /// Every marked image whose file is known has the file's own record too:
+    /// by it the mark is found after a rename.
+    fn saved_marks_are_whole(&self) -> Result<(), String> {
+        let library = self.dir.path().join("data/library.sqlite3");
+        let lacking = (|| -> rusqlite::Result<Vec<String>> {
+            let c = rusqlite::Connection::open(library)?;
+            let mut q = c.prepare(
+                "SELECT i.path FROM images i JOIN image_identity fi ON fi.image_id=i.id
+                WHERE (i.favorite=1 OR i.elite=1)
+                AND NOT EXISTS(SELECT 1 FROM file_marks m WHERE m.identity=fi.identity)",
+            )?;
+            let rows = q.query_map([], |r| r.get(0))?.collect();
+            rows
+        })()
+        .map_err(|e| format!("the library: {e}"))?;
+        if lacking.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("marked without a record of the file: {lacking:?}"))
+        }
+    }
     /// NoirView closed in the middle of it all, and started again.
     fn restart(&mut self) -> Result<(), String> {
         self.note("closed".into());
@@ -240,6 +290,8 @@ impl World {
         let folder = self.v.folder.clone();
         if self.damage {
             self.damage_own_files();
+        } else {
+            self.saved_marks_are_whole()?;
         }
         let store = crate::storage::Store {
             path: self.dir.path().join("data/library.json"),
@@ -305,6 +357,10 @@ impl World {
         let id = self.made.len() as u32 + 1;
         let ext = ["png", "webp", "bmp", "jpg", "jpeg"][id as usize % 5];
         let path = self.dir.path().join(folder).join(format!("i{id:04}.{ext}"));
+        self.make_at(id, &path);
+    }
+    fn make_at(&mut self, id: u32, path: &Path) {
+        let ext = path.extension().unwrap().to_str().unwrap().to_owned();
         let side = 40 + id % 30;
         // Written whole, as a copy ends.
         let part = self.dir.path().join(format!("part.{ext}"));
@@ -325,12 +381,27 @@ impl World {
         } else {
             image.save(&part).unwrap();
         }
-        if id.is_multiple_of(7) {
+        if id.is_multiple_of(7) && !path.exists() {
             // From a program that keeps keywords beside the image.
             let words = BTreeSet::from([format!("beside{}", id % 3)]);
-            std::fs::write(metadata::sidecar(&path), metadata::packet(&words)).unwrap();
+            std::fs::write(metadata::sidecar(path), metadata::packet(&words)).unwrap();
         }
-        std::fs::rename(&part, &path).unwrap();
+        if std::mem::take(&mut self.slowly) {
+            // Written at its place, as image generators do: seen half done.
+            use std::io::Write;
+            let data = std::fs::read(&part).unwrap();
+            std::fs::remove_file(&part).unwrap();
+            let (first, rest) = data.split_at(self.rng.gen_range(0..data.len()));
+            let mut file = std::fs::File::create(path).unwrap();
+            file.write_all(first).unwrap();
+            for _ in 0..self.rng.gen_range(0..40) {
+                self.run(vec![]);
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            file.write_all(rest).unwrap();
+        } else {
+            std::fs::rename(&part, path).unwrap();
+        }
         self.made.insert(id, true);
     }
     fn run(&mut self, events: Vec<egui::Event>) {
@@ -364,8 +435,20 @@ impl World {
         self.cancelled |= cancels > 0 && cancels != self.cancels;
         self.cancels = cancels;
         self.texts.clear();
+        self.pictures.clear();
         for s in &out.shapes {
             collect(&s.shape, s.clip_rect, &mut self.texts);
+            pictures(&s.shape, &mut self.pictures);
+        }
+        for (id, delta) in &out.textures_delta.set {
+            if let (egui::ImageData::Color(image), None) = (&delta.image, delta.pos) {
+                let [w, h] = image.size;
+                let [r, g, b, _] = image.pixels[h / 2 * w + w / 2].to_array();
+                self.pixels.insert(*id, [r, g, b]);
+            }
+        }
+        for id in &out.textures_delta.free {
+            self.pixels.remove(id);
         }
         if !self.settings {
             self.v.settings = false;
@@ -379,6 +462,7 @@ impl World {
             // A mark from a backup went after its renamed image: in the
             // library only, until "Save the marks made so far".
             self.cancelled |= text.starts_with("Preserved marks for");
+            self.restored |= text.starts_with("Backup restored");
             *self.said.entry(kind).or_default() += 1;
         }
         if let Some(Dialog::Error(e)) = &self.v.dialog {
@@ -813,7 +897,7 @@ impl World {
                 self.note("Ctrl+Z".into());
                 self.key(egui::Key::Z, egui::Modifiers::COMMAND);
             }
-            82..=86 => {
+            82..=85 => {
                 let y = if self.rng.gen() { -1. } else { 1. };
                 self.note(format!("wheel {y}"));
                 self.run(vec![egui::Event::MouseWheel {
@@ -822,9 +906,32 @@ impl World {
                     modifiers: Default::default(),
                 }]);
             }
-            87..=88 => {
+            86..=88 if self.rng.gen_ratio(1, 3) => {
+                // Made again under its name, by an image generator say.
+                // (One being marked, or marked a moment ago, is not known by
+                // its file yet: the mark would stay with the name.)
+                let path = self.some_image();
+                let v = &self.v;
+                let known = |p: &PathBuf| {
+                    let kept = v.lib.photos.get(p).filter(|m| m.favorite);
+                    let known = kept.map(|m| m.identity.is_some() && m.rebound_from.is_none());
+                    v.tag_saving.is_none() && known.unwrap_or(true)
+                };
+                let path = path.filter(known);
+                if let Some(path) = path.filter(|_| !self.v.busy && self.v.move_control.is_none()) {
+                    if let Some(id) = self.id(&path) {
+                        let new = self.made.len() as u32 + 1;
+                        self.note(format!("replaced {id} by {new} {}", path.display()));
+                        self.made.insert(id, false);
+                        self.replacing.insert(new);
+                        self.make_at(new, &path);
+                    }
+                }
+            }
+            86..=88 => {
                 let folder = ["photos", "other", "photos/sub"][self.rng.gen_range(0..3)];
                 self.note(format!("new image in {folder}: {}", self.made.len() + 1));
+                self.slowly = self.rng.gen();
                 self.make(folder);
             }
             89 => {
@@ -940,6 +1047,14 @@ impl World {
                 self.v.save_marks(&paths);
                 quiet = 0;
             }
+            if quiet >= 20 && self.restored {
+                let mut paths = self.v.lib.marks_not_in_images();
+                paths.retain(|p| self.id(p).is_some_and(|id| self.replacing.contains(&id)));
+                if !paths.is_empty() {
+                    self.v.save_marks(&paths);
+                    quiet = 0;
+                }
+            }
             if quiet >= 20 {
                 match self.compare() {
                     Ok(()) => return Ok(()),
@@ -958,6 +1073,47 @@ impl World {
             );
         }
         Err(last)
+    }
+    /// The single view and every tile show what their files have now.
+    fn pictures_are_of_their_files(&mut self) -> Result<(), String> {
+        let v = &self.v;
+        let shown: Vec<_> = if v.grid && v.grid_viewer.is_none() {
+            v.grid_tiles.clone()
+        } else {
+            (v.image_rect.zip(v.current.clone())).into_iter().collect()
+        };
+        let mut looked = 0;
+        for (place, path) in shown {
+            let Some(id) = self.id(&path) else {
+                continue;
+            };
+            let there: Vec<_> = (self.pictures.iter())
+                .filter(|(r, _)| place.expand(1.).contains_rect(*r) && r.area() > place.area() / 9.)
+                .filter_map(|(_, texture)| self.pixels.get(texture))
+                .collect();
+            let wanted = colour(id);
+            let right = |pixel: &&&[u8; 3]| (0..3).all(|i| pixel[i].abs_diff(wanted[i]) <= 6);
+            if !there.iter().any(|p| right(&p)) {
+                let v = &self.v;
+                let key = v.images.key(path.clone(), v.grid);
+                let kept = (v.grid_ghosts.as_ref())
+                    .map(|g| (g.page.len(), g.deleted.len(), g.waiting, g.start));
+                return Err(format!(
+                    "{path:?} is image {id} {wanted:?}, on screen {there:?} (grid {}, {}, failed {:?}, listed at {:?}, page kept {kept:?})",
+                    v.grid,
+                    v.images.describe(&key),
+                    v.images.failure(&key),
+                    v.visible.position_of_path(&path),
+                ));
+            }
+            looked += 1;
+        }
+        let what = if self.v.grid { "tiles" } else { "single view" };
+        *self
+            .said
+            .entry(format!("(pictures right: {what})"))
+            .or_default() += looked;
+        Ok(())
     }
     fn compare(&mut self) -> Result<(), String> {
         let v = &self.v;
@@ -1079,6 +1235,7 @@ impl World {
             v.lib.settings.grid_page_order
         );
         *self.said.entry(how).or_default() += 1;
+        self.pictures_are_of_their_files()?;
         // No image is lost (the Recycle Bin has some), and none is there twice.
         let mut seen = std::collections::BTreeMap::<u32, Vec<PathBuf>>::new();
         for path in self.images(self.dir.path(), true) {
@@ -1207,4 +1364,61 @@ fn random_use_keeps_images_marks_and_keywords() {
 #[ignore = "random use, by hand"]
 fn damage_to_its_own_files_breaks_no_image() {
     use_at_random(false, true);
+}
+/// Renamed and marked by other programs while another folder is open, then
+/// found while NoirView is closed and started again at any moment.
+#[test]
+#[ignore = "by hand, for as long as wanted"]
+fn marks_changed_elsewhere_after_a_rename_hold() {
+    let end = Instant::now() + crate::fuzz::seconds();
+    let first = crate::fuzz::seed();
+    let mut round = 0;
+    while Instant::now() < end {
+        let seed = first.wrapping_add(round);
+        round += 1;
+        let mut w = World::new(seed, false);
+        let photos = w.dir.path().join("photos");
+        w.v.open(photos.clone());
+        let mut result = w.check();
+        let images = w.images(&photos, false);
+        for path in &images {
+            w.v.set_marks(path, true, true);
+        }
+        // Closed at once, some of the time.
+        result = result.and_then(|()| if w.rng.gen() { w.check() } else { w.restart() });
+        w.v.open(w.dir.path().join("other"));
+        for _ in 0..w.rng.gen_range(0..30) {
+            w.run(vec![]);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        for path in &images {
+            let to =
+                path.with_file_name(format!("r{}", path.file_name().unwrap().to_string_lossy()));
+            let (a, b) = (metadata::sidecar(path), metadata::sidecar(&to));
+            std::fs::rename(path, &to).unwrap();
+            let _ = std::fs::rename(a, b);
+            let mark = [None, Some(Mark::Favorite)][w.rng.gen_range(0..2)];
+            w.note(format!("renamed {} and marked {mark:?}", to.display()));
+            metadata::write_mark(&to, mark).unwrap();
+        }
+        for _ in 0..w.rng.gen_range(0..3) {
+            result = result.and_then(|()| w.restart());
+        }
+        w.v.open(photos.clone());
+        for _ in 0..w.rng.gen_range(0..4) {
+            for _ in 0..w.rng.gen_range(0..60) {
+                w.run(vec![]);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            result = result.and_then(|()| w.restart());
+        }
+        result = result.and_then(|()| w.check());
+        if let Err(error) = result {
+            for line in &w.log {
+                println!("{line}");
+            }
+            panic!("seed {seed}: {error}");
+        }
+    }
+    println!("{round} rounds");
 }

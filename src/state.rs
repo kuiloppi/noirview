@@ -297,6 +297,8 @@ fn read_identity_library(
         let mut query = tx.prepare(&marked)?;
         add(&mut library, &mut query.query([])?)?;
     }
+    // The records the marked images lack (before what is asked by them).
+    library.sync_marks(None);
     // The tracked records' paths and the paths where their identities are
     // found now (move sources and targets).
     let mut paths: std::collections::BTreeSet<PathBuf> = Default::default();
@@ -357,10 +359,15 @@ fn write_header(connection: &Connection, library: &Library) -> Result<()> {
     )?;
     Ok(())
 }
-fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -> Result<()> {
+/// Returns the identity of the file whose own record was written.
+fn write_photo(
+    connection: &Connection,
+    path: &Path,
+    meta: Option<&PhotoMeta>,
+) -> Result<Option<String>> {
     let real_path = path;
     if !crate::model::savable(path) {
-        return Ok(());
+        return Ok(None);
     }
     // JSON path encoding retains the existing backup format's platform behavior.
     let path = serde_json::to_string(path)?;
@@ -374,7 +381,7 @@ fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -
         connection
             .prepare_cached("DELETE FROM images WHERE path=?1")?
             .execute([path])?;
-        return Ok(());
+        return Ok(None);
     };
     connection
         .prepare_cached(
@@ -433,6 +440,7 @@ fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -
                         by_path,
                     }),
                 )?;
+                return Ok(Some(identity));
             } else {
                 write_mark(connection, &identity, None)?;
             }
@@ -445,7 +453,7 @@ fn write_photo(connection: &Connection, path: &Path, meta: Option<&PhotoMeta>) -
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 /// Keyword copies or rows with neither marks nor an identity (stored before
 /// 0.1.152, or again by an older NoirView).
@@ -762,6 +770,7 @@ impl Patch {
             write_header(&tx, header)?;
         }
         let mut rebound = std::collections::BTreeSet::new();
+        let mut written = std::collections::BTreeSet::new();
         for (path, meta) in &self.photos {
             if let Some(old) = meta.as_ref().and_then(|m| m.rebound_from.as_ref()) {
                 rebound.insert(old.clone());
@@ -770,10 +779,12 @@ impl Patch {
                     rebound.insert(prior);
                 }
             }
-            write_photo(&tx, path, meta.as_ref())?;
+            written.extend(write_photo(&tx, path, meta.as_ref())?);
         }
         for (id, record) in &self.marks {
-            if !rebound.contains(id) {
+            // (Let go when the file was saved, and found to be the same.)
+            let same = record.is_none() && written.contains(id);
+            if !rebound.contains(id) && !same {
                 write_mark(&tx, id, record.as_ref())?;
             }
         }
@@ -825,12 +836,14 @@ impl std::fmt::Display for WriterBusy {
     }
 }
 impl std::error::Error for WriterBusy {}
+/// What `Notice::Identified` says when another window has the library.
+pub const OTHER_WINDOW: &str = "Another NoirView window is using this library";
 /// The library is another NoirView window's.
 #[derive(Debug)]
 struct OtherWindow;
 impl std::fmt::Display for OtherWindow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Another NoirView window is using this library")
+        f.write_str(OTHER_WINDOW)
     }
 }
 impl std::error::Error for OtherWindow {}

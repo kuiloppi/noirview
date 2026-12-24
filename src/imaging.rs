@@ -1003,7 +1003,8 @@ impl Images {
         } else {
             "not in the prefetch plan"
         };
-        match self.queue.stage_of(key) {
+        let queue = if key.thumb { &self.thumbs } else { &self.queue };
+        match queue.stage_of(key) {
             Some(stage) => format!("{stage} ({planned})"),
             None => planned.into(),
         }

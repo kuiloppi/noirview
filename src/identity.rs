@@ -285,7 +285,9 @@ impl Library {
             .is_some_and(|m| m.favorite || m.elite || m.identity.is_some())
         {
             let meta = self.photos.entry(path.into()).or_default();
-            meta.rebound_from = Some(meta.identity.take().unwrap_or_default());
+            // (Saved again before the library was: the first one is kept.)
+            let before = meta.identity.take().or(meta.rebound_from.take());
+            meta.rebound_from = Some(before.unwrap_or_default());
         }
     }
     pub fn sync_marks(&mut self, snapshot: Option<&Snapshot>) {

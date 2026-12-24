@@ -108,10 +108,18 @@ fn file_texts(path: &Path) -> Option<BTreeMap<String, String>> {
     let texts = if magic == *b"\x89PNG\r\n\x1a\n" {
         png_texts(&mut file)
     } else {
-        file.seek(SeekFrom::Start(0)).ok()?;
-        let mut head = Vec::new();
-        file.take(MAX_SCAN).read_to_end(&mut head).ok()?;
-        embedded_texts(&head)
+        let mut texts = BTreeMap::new();
+        if let Some(exif) = exif_block(&mut file) {
+            exif_texts(&exif, &mut texts);
+        }
+        if texts.is_empty() {
+            // Written in some other way: looked for in the file's beginning.
+            file.seek(SeekFrom::Start(0)).ok()?;
+            let mut head = Vec::new();
+            file.take(MAX_SCAN).read_to_end(&mut head).ok()?;
+            texts = embedded_texts(&head);
+        }
+        texts
     };
     Some(texts)
 }
@@ -259,6 +267,171 @@ fn text_chunk(kind: &[u8], body: &[u8]) -> Option<(String, String)> {
         }
     };
     Some((key, value))
+}
+
+/// The EXIF of a JPEG (a segment at its beginning) or a WebP (a chunk after
+/// the pixels, often megabytes away).
+fn exif_block(file: &mut File) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut head = [0u8; 12];
+    file.read_exact(&mut head).ok()?;
+    if &head[..4] == b"RIFF" && &head[8..] == b"WEBP" {
+        let mut chunk = [0u8; 8];
+        while file.read_exact(&mut chunk).is_ok() {
+            let len = u32::from_le_bytes(chunk[4..].try_into().unwrap());
+            if &chunk[..4] == b"EXIF" {
+                if len > MAX_TEXT {
+                    return None;
+                }
+                let mut body = Vec::new();
+                file.take(u64::from(len)).read_to_end(&mut body).ok()?;
+                return Some(body);
+            }
+            let next = i64::from(len) + i64::from(len % 2);
+            file.seek(SeekFrom::Current(next)).ok()?;
+        }
+        return None;
+    }
+    if head[..2] != [0xff, 0xd8] {
+        return None;
+    }
+    file.seek(SeekFrom::Start(2)).ok()?;
+    let mut marker = [0u8; 2];
+    loop {
+        file.read_exact(&mut marker).ok()?;
+        while marker[1] == 0xff {
+            // Fill bytes before a marker.
+            file.read_exact(&mut marker[1..]).ok()?;
+        }
+        if marker[0] != 0xff || matches!(marker[1], 0xda | 0xd9) {
+            return None;
+        }
+        let mut len = [0u8; 2];
+        file.read_exact(&mut len).ok()?;
+        let len = usize::from(u16::from_be_bytes(len)).checked_sub(2)?;
+        if marker[1] == 0xe1 {
+            let mut body = vec![0; len];
+            file.read_exact(&mut body).ok()?;
+            if body.starts_with(b"Exif\0\0") {
+                return Some(body);
+            }
+        } else {
+            file.seek(SeekFrom::Current(len as i64)).ok()?;
+        }
+    }
+}
+/// The texts image generators keep in EXIF: ComfyUI `prompt:{json}` and
+/// `workflow:{json}` in text fields (camera model, maker…), Automatic1111
+/// and its kin their `parameters` in the user comment.
+fn exif_texts(data: &[u8], texts: &mut BTreeMap<String, String>) {
+    let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+    let little = match tiff.get(..4) {
+        Some(b"II*\0") => true,
+        Some(b"MM\0*") => false,
+        _ => return,
+    };
+    let short = |at: usize| {
+        let b: [u8; 2] = tiff.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let long = |at: usize| {
+        let b: [u8; 4] = tiff.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        } as usize)
+    };
+    // The first directory, and the EXIF one it points to.
+    let mut directory = long(4);
+    for _ in 0..2 {
+        let Some(at) = directory.take() else {
+            return;
+        };
+        for n in 0..usize::from(short(at).unwrap_or(0)) {
+            let field = at + 2 + n * 12;
+            let (Some(tag), Some(kind), Some(len), Some(value)) = (
+                short(field),
+                short(field + 2),
+                long(field + 4),
+                long(field + 8),
+            ) else {
+                break;
+            };
+            if tag == 0x8769 {
+                directory = Some(value);
+                continue;
+            }
+            // Text, or bytes with a meaning of their own (7, or 1 as Pillow
+            // writes them).
+            if !matches!(kind, 1 | 2 | 7) {
+                continue;
+            }
+            let start = if len <= 4 { field + 8 } else { value };
+            let Some(bytes) = tiff.get(start..start.saturating_add(len)) else {
+                continue;
+            };
+            if tag == 0x9286 {
+                if let Some(text) = user_comment(bytes, little) {
+                    texts.entry("parameters".into()).or_insert(text);
+                }
+            } else if kind == 2 {
+                let text = String::from_utf8_lossy(bytes);
+                let text = text.trim_end_matches('\0');
+                if let Some((key, value)) = text.split_once(':') {
+                    let named = (1..=32).contains(&key.len())
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+                    if named && value.trim_start().starts_with('{') {
+                        texts.entry(key.into()).or_insert_with(|| value.into());
+                    }
+                }
+            }
+        }
+    }
+}
+/// The generation parameters in an EXIF user comment: eight bytes naming the
+/// character set, then the text (UTF-16 in either byte order, whatever the
+/// EXIF's own is). A comment of another kind is left alone.
+fn user_comment(bytes: &[u8], little: bool) -> Option<String> {
+    let (set, body) = bytes.split_at_checked(8)?;
+    let zeros = |odd: usize| {
+        (body.iter().skip(odd).step_by(2))
+            .filter(|b| **b == 0)
+            .count()
+    };
+    let text = match set {
+        b"UNICODE\0" if zeros(0) + zeros(1) > 0 => {
+            // Latin letters have a zero byte: first when the high one is.
+            let (first, second) = (zeros(0), zeros(1));
+            let little = if first == second {
+                little
+            } else {
+                second > first
+            };
+            let units: Vec<u16> = (body.as_chunks::<2>().0.iter())
+                .map(|b| match little {
+                    true => u16::from_le_bytes(*b),
+                    false => u16::from_be_bytes(*b),
+                })
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        b"UNICODE\0" | b"ASCII\0\0\0" | [0, 0, 0, 0, 0, 0, 0, 0] => {
+            String::from_utf8_lossy(body).into_owned()
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    let text = text.trim_matches(['\0', '\u{feff}']);
+    let parameters = text.contains("Negative prompt:")
+        || text.contains("\nSteps:")
+        || text.starts_with("Steps:");
+    parameters.then(|| text.to_owned())
 }
 
 /// ComfyUI JPEG/WebP saves keep `prompt:{json}` in an EXIF string; some tools
@@ -1465,6 +1638,180 @@ mod tests {
         data.extend_from_slice(b"\0\xff\xd9");
         std::fs::write(&path, data).unwrap();
         assert_eq!(read(&path).unwrap().negative, "blurry, text");
+    }
+
+    /// EXIF with texts in its first directory and a user comment.
+    fn exif(little: bool, texts: &[(u16, &str)], comment: Option<&[u8]>) -> Vec<u8> {
+        exif_of_kind(7, little, texts, comment)
+    }
+    fn exif_of_kind(
+        kind: usize,
+        little: bool,
+        texts: &[(u16, &str)],
+        comment: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let short = |n: usize| match little {
+            true => (n as u16).to_le_bytes(),
+            false => (n as u16).to_be_bytes(),
+        };
+        let long = |n: usize| match little {
+            true => (n as u32).to_le_bytes(),
+            false => (n as u32).to_be_bytes(),
+        };
+        let count = texts.len() + 1;
+        let second = 8 + 2 + count * 12 + 4;
+        let mut data = second + 2 + 12 + 4;
+        let mut out = if little {
+            b"II*\0".to_vec()
+        } else {
+            b"MM\0*".to_vec()
+        };
+        out.extend(long(8));
+        out.extend(short(count));
+        let mut after = vec![];
+        let mut field = |out: &mut Vec<u8>, tag: usize, kind: usize, bytes: &[u8]| {
+            out.extend(short(tag));
+            out.extend(short(kind));
+            out.extend(long(bytes.len()));
+            out.extend(long(data));
+            data += bytes.len();
+            after.extend_from_slice(bytes);
+        };
+        for (tag, text) in texts {
+            field(&mut out, *tag as usize, 2, format!("{text}\0").as_bytes());
+        }
+        out.extend(short(0x8769));
+        out.extend(short(4));
+        out.extend(long(1));
+        out.extend(long(second));
+        out.extend(long(0));
+        out.extend(short(1));
+        field(
+            &mut out,
+            0x9286,
+            kind,
+            comment.unwrap_or(b"ASCII\0\0\0a comment"),
+        );
+        out.extend(long(0));
+        out.extend(after);
+        out
+    }
+    /// A real JPEG or WebP with the EXIF put in.
+    fn image_with(ext: &str, side: u32, exif: &[u8]) -> Vec<u8> {
+        let mut noise = 7u32;
+        let image = image::RgbImage::from_fn(side, side, |_, _| {
+            noise = noise.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            image::Rgb([(noise >> 16) as u8, (noise >> 8) as u8, noise as u8])
+        });
+        let mut data = std::io::Cursor::new(vec![]);
+        let format = image::ImageFormat::from_extension(ext).unwrap();
+        image.write_to(&mut data, format).unwrap();
+        let mut data = data.into_inner();
+        if ext == "jpg" {
+            let mut segment = b"\xff\xe1".to_vec();
+            segment.extend(((exif.len() + 8) as u16).to_be_bytes());
+            segment.extend(b"Exif\0\0");
+            segment.extend(exif);
+            data.splice(2..2, segment);
+        } else {
+            data.extend(b"EXIF");
+            data.extend((exif.len() as u32).to_le_bytes());
+            data.extend(exif);
+            data.resize(data.len().next_multiple_of(2), 0);
+            let len = (data.len() - 8) as u32;
+            data[4..8].copy_from_slice(&len.to_le_bytes());
+        }
+        data
+    }
+    #[test]
+    fn a_webps_prompt_is_found_after_megabytes_of_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.webp");
+        let prompt = format!("prompt:{}", basic_graph());
+        let exif = exif(
+            false,
+            &[(0x10f, r#"workflow:{"nodes":[]}"#), (0x110, &prompt)],
+            None,
+        );
+        let data = image_with("webp", 1300, &exif);
+        assert!(data.len() as u64 > MAX_SCAN + 100_000, "{}", data.len());
+        std::fs::write(&path, data).unwrap();
+        let found = read(&path).unwrap();
+        assert_eq!(found.positive, "a cat on a sofa");
+        assert_eq!(found.seed.as_deref(), Some("156680208700286"));
+        assert!(!raw_metadata(&path).unwrap().contains("nodes"));
+    }
+    #[test]
+    fn parameters_in_a_user_comment_are_read_in_every_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "a crêpe, 猫 on a sofa\nNegative prompt: blurry\nSteps: 20, Seed: 42, Size: 1x1";
+        let plain = "a fox\nSteps: 20, Seed: 43, Size: 1x1";
+        let wide = |text: &str, little: bool| {
+            let mut out = b"UNICODE\0".to_vec();
+            for unit in text.encode_utf16() {
+                out.extend(match little {
+                    true => unit.to_le_bytes(),
+                    false => unit.to_be_bytes(),
+                });
+            }
+            out
+        };
+        for ext in ["jpg", "webp"] {
+            for little in [false, true] {
+                for (order, kind) in [(false, 7), (true, 7), (false, 1)] {
+                    let path = dir.path().join(format!("a.{ext}"));
+                    let exif = exif_of_kind(kind, little, &[], Some(&wide(text, order)));
+                    std::fs::write(&path, image_with(ext, 8, &exif)).unwrap();
+                    let found = read(&path).unwrap();
+                    assert_eq!(found.positive, "a crêpe, 猫 on a sofa", "{little} {order}");
+                    assert_eq!(found.negative, "blurry");
+                    assert_eq!(found.seed.as_deref(), Some("42"));
+                    // Still there once keywords and a mark are in the image.
+                    let words = std::collections::BTreeSet::from(["sea".to_string()]);
+                    crate::metadata::write(&path, &words).unwrap();
+                    crate::metadata::write_mark(&path, Some(crate::ratings::Mark::Elite)).unwrap();
+                    assert_eq!(read(&path), Some(found), "{ext}");
+                }
+            }
+            // No negative prompt; plain letters.
+            for set in [&b"ASCII\0\0\0"[..], &[0; 8], b"UNICODE\0"] {
+                let path = dir.path().join(format!("b.{ext}"));
+                let comment = [set, plain.as_bytes()].concat();
+                std::fs::write(&path, image_with(ext, 8, &exif(true, &[], Some(&comment))))
+                    .unwrap();
+                let found = read(&path).unwrap();
+                assert_eq!(
+                    (found.positive.as_str(), found.seed.as_deref()),
+                    ("a fox", Some("43"))
+                );
+            }
+            // A camera's comment is no prompt.
+            let path = dir.path().join(format!("c.{ext}"));
+            std::fs::write(
+                &path,
+                image_with(ext, 8, &exif(true, &[(0x110, "Camera: X")], None)),
+            )
+            .unwrap();
+            assert_eq!(read(&path), None);
+        }
+    }
+
+    #[test]
+    fn damaged_exif_is_read_without_harm() {
+        use rand::SeedableRng;
+        let prompt = format!("prompt:{}", basic_graph());
+        let comment = b"UNICODE\0a\0:\0\n\0S\0t\0e\0p\0s\0:\0";
+        let whole = [true, false].map(|little| exif(little, &[(0x110, &prompt)], Some(comment)));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let mut found = 0;
+        for n in 0..20_000 {
+            let mut data = whole[n % 2].clone();
+            crate::fuzz::damage(&mut data, &mut rng);
+            let mut texts = BTreeMap::new();
+            exif_texts(&data, &mut texts);
+            found += usize::from(!texts.is_empty());
+        }
+        assert!(found > 1000, "{found}");
     }
 
     #[test]
