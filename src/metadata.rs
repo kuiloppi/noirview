@@ -642,7 +642,7 @@ fn cut_short(error: anyhow::Error) -> anyhow::Error {
 }
 /// Keywords and the rating of images with this extension are in the image.
 fn embeds(ext: &str) -> bool {
-    matches!(ext, "png" | "jpg" | "jpeg" | "webp")
+    matches!(ext, "png" | "jpg" | "jpeg" | "jfif" | "jpe" | "webp")
 }
 /// The bytes `kind` needs from the start of a file.
 const HEAD: u64 = 16;
@@ -658,7 +658,7 @@ fn kind<'a>(ext: &'a str, head: &[u8]) -> &'a str {
         Ok(image::ImageFormat::WebP) => "webp",
         Ok(_) => "",
         // Damaged or empty: an error of the format it should be.
-        Err(_) if ext == "jpeg" => "jpg",
+        Err(_) if matches!(ext, "jpeg" | "jfif" | "jpe") => "jpg",
         Err(_) => ext,
     }
 }
@@ -1616,9 +1616,12 @@ mod tests {
     fn a_broken_image_says_what_is_wrong_and_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let words = BTreeSet::from(["a".to_owned()]);
-        for ext in ["png", "jpg", "jpeg", "webp"] {
+        for ext in ["png", "jpg", "jpeg", "jfif", "webp"] {
             let path = dir.path().join(format!("a.{ext}"));
-            image::RgbImage::new(40, 40).save(&path).unwrap();
+            let format = image::ImageFormat::from_extension(ext);
+            image::RgbImage::new(40, 40)
+                .save_with_format(&path, format.unwrap_or(image::ImageFormat::Jpeg))
+                .unwrap();
             let whole = fs::read(&path).unwrap();
             for end in [0, 5, 10, 14, 30, whole.len() / 2] {
                 fs::write(&path, &whole[..end]).unwrap();
@@ -1922,7 +1925,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let words = BTreeSet::from(["sky".to_string()]);
         for inside in [Png, Jpeg, WebP, Bmp, Gif] {
-            for ext in ["png", "jpg", "jpeg", "webp"] {
+            for ext in ["png", "jpg", "jpeg", "jfif", "jpe", "webp"] {
                 let path = dir.path().join(format!("{inside:?}.{ext}"));
                 image::RgbImage::from_fn(9, 7, |x, y| image::Rgb([x as u8 * 9, y as u8, 3]))
                     .save_with_format(&path, inside)

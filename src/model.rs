@@ -3198,16 +3198,23 @@ impl Navigator {
             .collect()
     }
 }
-pub fn supported(path: &Path) -> bool {
+/// Extensions of the images shown. (Browsers on Windows save some JPEG images
+/// as `.jfif`.)
+pub const IMAGE_EXTENSIONS: [&str; 11] = [
+    "png", "jpg", "jpeg", "jfif", "jpe", "webp", "bmp", "gif", "tif", "tiff", "ico",
+];
+const JPEG_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "jfif", "jpe"];
+fn extension_in(path: &Path, list: &[&str]) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
-        .map(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif" | "ico"
-            )
-        })
-        .unwrap_or(false)
+        .is_some_and(|s| list.iter().any(|e| s.eq_ignore_ascii_case(e)))
+}
+pub fn supported(path: &Path) -> bool {
+    extension_in(path, &IMAGE_EXTENSIONS)
+}
+/// Whether the name says JPEG.
+pub fn named_jpeg(path: &Path) -> bool {
+    extension_in(path, &JPEG_EXTENSIONS)
 }
 /// Size and modification time as the directory listing gives them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4035,6 +4042,24 @@ mod tests {
                 assert_eq!(nav.remaining.as_ptr(), allocation);
             }
         }
+    }
+    #[test]
+    fn images_are_known_by_their_extensions() {
+        for name in ["a.PNG", "a.jpg", "a.JFIF", "a.jpe", "b.c.tiff", "a.ico"] {
+            assert!(supported(Path::new(name)), "{name}");
+        }
+        for name in [
+            "a",
+            "png",
+            ".png",
+            "a.png.xmp",
+            "a.avif",
+            "a.jfif2",
+            "jpg.txt",
+        ] {
+            assert!(!supported(Path::new(name)), "{name}");
+        }
+        assert!(named_jpeg(Path::new("a.Jfif")) && !named_jpeg(Path::new("jpg.png")));
     }
     #[test]
     fn lookahead_invalidates_on_order_scope_and_backward_extension_changes() {

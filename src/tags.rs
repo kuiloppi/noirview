@@ -182,6 +182,9 @@ impl TagPicker {
                 })
             })
             .collect();
+        // As people read them: capitals among the others, tag 2 before tag 10.
+        self.choices
+            .sort_by(|a, b| crate::sorting::natural(&a.name, &b.name));
         self.revision = Some(library.tag_revision);
         self.cached_additional = self.show_additional;
         self.rows.style = None;
@@ -339,6 +342,20 @@ mod tests {
         picker.refresh(&lib);
         assert_eq!(picker.len(), 2);
         assert!(picker.choices().iter().all(|c| !c.additional));
+    }
+    #[test]
+    fn tags_stand_in_the_order_people_read_them() {
+        let mut lib = Library::default();
+        for tag in ["tag 10", "Zebra", "tag 2", "apple", "äiti", "Tag 1"] {
+            lib.create_manual_tag(tag.into());
+        }
+        let mut picker = TagPicker::default();
+        picker.refresh(&lib);
+        let names: Vec<&str> = picker.choices().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["apple", "Tag 1", "tag 2", "tag 10", "Zebra", "äiti"]
+        );
     }
     #[test]
     fn natural_width_rows_cover_every_item_and_clamp_oversized_labels() {

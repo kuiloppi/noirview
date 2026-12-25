@@ -114,6 +114,17 @@ pub fn is_sorted(paths: &[PathBuf], key: SortKey, descending: bool) -> bool {
 /// Sort in place. Metadata keys read each file's metadata once; unreadable
 /// files sort last. Ties fall back to the natural name order.
 pub fn sort(paths: &mut [PathBuf], key: SortKey, descending: bool) {
+    sort_until(paths, key, descending, || false);
+}
+
+/// `sort`, given up (false) once `stop` says so: the metadata of a large
+/// folder takes time to read. What was given up has no order to speak of.
+pub fn sort_until(
+    paths: &mut [PathBuf],
+    key: SortKey,
+    descending: bool,
+    stop: impl Fn() -> bool,
+) -> bool {
     let by_name = |a: &PathBuf, b: &PathBuf| name_order((&name(a), a), (&name(b), b));
     // Name and Type: keys made once per path, not on every comparison.
     let decorated = |paths: &mut [PathBuf], with_type: bool| {
@@ -153,8 +164,13 @@ pub fn sort(paths: &mut [PathBuf], key: SortKey, descending: bool) {
                     _ => Some(m.len() as u128),
                 }
             };
-            let mut keyed: Vec<(Option<u128>, PathBuf)> =
-                paths.iter().map(|p| (value(p), p.clone())).collect();
+            let mut keyed: Vec<(Option<u128>, PathBuf)> = Vec::with_capacity(paths.len());
+            for p in paths.iter() {
+                if stop() {
+                    return false;
+                }
+                keyed.push((value(p), p.clone()));
+            }
             keyed.sort_by(|(x, a), (y, b)| match (x, y) {
                 (Some(x), Some(y)) => {
                     let o = x.cmp(y);
@@ -167,12 +183,13 @@ pub fn sort(paths: &mut [PathBuf], key: SortKey, descending: bool) {
             for (slot, (_, p)) in paths.iter_mut().zip(keyed) {
                 *slot = p;
             }
-            return;
+            return true;
         }
     }
     if descending {
         paths.reverse();
     }
+    true
 }
 
 #[cfg(test)]
@@ -233,6 +250,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sorting_that_is_not_wanted_any_more_stops_reading_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = vec![];
+        for n in 0..9 {
+            let path = dir.path().join(format!("{n}.jpg"));
+            std::fs::write(&path, vec![0; 20 - n]).unwrap();
+            paths.push(path);
+        }
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 4
+        };
+        let mut some = paths.clone();
+        assert!(!sort_until(&mut some, SortKey::Size, false, stop));
+        assert_eq!(asked.get(), 4);
+        assert!(sort_until(&mut some, SortKey::Size, false, || false));
+        paths.reverse();
+        assert_eq!(some, paths);
+    }
     #[test]
     fn keyed_name_and_type_sorting_gives_the_same_order_as_before() {
         use rand::{seq::SliceRandom, Rng, SeedableRng};

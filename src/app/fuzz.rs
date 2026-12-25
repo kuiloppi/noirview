@@ -4,6 +4,7 @@
 //! `NOIRVIEW_FUZZ_SECONDS=60 cargo test random_use -- --ignored --nocapture`.
 use super::*;
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use std::time::SystemTime;
 
 const SCREEN: Vec2 = Vec2::new(1280., 820.);
 /// Sizes the window is given meanwhile; the second is its smallest.
@@ -102,6 +103,10 @@ struct World {
     spoiled: bool,
     /// The window is asked to close in the next frame.
     close: bool,
+    /// The last sorting asked for, and when the frame before it ended: files
+    /// not touched since have the dates and sizes it saw.
+    sorted: (u64, SystemTime),
+    frame_ended: SystemTime,
     /// The notices shown.
     said: std::collections::BTreeMap<String, usize>,
     told: Option<Instant>,
@@ -279,6 +284,8 @@ impl World {
             pixels: Default::default(),
             pictures: vec![],
             close: false,
+            sorted: (u64::MAX, SystemTime::now()),
+            frame_ended: SystemTime::now(),
             damage: false,
             spoiled: false,
             settings,
@@ -413,6 +420,7 @@ impl World {
         crate::keyword_index::check_again();
         self.ctx = egui::Context::default();
         self.v = Viewer::bootstrap(self.ctx.clone(), "test GPU".into(), folder, startup);
+        self.sorted.0 = u64::MAX;
         self.v.picking.store(true, Ordering::SeqCst);
         self.texts.clear();
         self.note("started again".into());
@@ -617,6 +625,10 @@ impl World {
         if shown.0 && self.v.slideshow && shown.1 != self.v.current {
             *self.said.entry("(slide changed)".into()).or_default() += 1;
         }
+        if self.sorted.0 != self.v.sort_request {
+            self.sorted = (self.v.sort_request, self.frame_ended);
+        }
+        self.frame_ended = SystemTime::now();
         self.trace();
         self.look_for_strays();
         let cancels = self.v.tag_control.cancel.load(Ordering::SeqCst);
@@ -1451,6 +1463,28 @@ impl World {
         let (key, desc) = (v.lib.settings.sort_key, v.lib.settings.sort_descending);
         if !key.needs_metadata() && !crate::sorting::is_sorted(&v.files, key, desc) {
             return Err(format!("not in order by {key:?}, descending {desc}"));
+        }
+        if v.sorting {
+            return Err("the list is still being sorted".into());
+        }
+        // By date or size: the files not touched since it was sorted.
+        #[cfg(unix)]
+        if key.needs_metadata() {
+            use std::os::unix::fs::MetadataExt;
+            let since = self.sorted.1 - Duration::from_millis(20);
+            let since = since.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+            let untouched = |p: &&PathBuf| {
+                std::fs::metadata(p)
+                    .is_ok_and(|m| Duration::new(m.ctime() as u64, m.ctime_nsec() as u32) < since)
+            };
+            let listed: Vec<PathBuf> = v.files.iter().filter(untouched).cloned().collect();
+            let mut right = listed.clone();
+            crate::sorting::sort(&mut right, key, desc);
+            if listed != right {
+                return Err(format!(
+                    "not in order by {key:?}, descending {desc}: {listed:?}"
+                ));
+            }
         }
         for (name, selection) in [
             ("trash", &v.delete_selection),

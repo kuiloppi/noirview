@@ -1208,10 +1208,7 @@ fn decode_cached(
             }
         }
         anyhow::ensure!(
-            r.key
-                .path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")),
+            crate::model::named_jpeg(&r.key.path),
             "No cached preview available"
         );
     }
@@ -1335,12 +1332,7 @@ fn decode_file(
         )?;
         return Ok((pixels, dimensions, None).into());
     }
-    if r.key.thumb
-        && r.key
-            .path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
-    {
+    if r.key.thumb && crate::model::named_jpeg(&r.key.path) {
         match crate::jpeg_scaled::decode(
             &r.key.path,
             r.settings.thumbnail_side(),

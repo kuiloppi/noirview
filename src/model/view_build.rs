@@ -284,6 +284,10 @@ impl Retire {
     }
     pub fn retire(&mut self, item: impl Send + 'static) {
         assert!(self.available());
+        self.retire_too(item);
+    }
+    /// For what arrives without waiting until there is room.
+    pub fn retire_too(&mut self, item: impl Send + 'static) {
         self.pending.push_back(Box::new(item));
         self.pump();
     }

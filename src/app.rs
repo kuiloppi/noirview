@@ -1353,27 +1353,17 @@ impl Hover {
         file: bool,
         tail: &PathTail,
         color: Option<Color32>,
-        truncate: bool,
     ) -> egui::Response {
         if path.as_os_str().is_empty() {
             return self.note(ui, RichText::new(format!("{prefix}(none)")).color(MUTED));
         }
         let job = path_label(ui, prefix, path, file, tail, color);
-        self.job_note(ui, job, truncate)
+        self.job_note(ui, job)
     }
     /// A prepared text (a path's colours) as a note.
-    fn job_note(
-        &mut self,
-        ui: &mut egui::Ui,
-        job: egui::text::LayoutJob,
-        truncate: bool,
-    ) -> egui::Response {
+    fn job_note(&mut self, ui: &mut egui::Ui, job: egui::text::LayoutJob) -> egui::Response {
         let words = job.text.clone();
-        let mut label = egui::Label::new(job);
-        if truncate {
-            label = label.truncate();
-        }
-        let r = ui.add(label);
+        let r = ui.label(job);
         self.found(ui, r.rect, &words);
         r
     }
@@ -1434,9 +1424,7 @@ impl Hover {
         range: std::ops::RangeInclusive<T>,
         label: &str,
     ) {
-        let r = ui.add(egui::Slider::new(value, range).text(label));
-        self.found(ui, r.rect, label);
-        self.watch(r, false);
+        self.slider_row(ui, egui::Slider::new(value, range), label);
     }
     /// A slider finer at its low end (a wide range).
     fn slider_log<T: egui::emath::Numeric>(
@@ -1446,21 +1434,22 @@ impl Hover {
         range: std::ops::RangeInclusive<T>,
         label: &str,
     ) {
-        let r = ui.add(
-            egui::Slider::new(value, range)
-                .logarithmic(true)
-                .text(label),
-        );
-        self.found(ui, r.rect, label);
-        self.watch(r, false);
+        let slider = egui::Slider::new(value, range).logarithmic(true);
+        self.slider_row(ui, slider, label);
     }
     /// An opacity down to nearly none (finer near none).
     fn opacity(&mut self, ui: &mut egui::Ui, value: &mut f32, label: &str) {
-        let r = ui.add(
-            egui::Slider::new(value, 0.001..=1.0)
-                .logarithmic(true)
-                .text(label),
-        );
+        self.slider_log(ui, value, 0.001..=1.0, label);
+    }
+    /// A slider and its label, which goes on on the next line when it is long
+    /// (the slider's own label would make the page wider).
+    fn slider_row(&mut self, ui: &mut egui::Ui, slider: egui::Slider<'_>, label: &str) {
+        let row = ui.horizontal(|ui| {
+            let r = ui.add(slider);
+            ui.add(egui::Label::new(label).wrap().selectable(false));
+            r
+        });
+        let r = row.inner | row.response;
         self.found(ui, r.rect, label);
         self.watch(r, false);
     }
@@ -2732,8 +2721,11 @@ fn bar_buttons_editor(
     let arranged =
         crate::bar_layout::arrange(&defaults, s.bar_buttons.get(*tab).map(Vec::as_slice));
     let mut change = None;
+    // The buttons of a row stay in view: a long name takes two lines.
+    let room = (ui.available_width() - 310.).max(80.);
     egui::Grid::new(("bar_buttons", *tab))
         .num_columns(4)
+        .min_col_width(24.)
         .spacing(Vec2::new(8., 4.))
         .show(ui, |ui| {
             for (i, (key, place)) in arranged.iter().enumerate() {
@@ -2760,6 +2752,12 @@ fn bar_buttons_editor(
                     } else {
                         Color32::from_rgb(ICON_COLOR[0], ICON_COLOR[1], ICON_COLOR[2])
                     },
+                );
+                let name = egui::WidgetText::from(name).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Wrap),
+                    room,
+                    egui::TextStyle::Body,
                 );
                 ui.label(name);
                 ui.horizontal(|ui| {
@@ -2860,8 +2858,8 @@ fn above(ctx: &egui::Context, id: Id, anchor: Pos2, contents: impl FnOnce(&mut e
     ctx.move_to_top(response.layer_id);
     response.rect
 }
-/// A popup above `anchor`, or below `below` when last frame's popup would
-/// not fit above it on the screen.
+/// A popup above `anchor`, or below `below` when it does not fit above and there
+/// is more room; what does not fit there either scrolls.
 fn near(
     ctx: &egui::Context,
     id: Id,
@@ -2869,12 +2867,20 @@ fn near(
     below: Pos2,
     contents: impl FnOnce(&mut egui::Ui),
 ) -> Rect {
-    let height = ctx.memory(|m| m.area_rect(id)).map_or(0., |r| r.height());
-    let fits_above = anchor.y - 6. - height >= ctx.screen_rect().top();
-    let (pivot, pos) = if fits_above {
-        (egui::Align2::CENTER_BOTTOM, anchor - Vec2::new(0., 6.))
+    const GAP: f32 = 6.;
+    const MARGIN: f32 = 10.;
+    let screen = ctx.screen_rect();
+    let above = anchor.y - GAP - screen.top();
+    let under = screen.bottom() - below.y - GAP;
+    // The height of all of it, also of what does not fit.
+    let whole: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.);
+    let up = whole <= above || above >= under;
+    let (pivot, pos, room) = if up {
+        let pos = anchor - Vec2::new(0., GAP);
+        (egui::Align2::CENTER_BOTTOM, pos, above)
     } else {
-        (egui::Align2::CENTER_TOP, below + Vec2::new(0., 6.))
+        let pos = below + Vec2::new(0., GAP);
+        (egui::Align2::CENTER_TOP, pos, under)
     };
     let response = egui::Area::new(id)
         .pivot(pivot)
@@ -2882,10 +2888,17 @@ fn near(
         .constrain(true)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style())
+            let frame = egui::Frame::popup(ui.style())
                 .corner_radius(12.)
-                .inner_margin(10.)
-                .show(ui, contents);
+                .inner_margin(MARGIN);
+            let edges = frame.total_margin().sum().y;
+            frame.show(ui, |ui| {
+                // A long list scrolls: every entry can be reached.
+                ui.set_max_height((room - edges).max(40.));
+                let shown = egui::ScrollArea::vertical().show(ui, contents);
+                let whole = shown.content_size.y + edges;
+                ui.data_mut(|d| d.insert_temp(id, whole));
+            });
         })
         .response;
     ctx.move_to_top(response.layer_id);
@@ -3772,6 +3785,8 @@ pub struct Viewer {
     preview: Option<PathBuf>,
     preview_close: Option<Instant>,
     sort_request: u64,
+    /// The sorting still wanted, for the workers: one overtaken stops.
+    sort_wanted: Arc<AtomicU64>,
     /// A worker is sorting the list (`Event::Sorted`).
     sorting: bool,
     /// Selection removed by Normal mode, Clear or Select all: (trash, tags).
@@ -4122,6 +4137,7 @@ impl Viewer {
             preview: None,
             preview_close: None,
             sort_request: 0,
+            sort_wanted: Arc::default(),
             sorting: false,
             last_selection: None,
             flash_button: None,
@@ -4407,12 +4423,7 @@ impl Viewer {
                     .pick_folder()
                     .map(Event::Open),
                 "file" => dialog
-                    .add_filter(
-                        "Images",
-                        &[
-                            "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico",
-                        ],
-                    )
+                    .add_filter("Images", &crate::model::IMAGE_EXTENSIONS)
                     .pick_file()
                     .map(Event::Open),
                 "destination" => dialog
@@ -4624,6 +4635,7 @@ impl Viewer {
         let (path, force, image) = self.pending_open.take().unwrap();
         let library = self.pending_library.take();
         let back = self.back_restore.take();
+        self.drop_sort();
         self.retire.retire((
             std::mem::take(&mut self.files),
             std::mem::take(&mut self.visible),
@@ -6357,11 +6369,16 @@ impl Viewer {
                         Err(e) => Dialog::Error(format!("Keyword index check failed: {e}")),
                     });
                 }
-                Event::Sorted(request, files) => {
+                Event::Sorted(request, mut files) => {
                     self.sorting &= request != self.sort_request;
-                    if request == self.sort_request && files.len() == self.files.len() {
+                    let wanted = request == self.sort_request && !self.files.is_empty();
+                    if wanted && files.len() != self.files.len() {
+                        // Images deleted or moved while it was sorted.
+                        files.retain(|p| self.files.contains(p));
+                    }
+                    if wanted && files.len() == self.files.len() {
                         let before = std::mem::replace(&mut self.files, files);
-                        self.retire.retire(before);
+                        self.retire.retire_too(before);
                         if self.sort_keeps_view {
                             self.refresh_index_filter();
                         } else {
@@ -10530,10 +10547,15 @@ impl Viewer {
     /// Sort the file list by the chosen key. Name/type sort here (over 20,000
     /// paths on a worker); metadata keys are read on a worker. Worker results
     /// arrive as Event::Sorted.
-    fn sort_files(&mut self) {
+    /// The sorting under way is not wanted any more.
+    fn drop_sort(&mut self) {
         self.sort_request += 1;
+        self.sort_wanted.store(self.sort_request, Ordering::Relaxed);
         self.sorting = false;
         self.sort_keeps_view = false;
+    }
+    fn sort_files(&mut self) {
+        self.drop_sort();
         let (key, desc) = (
             self.lib.settings.sort_key,
             self.lib.settings.sort_descending,
@@ -10549,14 +10571,17 @@ impl Viewer {
             // (The list is shared, and copied there: a large one takes time.)
             let shared = self.files.clone();
             let (tx, request) = (self.tx.clone(), self.sort_request);
+            let wanted = self.sort_wanted.clone();
             self.sorting = true;
             std::thread::spawn(move || {
                 crate::sysinfo::lower_current_thread_priority();
                 let mut files = shared.to_vec();
                 drop(shared);
-                crate::sorting::sort(&mut files, key, desc);
-                // Indexed here, not on the UI thread.
-                let _ = tx.send(Event::Sorted(request, files.into()));
+                let overtaken = || wanted.load(Ordering::Relaxed) != request;
+                if crate::sorting::sort_until(&mut files, key, desc, overtaken) {
+                    // Indexed here, not on the UI thread.
+                    let _ = tx.send(Event::Sorted(request, files.into()));
+                }
             });
         } else {
             self.files
@@ -16445,15 +16470,7 @@ impl Viewer {
                 }
                 if h.section(ui, "Moving") {
                     h.note(ui, "Move destination");
-                    h.path_note(
-                        ui,
-                        "",
-                        &s.destination,
-                        false,
-                        &s.path_tail_settings,
-                        None,
-                        false,
-                    );
+                    h.path_note(ui, "", &s.destination, false, &s.path_tail_settings, None);
                     if h.button(
                         ui,
                         "Choose destination",
@@ -16473,15 +16490,7 @@ impl Viewer {
                             RichText::new("(none: moves go without asking)").color(MUTED),
                         );
                     } else {
-                        h.path_note(
-                            ui,
-                            "",
-                            &s.move_expected,
-                            false,
-                            &s.path_tail_settings,
-                            None,
-                            false,
-                        );
+                        h.path_note(ui, "", &s.move_expected, false, &s.path_tail_settings, None);
                     }
                     ui.horizontal(|ui| {
                         if h.button(ui, "Choose the folder moves go to", false, true, false) {
@@ -16677,42 +16686,45 @@ impl Viewer {
                     let mut remove = None;
                     let mut swap = None;
                     let count = s.favorite_folders.len();
-                    egui::Grid::new("favorite_folders")
-                        .num_columns(4)
-                        .spacing(Vec2::new(8., 4.))
-                        .show(ui, |ui| {
-                            for (i, f) in s.favorite_folders.iter_mut().enumerate() {
-                                ui.horizontal(|ui| {
-                                    if h.button(ui, "⏶", false, i > 0, false) {
-                                        swap = Some((i, i - 1));
-                                    }
-                                    if h.button(ui, "⏷", false, i + 1 < count, false) {
-                                        swap = Some((i, i + 1));
-                                    }
-                                });
-                                let own = f
-                                    .path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                ui.add(
+                    for (i, f) in s.favorite_folders.iter_mut().enumerate() {
+                        let mut left = 0.;
+                        ui.horizontal_wrapped(|ui| {
+                            if h.button(ui, "⏶", false, i > 0, false) {
+                                swap = Some((i, i - 1));
+                            }
+                            if h.button(ui, "⏷", false, i + 1 < count, false) {
+                                swap = Some((i, i + 1));
+                            }
+                            let own = f
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            left = ui
+                                .add(
                                     egui::TextEdit::singleline(&mut f.name)
-                                        .desired_width(160.)
+                                        .desired_width(180.)
                                         .hint_text(own),
-                                );
-                                h.path_note(ui, "", &f.path, false, &tail, Some(MUTED), true);
-                                ui.horizontal(|ui| {
-                                    if h.button(ui, "Change…", false, true, false) {
-                                        self.favorite_pick = Some(i);
-                                        actions.push("favorite");
-                                    }
-                                    if h.button(ui, "Remove", false, true, true) {
-                                        remove = Some(i);
-                                    }
-                                });
-                                ui.end_row();
+                                )
+                                .rect
+                                .left();
+                            if h.button(ui, "Change…", false, true, false) {
+                                self.favorite_pick = Some(i);
+                                actions.push("favorite");
+                            }
+                            if h.button(ui, "Remove", false, true, true) {
+                                remove = Some(i);
                             }
                         });
+                        // The folder below its name, in full.
+                        ui.horizontal(|ui| {
+                            ui.add_space((left - ui.cursor().left()).max(0.));
+                            ui.vertical(|ui| {
+                                h.path_note(ui, "", &f.path, false, &tail, Some(MUTED));
+                            });
+                        });
+                        ui.add_space(4.);
+                    }
                     if let Some((a, b)) = swap {
                         s.favorite_folders.swap(a, b);
                     }
@@ -16765,7 +16777,6 @@ impl Viewer {
                                 true,
                                 &tail,
                                 None,
-                                false,
                             );
                         }
                     }
@@ -16874,8 +16885,8 @@ impl Viewer {
                     );
                     let typical = typical_thumbnail(s.thumbnail_side());
                     for (i, folder) in s.watched_folders.iter_mut().enumerate() {
+                        h.path_note(ui, "", &folder.path, false, &tail, None);
                         ui.horizontal(|ui| {
-                            h.path_note(ui, "", &folder.path, false, &tail, None, true);
                             let subfolders = folder.subfolders;
                             h.check(ui, &mut folder.subfolders, "Subfolders");
                             if subfolders != folder.subfolders {
@@ -17291,7 +17302,7 @@ impl Viewer {
                         ),
                     );
                         if let Some(root) = cache.root() {
-                            h.path_note(ui, "Location: ", root, false, &tail, None, false);
+                            h.path_note(ui, "Location: ", root, false, &tail, None);
                         }
                         h.note(
                             ui,
@@ -17376,7 +17387,7 @@ impl Viewer {
                                 &tail,
                                 &format!(" · {}: {}", file.kinds(), file.reason),
                             );
-                            h.job_note(ui, job, false);
+                            h.job_note(ui, job);
                         }
                         ui.horizontal(|ui| {
                             if h.button(
@@ -17722,7 +17733,6 @@ impl Viewer {
                             false,
                             &tail,
                             None,
-                            false,
                         );
                     }
                     ui.horizontal(|ui| {
@@ -17855,7 +17865,7 @@ impl Viewer {
                             }
                             h.note(ui, p.file_name().unwrap_or_default().to_string_lossy());
                             let job = small_path_label(ui, p, true, &tail, "");
-                            h.job_note(ui, job, false);
+                            h.job_note(ui, job);
                         });
                     });
                 }
@@ -17873,7 +17883,7 @@ impl Viewer {
             }
             8 => {
                 h.note(ui, &self.gpu);
-                h.note(ui, RichText::new("Images are rendered by wgpu. Decoding, prefetching and image processing run off the UI thread.").color(MUTED));
+                h.note(ui, RichText::new("The GPU ways work as the image is drawn. The others are made in the background and take a moment for each image.").color(MUTED));
                 for mode in [
                     Upscale::Linear,
                     Upscale::Nearest,
@@ -17899,15 +17909,7 @@ impl Viewer {
                     "Adaptive sharpening strength",
                 );
                 h.note(ui, "ONNX / ESRGAN model");
-                h.path_note(
-                    ui,
-                    "",
-                    &s.model_path,
-                    true,
-                    &s.path_tail_settings,
-                    None,
-                    false,
-                );
+                h.path_note(ui, "", &s.model_path, true, &s.path_tail_settings, None);
                 if h.button(ui, "Choose ONNX model", false, true, false) {
                     actions.push("model");
                 }
@@ -17915,15 +17917,7 @@ impl Viewer {
                     ui,
                     "ONNX Runtime library (1.22; DirectML package on Windows)",
                 );
-                h.path_note(
-                    ui,
-                    "",
-                    &s.ort_library,
-                    true,
-                    &s.path_tail_settings,
-                    None,
-                    false,
-                );
+                h.path_note(ui, "", &s.ort_library, true, &s.path_tail_settings, None);
                 if h.button(ui, "Choose runtime library", false, true, false) {
                     actions.push("runtime");
                 }
@@ -17948,7 +17942,6 @@ impl Viewer {
                             true,
                             &tail,
                             None,
-                            false,
                         );
                         h.path_note(
                             ui,
@@ -17957,7 +17950,6 @@ impl Viewer {
                             false,
                             &tail,
                             None,
-                            false,
                         );
                     }
                     h.note(ui, "Primary backups are stored beside the executable. That folder must be writable.");
@@ -17988,15 +17980,7 @@ impl Viewer {
                     }
                     ui.separator();
                     h.note(ui, "Additional backup location");
-                    h.path_note(
-                        ui,
-                        "",
-                        &s.backup_extra,
-                        false,
-                        &s.path_tail_settings,
-                        None,
-                        false,
-                    );
+                    h.path_note(ui, "", &s.backup_extra, false, &s.path_tail_settings, None);
                     ui.horizontal(|ui| {
                         if h.button(ui, "Choose backup folder", false, true, false) {
                             actions.push("backup");
@@ -19007,7 +18991,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 ui.heading("Edit image keywords");
                 ui.label(path.file_name().unwrap_or_default().to_string_lossy());
                 ui.label("One keyword or phrase per line. This only changes this image.");
-                if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")) {
+                if crate::model::named_jpeg(&path) {
                     ui.label("JPEG keywords also update Windows Tags and IPTC. Maximum 64 UTF-8 bytes per phrase; no semicolons.");
                 }
                 self.hover.watch(
@@ -20740,6 +20724,7 @@ fn color_controls(ui: &mut egui::Ui, h: &mut Hover, value: &mut [u8; 4], label: 
             if picker.changed() {
                 *value = color.to_srgba_unmultiplied();
             }
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             if h.button(ui, label, open, true, false) {
                 open = !open;
                 ui.data_mut(|d| d.insert_temp(id, open));
@@ -23949,6 +23934,63 @@ mod tests {
         assert!(v.nav.history_len() < history);
     }
     #[test]
+    fn a_sorted_list_is_taken_while_older_ones_are_still_let_go() {
+        /// Let go only once told.
+        struct Slow(std::sync::mpsc::Receiver<()>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.0.recv();
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 20);
+        let mut gates = vec![];
+        while v.retire.available() {
+            let (gate, wait) = std::sync::mpsc::channel();
+            v.retire.retire(Slow(wait));
+            gates.push(gate);
+        }
+        let mut sorted = v.files.clone();
+        sorted.reorder(|paths| paths.reverse());
+        v.sort_request += 1;
+        v.sorting = true;
+        v.tx.send(Event::Sorted(v.sort_request, sorted.clone()))
+            .unwrap();
+        v.poll(&ctx);
+        assert!(!v.sorting);
+        assert_eq!(v.files[..], sorted[..]);
+        drop(gates);
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.visible.len(), 20);
+    }
+    #[test]
+    fn an_image_deleted_while_the_list_is_sorted_does_not_undo_the_order() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 20);
+        let mut sorted = v.files.clone();
+        sorted.reorder(|paths| paths.reverse());
+        v.drop_sort();
+        v.sorting = true;
+        let gone = v.files[7].clone();
+        v.remove_from_view(std::slice::from_ref(&gone));
+        v.tx.send(Event::Sorted(v.sort_request, sorted.clone()))
+            .unwrap();
+        v.poll(&ctx);
+        finish_view(&mut v, &ctx);
+        sorted.retain(|p| *p != gone);
+        assert_eq!(v.files[..], sorted[..]);
+        assert_eq!(v.visible.len(), 19);
+        // One overtaken changes nothing.
+        let before = v.files.clone();
+        let late = v.sort_request;
+        v.drop_sort();
+        let mut other = before.clone();
+        other.reorder(|paths| paths.reverse());
+        v.tx.send(Event::Sorted(late, other)).unwrap();
+        v.poll(&ctx);
+        assert_eq!(v.files[..], before[..]);
+    }
+    #[test]
     fn a_folder_can_be_opened_while_keywords_are_saved_and_closing_waits() {
         let ctx = egui::Context::default();
         let mut v = browsing_viewer(&ctx, 10);
@@ -25731,6 +25773,53 @@ mod tests {
         assert!(show(Pos2::new(400., 40.)).top() >= 60.);
     }
     #[test]
+    fn a_long_list_near_its_button_scrolls_to_its_last_entry() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.));
+        let mut last = Rect::NOTHING;
+        let mut frame = |anchor: Pos2, wheel: f32| {
+            let over = Pos2::new(400., 300.);
+            let events = vec![
+                egui::Event::PointerMoved(over),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0., wheel),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut rect = Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                let below = anchor + Vec2::new(0., 20.);
+                rect = near(ctx, Id::new(anchor.y as i32), anchor, below, |ui| {
+                    ui.set_width(200.);
+                    for n in 0..100 {
+                        last = ui.button(format!("Folder {n}")).rect;
+                    }
+                });
+            });
+            (rect, last)
+        };
+        // From a bar at the bottom, and from one at the top.
+        for anchor in [Pos2::new(400., 560.), Pos2::new(400., 30.)] {
+            for _ in 0..4 {
+                frame(anchor, 0.);
+            }
+            let (rect, last) = frame(anchor, 0.);
+            assert!(screen.contains_rect(rect), "{rect}");
+            assert!(rect.height() > 450. && !rect.contains_rect(last), "{rect}");
+            for _ in 0..100 {
+                frame(anchor, -100.);
+            }
+            let (rect, last) = frame(anchor, 0.);
+            assert!(rect.contains_rect(last), "{rect} {last}");
+        }
+    }
+    #[test]
     fn the_marked_and_selected_to_move_filters_show_only_those_images() {
         let ctx = egui::Context::default();
         let mut v = browsing_viewer(&ctx, 6);
@@ -27000,6 +27089,28 @@ mod tests {
             assert!(screen.contains_rect(done), "{name}: Done at {done:?}");
         }
     }
+    /// What a page of Settings draws when all of it is in view.
+    fn whole_settings_page(
+        v: &mut Viewer,
+        ctx: &egui::Context,
+        width: f32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut shapes = vec![];
+        for _ in 0..6 {
+            let size = Vec2::new(width + 16., 12000.);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    v.settings_contents(ui, &mut false, &mut vec![]);
+                });
+            });
+            shapes = output.shapes;
+        }
+        shapes
+    }
     /// Long folders and names, everything on: Settings are no wider than the
     /// window, and nothing on a page is.
     #[test]
@@ -27029,7 +27140,8 @@ mod tests {
         let name = "A profile with quite a long name, longer than most are";
         let mut faults = vec![];
         for (page, title) in SETTINGS_PAGES.iter().enumerate() {
-            for height in [540., 9000.] {
+            // As a window, and all of the page at once.
+            for whole in [None, Some(750.)] {
                 let ctx = egui::Context::default();
                 set_app_style(&ctx);
                 let mut v = viewer(&ctx);
@@ -27061,27 +27173,79 @@ mod tests {
                 v.settings = true;
                 v.settings_tab = page;
                 v.profile_edit = Some((None, name.into()));
-                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., height));
                 let mut wide = vec![];
-                for _ in 0..6 {
-                    let input = egui::RawInput {
-                        screen_rect: Some(screen),
-                        ..Default::default()
-                    };
-                    let output = ctx.run(input, |ctx| v.settings_window(ctx));
-                    wide.clear();
-                    for s in &output.shapes {
+                if let Some(width) = whole {
+                    for s in &whole_settings_page(&mut v, &ctx, width) {
                         collect(&s.shape, s.clip_rect, &mut wide);
                     }
+                } else {
+                    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 540.));
+                    for _ in 0..6 {
+                        let input = egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        };
+                        let output = ctx.run(input, |ctx| v.settings_window(ctx));
+                        wide.clear();
+                        for s in &output.shapes {
+                            collect(&s.shape, s.clip_rect, &mut wide);
+                        }
+                    }
+                    let window = ctx.memory(|m| m.area_rect(Id::new("Settings"))).unwrap();
+                    if !screen.contains_rect(window) {
+                        faults.push(format!("{title}: the window {window:?}"));
+                    }
                 }
-                let window = ctx.memory(|m| m.area_rect(Id::new("Settings"))).unwrap();
-                if !screen.contains_rect(window) {
-                    faults.push(format!("{title}: the window {window:?}"));
-                }
-                faults.extend(wide.iter().map(|w| format!("{title}: {w}")));
+                faults.extend(wide.iter().map(|w| format!("{title} {whole:?}: {w}")));
             }
         }
         assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+    #[test]
+    fn the_folders_in_settings_can_be_read() {
+        fn collect(shape: &egui::Shape, clip: Rect, texts: &mut Vec<(String, bool, f32)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, texts)),
+                egui::Shape::Text(text) => texts.push((
+                    text.galley.text().to_owned(),
+                    text.galley.elided,
+                    clip.width(),
+                )),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        set_app_style(&ctx);
+        let mut v = viewer(&ctx);
+        let favorite =
+            PathBuf::from("/photos/one folder/another folder/and yet another/Summer 2019");
+        let watched = favorite.join("The last of them");
+        v.lib.settings.favorite_folders = vec![crate::model::FavoriteFolder {
+            name: "Summer at the lake".into(),
+            path: favorite.clone(),
+        }];
+        v.lib.settings.watched_folders = vec![crate::model::WatchedFolder {
+            path: watched.clone(),
+            subfolders: true,
+            thumbnail_mb: 64,
+            first_view_mb: 64,
+            remove_oldest: false,
+        }];
+        v.settings = true;
+        v.settings_tab = SETTINGS_FOLDERS;
+        let mut texts = vec![];
+        for s in &whole_settings_page(&mut v, &ctx, 750.) {
+            collect(&s.shape, s.clip_rect, &mut texts);
+        }
+        for path in [&favorite, &watched] {
+            let shown = shown_path(path);
+            let found = texts.iter().filter(|t| t.0 == shown).collect::<Vec<_>>();
+            let near: Vec<_> = texts.iter().filter(|t| t.0.contains("photos")).collect();
+            assert!(!found.is_empty(), "{shown}: {near:?}");
+            assert!(found.iter().all(|t| !t.1), "{shown} is cut");
+        }
+        let name = texts.iter().find(|t| t.0 == "Summer at the lake").unwrap();
+        assert!(name.2 >= 150., "the name's field is {} wide", name.2);
     }
     #[test]
     fn settings_made_wide_fit_a_smaller_window_later() {
