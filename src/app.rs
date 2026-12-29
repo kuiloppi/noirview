@@ -5716,7 +5716,7 @@ impl Viewer {
             .is_none_or(|g| g.count != count || g.start != self.grid_start)
         {
             self.grid_ghosts = Some(GridGhosts {
-                page: self.ghost_page(),
+                page: self.page_tiles(),
                 waiting: true,
                 deleted: HashSet::new(),
                 textures: HashMap::new(),
@@ -5760,7 +5760,7 @@ impl Viewer {
             let (page, start, mut deleted, mut textures, above, below) = match ghosts {
                 Some(g) => (g.page, g.start, g.deleted, g.textures, g.above, g.below),
                 None => (
-                    self.ghost_page(),
+                    self.page_tiles(),
                     self.grid_start,
                     HashSet::new(),
                     HashMap::new(),
@@ -8853,7 +8853,7 @@ impl Viewer {
             let end = dir.len();
             return Some((dir + &name(p), end));
         }
-        let (page, _) = self.page_paths();
+        let page = self.tiles_shown();
         let first = page.first()?;
         let s = &self.lib.settings;
         let mut title = String::new();
@@ -9416,11 +9416,7 @@ impl Viewer {
                 .grid_start
                 .min(self.visible.len().saturating_sub(1) / count * count);
         }
-        // The scrolling grid shows them too, until it is scrolled.
-        let ghosts = self
-            .grid_ghosts
-            .as_ref()
-            .filter(|g| g.count == count && (!all || g.start == self.grid_start));
+        let ghosts = self.ghosts_shown();
         let ghost_rows = ghosts.map(|g| (g.above.clone(), g.below.clone()));
         let deleted: HashSet<PathBuf> = ghosts.map(|g| g.deleted.clone()).unwrap_or_default();
         let ghost_textures = ghosts.map(|g| g.textures.clone()).unwrap_or_default();
@@ -9907,10 +9903,9 @@ impl Viewer {
             }
         }
     }
-    /// Page size in use (see `grid_layout::effective`).
-    /// The tiles a marked page keeps: the page, or in the scrolling grid
+    /// The tiles on screen, and those a marked page keeps: the page, or in the scrolling grid
     /// every tile on screen (full rows).
-    fn ghost_page(&mut self) -> Vec<PathBuf> {
+    fn page_tiles(&mut self) -> Vec<PathBuf> {
         let on_screen = self.grid_rows * self.grid_columns;
         if self.move_grid_all() && on_screen > 0 {
             let count = self.grid_count().max(on_screen);
@@ -9931,6 +9926,7 @@ impl Viewer {
             _ => count,
         }
     }
+    /// Page size in use (see `grid_layout::effective`).
     fn grid_count(&self) -> usize {
         crate::grid_layout::effective(
             self.page_size_setting(),
@@ -10187,7 +10183,7 @@ impl Viewer {
     fn clear_selection(&mut self, view: bool) {
         self.remember_selection();
         let message = if view {
-            let page: HashSet<PathBuf> = self.page_paths().0.into_iter().collect();
+            let page: HashSet<PathBuf> = self.tiles_shown().into_iter().collect();
             let selection = self.active_selection();
             let before = selection.len();
             selection.retain(|p| !page.contains(p));
@@ -11333,6 +11329,27 @@ impl Viewer {
         };
         (present(page), present(next))
     }
+    /// The page kept with its deleted tiles marked, while it is what the grid
+    /// shows. (The scrolling grid shows it too, until it is scrolled.)
+    fn ghosts_shown(&self) -> Option<&GridGhosts> {
+        let (count, all) = (self.shown_count(), self.move_grid_all());
+        self.grid_ghosts
+            .as_ref()
+            .filter(|g| g.count == count && (!all || g.start == self.grid_start))
+    }
+    /// The images whose tiles are on screen. Not always the list's page: one
+    /// kept after a deletion stays as it was, while the list behind it has
+    /// moved up (Select all (view) must not take an image nobody sees) or is
+    /// in another order.
+    fn tiles_shown(&mut self) -> Vec<PathBuf> {
+        match self.ghosts_shown() {
+            Some(g) => (g.page.iter())
+                .filter(|p| !g.deleted.contains(*p) && self.visible.position_of_path(p).is_some())
+                .cloned()
+                .collect(),
+            None => self.page_tiles(),
+        }
+    }
     fn grid_page(&mut self, next: bool) {
         self.preview = None;
         // Paging on: no page is waited for.
@@ -11879,7 +11896,7 @@ impl Viewer {
                     let paths = if long {
                         self.visible.all()
                     } else {
-                        self.page_paths().0
+                        self.tiles_shown()
                     };
                     self.remember_selection();
                     if long {
@@ -12038,7 +12055,7 @@ impl Viewer {
                     false,
                     selecting,
                 ) {
-                    let page = self.page_paths().0;
+                    let page = self.tiles_shown();
                     self.remember_selection();
                     self.select_page(page, "select_view");
                 }
@@ -18520,7 +18537,7 @@ impl Viewer {
     /// first of the page on screen, else the image open; and which it is.
     fn preview_image(&mut self) -> Option<(PathBuf, &'static str)> {
         if self.grid {
-            if let Some(first) = self.page_paths().0.into_iter().next() {
+            if let Some(first) = self.tiles_shown().into_iter().next() {
                 return Some((first, "first on the grid page"));
             }
         }
@@ -20381,6 +20398,10 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             return;
         }
         self.pregen_key = Some(key);
+        // Nothing is made in the background: no copy of a long list for it.
+        if self.lib.settings.loading_mode != crate::model::LoadingMode::Aggressive {
+            return self.images.pregenerate(Vec::new(), &self.lib.settings);
+        }
         let start = if self.grid {
             self.grid_start
         } else {
@@ -20498,10 +20519,15 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             if let Some(p) = &self.preview {
                 high.push(self.images.key(p.clone(), false));
             }
+            // (As the grid will show it: a kept page can end now.)
+            self.settle_ghosts();
+            let tiles = self.tiles_shown();
             let (page, next) = self.page_paths();
-            high.extend(page.into_iter().map(|p| self.images.key(p, true)));
+            // Those that moved up to a kept page's place: the next page's first.
+            let moved_up: Vec<_> = page.into_iter().filter(|p| !tiles.contains(p)).collect();
+            high.extend(tiles.into_iter().map(|p| self.images.key(p, true)));
             // Prepare the next page first, then the previous one, in the background.
-            let next = next.iter().cloned();
+            let next = moved_up.into_iter().chain(next);
             let previous = self.visible.page(
                 self.grid_start.saturating_sub(count),
                 self.grid_start.min(count),
@@ -24513,6 +24539,52 @@ mod tests {
         v.grid_page(false);
         assert_eq!(v.grid_start, last, "back from the first to the last");
     }
+    /// The next image moves up to the deleted one's place in the list, not on
+    /// screen: Select all (view) took it along, unseen.
+    #[test]
+    fn select_all_of_a_page_with_deleted_tiles_takes_what_is_on_screen() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 30);
+        v.grid = true;
+        v.lib.settings.grid_round_full = false;
+        v.lib.settings.thumbnail_count = 12;
+        let files: Vec<PathBuf> = v.files.iter().map(|p| p.to_path_buf()).collect();
+        v.remove_from_view(&[files[3].clone(), files[7].clone()]);
+        let left = |list: &[PathBuf]| -> Vec<PathBuf> {
+            (list.iter())
+                .filter(|p| **p != files[3] && **p != files[7])
+                .cloned()
+                .collect()
+        };
+        v.view_pending = false;
+        v.visible = left(&files).into();
+        let page = left(&files[..12]);
+        assert_eq!(v.tiles_shown(), page);
+        let shown = v.tiles_shown();
+        v.select_page(shown, "select_view");
+        assert_eq!(v.active_selection().len(), 10);
+        assert!(!v.active_selection().contains(&files[12]));
+        v.clear_selection(true);
+        assert!(v.active_selection().is_empty());
+        // Asked for: the tiles on screen, also when the list behind the page
+        // is in another order now.
+        for backwards in [false, true] {
+            let mut list = left(&files);
+            if backwards {
+                list.reverse();
+            }
+            v.visible = list.into();
+            let asked = v.image_demand(&ctx);
+            for p in &page {
+                assert!(asked.contains(&v.images.key(p.clone(), true)), "{p:?}");
+            }
+            assert_eq!(asked.len(), page.len());
+        }
+        // The next page starts with those that moved up.
+        v.visible = left(&files).into();
+        v.grid_page(true);
+        assert_eq!(v.tiles_shown()[0], files[12]);
+    }
     #[test]
     fn paging_back_after_a_jump_ignores_the_page_frozen_before_it() {
         let ctx = egui::Context::default();
@@ -25461,8 +25533,9 @@ mod tests {
     fn a_list_sorted_by_date_keeps_its_order_when_an_image_comes() {
         use crate::sorting::SortKey;
         let dir = tempfile::tempdir().unwrap();
+        let folder = crate::model::real_path(dir.path());
         let png = |name: String, age: u64| {
-            let path = dir.path().join(name);
+            let path = folder.join(name);
             image::RgbImage::new(8, 8).save(&path).unwrap();
             let time = std::time::SystemTime::now() - Duration::from_secs(age);
             std::fs::File::options()
@@ -25482,7 +25555,7 @@ mod tests {
             v.lib.settings.sort_key = SortKey::Modified;
             v.lib.settings.sort_descending = descending;
             v.grid = grid;
-            v.open(dir.path().to_path_buf());
+            v.open(folder.clone());
             let mut window = eframe::Frame::_new_kittest();
             let mut frame = |v: &mut Viewer| {
                 let raw = egui::RawInput {

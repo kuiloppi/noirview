@@ -91,7 +91,30 @@ fn open_with_seed(store: &Store, seed: Option<&Library>) -> Result<Connection> {
     }
     Ok(connection)
 }
+/// What `read` gives of a database. A disk error can pass (another program
+/// looks at the file, the one who had it open is just closing it): tried again
+/// a few times, as NoirView does without a database it could not read.
+pub fn patiently<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    let passing = |e: &anyhow::Error| {
+        use rusqlite::ErrorCode::{CannotOpen, SystemIoFailure};
+        e.chain()
+            .filter_map(|e| e.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+            .any(|code| matches!(code, CannotOpen | SystemIoFailure))
+    };
+    let mut tries = 0;
+    loop {
+        let done = read();
+        if tries == 4 || !done.as_ref().is_err_and(passing) {
+            return done;
+        }
+        tries += 1;
+        std::thread::sleep(Duration::from_millis(50 * tries));
+    }
+}
 pub fn load(store: &Store) -> Result<Library> {
+    patiently(|| load_once(store))
+}
+fn load_once(store: &Store) -> Result<Library> {
     let connection =
         Connection::open_with_flags(database_path(store), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     configure(&connection)?;
@@ -1072,6 +1095,51 @@ mod tests {
     use crate::model::PhotoMeta;
     use crossbeam_channel::{unbounded, Receiver};
 
+    #[test]
+    fn a_disk_error_that_passes_is_waited_out() {
+        let failing = |errors: usize, code: i32| {
+            let mut asked = 0;
+            let done = patiently(|| {
+                asked += 1;
+                if asked > errors {
+                    return Ok(());
+                }
+                let error = rusqlite::ffi::Error::new(code);
+                Err(rusqlite::Error::SqliteFailure(error, None)).context("Cannot open")
+            });
+            (done.is_ok(), asked)
+        };
+        use rusqlite::ffi;
+        assert_eq!(failing(0, 0), (true, 1));
+        assert_eq!(failing(2, ffi::SQLITE_IOERR_DELETE_NOENT), (true, 3));
+        assert_eq!(failing(2, ffi::SQLITE_CANTOPEN), (true, 3));
+        assert_eq!(failing(9, ffi::SQLITE_IOERR), (false, 5));
+        assert_eq!(failing(9, ffi::SQLITE_NOTADB), (false, 1));
+        assert_eq!(failing(9, ffi::SQLITE_CORRUPT), (false, 1));
+    }
+    /// Another program holds the library just when NoirView starts.
+    #[test]
+    fn a_library_that_cannot_be_read_for_a_moment_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            path: dir.path().join("library.json"),
+            exe_dir: dir.path().into(),
+        };
+        let mut library = Library::default();
+        library.settings.volume = 0.25;
+        store.save(&library).unwrap();
+        let (database, aside) = (database_path(&store), dir.path().join("aside"));
+        std::fs::rename(&database, &aside).unwrap();
+        std::fs::create_dir(&database).unwrap();
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            std::fs::remove_dir(&database).unwrap();
+            std::fs::rename(&aside, &database).unwrap();
+        });
+        let read = store.load();
+        back.join().unwrap();
+        assert_eq!(read.unwrap().settings.volume, 0.25);
+    }
     #[test]
     fn a_value_that_cannot_be_read_takes_no_other_settings_along() {
         let mut library = Library {

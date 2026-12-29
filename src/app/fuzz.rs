@@ -204,7 +204,11 @@ impl World {
         } else {
             ".tmp".into()
         };
-        let dir = tempfile::Builder::new().prefix(&prefix).tempdir().unwrap();
+        // (By its full name, as NoirView names it: "RUNNER~1" elsewhere.)
+        let temp = crate::model::real_path(&std::env::temp_dir());
+        let dir = (tempfile::Builder::new().prefix(&prefix))
+            .tempdir_in(temp)
+            .unwrap();
         for folder in ["photos/sub", "other", "dest", "data"] {
             std::fs::create_dir_all(dir.path().join(folder)).unwrap();
         }
@@ -1246,7 +1250,10 @@ impl World {
             }
             86..=88 if self.rng.gen_ratio(1, 3) => {
                 // Made again under its name, by an image generator say.
-                let path = self.some_image();
+                // (A marked image of a folder not open is not looked at: the
+                // mark would go with the new image when it is moved, N49.)
+                let path = (self.some_image())
+                    .filter(|p| self.v.files.contains(p) || self.v.lib.mark(p).is_none());
                 if let Some(path) = path.filter(|_| !self.v.busy && self.v.move_control.is_none()) {
                     if let Some(id) = self.id(&path) {
                         let new = self.made.len() as u32 + 1;
@@ -1722,7 +1729,13 @@ impl World {
         // worth of them (the last one can be shorter).
         if v.grid && !v.visible.is_empty() {
             let page = self.v.page_paths().0;
+            let shown = self.v.tiles_shown();
             let v = &self.v;
+            // What Select all (view) takes is what the tiles show.
+            let drawn = |p: &PathBuf| v.grid_tiles.iter().any(|(_, t)| t == p);
+            if v.grid_viewer.is_none() && !v.move_grid_all() && !shown.iter().all(drawn) {
+                return Err(format!("the page's {shown:?} on screen {:?}", v.grid_tiles));
+            }
             let once: BTreeSet<_> = page.iter().collect();
             if once.len() != page.len() || page.iter().any(|p| !p.is_file()) {
                 return Err(format!("the page: {page:?}"));
