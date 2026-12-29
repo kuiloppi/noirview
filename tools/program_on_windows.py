@@ -15,6 +15,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -39,6 +40,10 @@ user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] *
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
 user32.mouse_event.argtypes = [wintypes.DWORD] * 4 + [ctypes.c_size_t]
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
 Found = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -166,6 +171,13 @@ def front(window):
     time.sleep(0.05)
 
 
+def in_front(window):
+    """Whether the middle of the window is seen."""
+    left, top, right, bottom = rect(window, True)
+    middle = wintypes.POINT((left + right) // 2, top + (bottom - top) * 2 // 5)
+    return user32.GetAncestor(user32.WindowFromPoint(middle), 2) == window
+
+
 def mouse(window, x, y, *flags, turn=0):
     """The pointer at (x, y) of the window, from 0 to 1, then the buttons."""
     left, top, right, bottom = rect(window, True)
@@ -184,6 +196,22 @@ def key(window, name, times=1):
         time.sleep(0.03)
         user32.keybd_event(KEYS[name], user32.MapVirtualKeyW(KEYS[name], 0), 2, 0)
         time.sleep(0.03)
+
+
+class KeyInput(ctypes.Structure):
+    _fields_ = [("kind", wintypes.DWORD), ("gap", wintypes.DWORD), ("key", wintypes.WORD), ("scan", wintypes.WORD),
+                ("flags", wintypes.DWORD), ("time", wintypes.DWORD), ("extra", ctypes.c_size_t),
+                ("room", ctypes.c_byte * 8)]
+
+
+def write(text):
+    """Written as a keyboard would, whatever letters its layout has."""
+    for letter in text:
+        for up in (0, 2):
+            one = KeyInput(1, 0, 0, ord(letter), 4 | up, 0, 0)
+            if user32.SendInput(1, ctypes.byref(one), ctypes.sizeof(one)) != 1:
+                raise ctypes.WinError(ctypes.get_last_error())
+        time.sleep(0.01)
 
 
 def with_ctrl(window, name):
@@ -435,6 +463,85 @@ def with_the_mouse():
     close()
 
 
+def opened_by_the_dialog():
+    say("== a folder chosen in Windows' own dialog")
+    folder = os.path.join(WORK, "another folder äö (2)")
+    os.makedirs(folder, exist_ok=True)
+    for n in (2, 5, 11):
+        make(os.path.join(folder, f"q{n:02}.png"), n)
+    start(image(4))
+    if not shows(4, "started", 30):
+        return
+    time.sleep(1)
+    window = windows()[0][0]
+    for times in ("once", "again"):
+        key(window, "o")
+        dialog, _ = until(lambda: [w for w in windows() if w[0] != window], 20)
+        if not check(dialog, f"{times}: the dialog is there"):
+            break
+        time.sleep(2)
+        front(dialog[0][0])
+        # (The field for the folder's name has the keyboard as it opens.)
+        write(folder if times == "once" else IMAGES)
+        time.sleep(0.5)
+        picture(f"written-{times}")
+        key(dialog[0][0], "enter")
+        gone, took = until(lambda: len(windows()) == 1, 10)
+        check(gone, f"{times}: the dialog closed ({took:.1f} s)")
+        shows(2 if times == "once" else 0, f"{times}: the folder's first image", 10)
+        key(window, "right")
+        shows(5 if times == "once" else 1, f"{times}: the next one", 5)
+    close()
+    start()
+    shows(1, "started again without an image", 30)
+    close()
+
+
+def settings(**changed):
+    """Changed in the program's own file while it is closed."""
+    library = sqlite3.connect(os.path.join(DATA, "library.sqlite3"))
+    state = json.loads(library.execute("SELECT header FROM app_state").fetchone()[0])
+    state["settings"].update(changed)
+    library.execute("UPDATE app_state SET header=?", (json.dumps(state),))
+    library.commit()
+    library.close()
+
+
+def moving():
+    say("== all of a folder moved to another")
+    folder, there = os.path.join(WORK, "move from"), os.path.join(WORK, "moved äö")
+    for name in (folder, there):
+        shutil.rmtree(name, ignore_errors=True)
+        os.makedirs(name)
+    for n in range(8):
+        make(os.path.join(folder, f"m{n:02}.png"), n)
+    settings(destination=there)
+    start(os.path.join(folder, "m03.png"))
+    if not shows(3, "started", 30):
+        return
+    window = windows()[0][0]
+    user32.SetWindowPos(window, None, 0, 0, 1270, 800, 4)
+    time.sleep(1)
+    key(window, "g")
+    time.sleep(2)
+    mouse(window, 0.5, 0.95)
+    time.sleep(1)
+    picture("move-grid", window)
+    # Move, and Move images of what it asks.
+    data = [open(os.path.join(folder, f"m{n:02}.png"), "rb").read() for n in range(8)]
+    mouse(window, 0.788, 0.947, *LEFT)
+    time.sleep(1)
+    picture("move-asked", window)
+    mouse(window, 0.363, 0.617, *LEFT)
+    done, took = until(lambda: len(os.listdir(there)) == 8 and not os.listdir(folder), 20)
+    check(done, f"all moved ({took:.1f} s): {sorted(os.listdir(there))}, left {os.listdir(folder)}")
+    now = [open(os.path.join(there, name), "rb").read() for name in sorted(os.listdir(there))]
+    check(now == data, "the images are what they were")
+    time.sleep(2)
+    picture("moved", window)
+    close()
+
+
 def deleting():
     say("== deleted, restored and marked")
     start(image(7))
@@ -560,22 +667,24 @@ def many_at_the_very_first(rounds=5, count=4):
 def many_at_once(count=4):
     say(f"== {count} images opened at the same time")
     before = notes()
-    for n in range(count):
-        start(image(n))
+    given = {start(image(n)).pid: n for n in range(count)}
     there, took = until(lambda: len(windows()) == count, 60)
     check(there, f"{len(windows())} windows of {count} ({took:.1f} s)")
     time.sleep(6)
     # Each to the front in turn.
-    images = []
-    for window, _, _ in windows():
-        user32.SetWindowPos(window, wintypes.HWND(-1), 0, 0, 0, 0, 3)
+    for window, pid, _ in windows():
+        raised = user32.SetWindowPos(window, wintypes.HWND(-1), 0, 0, 0, 0, 3)
+        if not until(lambda: in_front(window), 2)[0]:
+            say(f"      the window of image {given.get(pid)} did not come to the front "
+                f"({raised}, {ctypes.get_last_error()}), asked again")
+            front(window)
         # (Drawing can be slow without a graphics card.)
-        until(lambda: shown(window) not in (None, *images), 5)
-        images.append(shown(window))
-        if images.count(images[-1]) > 1 or images[-1] is None:
-            picture(f"many-{len(images)}")
+        right, took = until(lambda: shown(window) == given.get(pid), 5)
+        check(right, f"the window of image {given.get(pid)} shows {shown(window)} "
+              f"({took:.1f} s, in front: {in_front(window)})")
+        if not right:
+            picture(f"many-{given.get(pid)}")
         user32.SetWindowPos(window, wintypes.HWND(-2), 0, 0, 0, 0, 3)
-    check(sorted(map(str, images)) == list(map(str, range(count))), f"each its own image: {images}")
     picture("many")
     pids = [pid for _, pid, _ in windows()]
     used, begin = [cpu_time(p) for p in pids], time.time()
@@ -656,6 +765,8 @@ def main():
         elif first_start():
             second_start()
             with_the_mouse()
+            opened_by_the_dialog()
+            moving()
             deleting()
             closed_while_starting()
             many_at_once()

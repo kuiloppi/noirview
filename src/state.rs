@@ -5,9 +5,10 @@ use crate::{
     model::{Library, PhotoMeta},
     ratings::Mark,
     storage::Store,
+    two_windows::Elsewhere,
 };
 use anyhow::{bail, ensure, Context, Result};
-use crossbeam_channel::{bounded, Sender, TrySendError};
+use crossbeam_channel::{bounded, RecvTimeoutError, Sender, TrySendError};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize as _;
 use serde_json::Value;
@@ -203,6 +204,12 @@ pub fn rebuild(store: &Store, library: &Library) -> Result<()> {
 /// The library as NoirView uses it: the header, the rows that are favorite,
 /// Elite or carry an identity, and the tracked marks. Keywords live in the
 /// images and the keyword index, not here.
+/// The settings, tags and such, without the marks.
+fn header(connection: &Connection) -> Result<Library> {
+    let header: String =
+        connection.query_row("SELECT header FROM app_state WHERE id=1", [], |r| r.get(0))?;
+    Ok(serde_json::from_str(&header)?)
+}
 fn read_library(connection: &Connection) -> Result<Library> {
     read_rows(connection, false)
 }
@@ -805,6 +812,19 @@ impl Patch {
         self.marks.extend(library.tracked_marks.take_changes());
         self.ratings.extend(library.ratings.take_changes());
     }
+    /// Whether marks would be lost with it. One that the image itself says
+    /// is found there again.
+    fn has_marks(&self) -> bool {
+        let in_image = |path: &Path| {
+            let mark = (self.photos.get(path))
+                .and_then(|meta| meta.as_ref())
+                .and_then(Mark::of);
+            mark.is_some() && self.ratings.get(path) == Some(&mark)
+        };
+        self.photos.keys().any(|path| !in_image(path))
+            || (self.marks.values())
+                .any(|record| !record.as_ref().is_some_and(|r| in_image(&r.path)))
+    }
     fn merge(&mut self, newer: Self) {
         if newer.header.is_some() {
             self.header = newer.header;
@@ -905,8 +925,12 @@ enum Action {
 struct Request {
     patch: Patch,
     action: Action,
+    /// The window has taken in what `Notice::Elsewhere` told.
+    joined: bool,
 }
 pub enum Notice {
+    /// Another window has saved the library since this one read it.
+    Elsewhere(Box<Elsewhere>),
     Identified(Result<Box<identity::Plan>, String>, u64),
     Saved(Result<(), String>, bool),
     /// Another NoirView window has the library: nothing was saved (`flush`:
@@ -947,18 +971,55 @@ impl std::error::Error for OtherWindow {}
 pub struct StateWriter {
     tx: Sender<Request>,
     pending: Patch,
+    joined: bool,
     thread: Option<JoinHandle<()>>,
 }
 impl StateWriter {
+    #[cfg(test)]
     pub fn new(store: Store, notify: impl Fn(Notice) + Send + 'static) -> Self {
+        Self::of_window(store, None, notify)
+    }
+    /// `opened`: the library as the window read it and as it began to use it
+    /// (without the marks).
+    pub fn of_window(
+        store: Store,
+        mut opened: Option<Box<[Library; 2]>>,
+        notify: impl Fn(Notice) + Send + 'static,
+    ) -> Self {
         let (tx, rx) = bounded::<Request>(2);
         let thread = std::thread::spawn(move || {
             let mut lock = None;
             let mut connection = None;
             let mut pending = Patch::default();
             let mut mended = 0;
-            while let Ok(request) = rx.recv() {
+            // Another window has the library: tried again here, without a word
+            // to the window until it is free.
+            let mut held = false;
+            // What it had changed by then, until the window has taken it in.
+            let mut elsewhere: Option<Box<Elsewhere>> = None;
+            loop {
+                let (request, again) = if held {
+                    match rx.recv_timeout(crate::repaint::HELD_INTERVAL) {
+                        Ok(request) => (request, false),
+                        Err(RecvTimeoutError::Timeout) => {
+                            let (patch, action) = (Patch::default(), Action::Save);
+                            let joined = false;
+                            #[rustfmt::skip]
+                            let request = Request { patch, action, joined };
+                            (request, true)
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(request) => (request, false),
+                        Err(_) => break,
+                    }
+                };
                 pending.merge(request.patch);
+                if request.joined {
+                    elsewhere = None;
+                }
                 let lock_result = (|| -> Result<()> {
                     if lock.is_none() {
                         let path = store.path.with_file_name("library.lock");
@@ -985,7 +1046,11 @@ impl StateWriter {
                 if let Err(e) = lock_result {
                     let error = format!("{e:#}");
                     let other = e.is::<OtherWindow>();
-                    let marks = !pending.photos.is_empty() || !pending.marks.is_empty();
+                    held = other;
+                    if other && again {
+                        continue;
+                    }
+                    let marks = pending.has_marks();
                     match request.action {
                         Action::Save | Action::Flush if other => notify(Notice::OtherWindow {
                             flush: matches!(request.action, Action::Flush),
@@ -1001,6 +1066,7 @@ impl StateWriter {
                     }
                     continue;
                 }
+                held = false;
                 let repair = match &request.action {
                     Action::Restore(path, true) => Some(Some(path)),
                     Action::Renew => Some(None),
@@ -1008,6 +1074,7 @@ impl StateWriter {
                 };
                 if let Some(from) = repair {
                     connection = None;
+                    (opened, elsewhere) = (None, None);
                     let result = (|| -> Result<Box<Library>> {
                         // A backup that cannot be read changes nothing.
                         let library = match from {
@@ -1026,17 +1093,34 @@ impl StateWriter {
                     notify(Notice::Restored(result));
                     continue;
                 }
-                let save = |connection: &mut Option<Connection>, pending: &mut Patch| {
+                let mut save = |connection: &mut Option<Connection>, pending: &mut Patch| {
                     if connection.is_none() {
-                        let mut opened = open(&store)?;
+                        let there = database_path(&store).exists();
+                        let mut library = open(&store)?;
                         // Before any change is written: the backup then has
                         // the library as it was.
-                        match clean_up(&store, &mut opened) {
+                        match clean_up(&store, &mut library) {
                             Ok(Some(done)) => notify(Notice::Cleaned(Ok(done))),
                             Ok(None) => {}
                             Err(e) => notify(Notice::Cleaned(Err(format!("{e:#}")))),
                         }
-                        *connection = Some(opened);
+                        // (One made just now has nobody's changes.)
+                        let opened = opened.take().filter(|_| there);
+                        if let Some([read, base]) = opened.as_deref() {
+                            let now = header(&library).ok();
+                            elsewhere = now
+                                .and_then(|now| Elsewhere::new(read, base, &now))
+                                .map(Box::new);
+                            if let Some(there) = &elsewhere {
+                                notify(Notice::Elsewhere(there.clone()));
+                            }
+                        }
+                        *connection = Some(library);
+                    }
+                    if let (Some(there), Some(mine)) = (&elsewhere, &mut pending.header) {
+                        if let Some(joined) = there.joined(mine) {
+                            *mine = joined;
+                        }
                     }
                     pending.apply(connection.as_mut().unwrap())?;
                     *pending = Patch::default();
@@ -1103,14 +1187,20 @@ impl StateWriter {
         Self {
             tx,
             pending: Patch::default(),
+            joined: false,
             thread: Some(thread),
         }
+    }
+    /// From now on what is saved has what `Notice::Elsewhere` told.
+    pub fn joined(&mut self) {
+        self.joined = true;
     }
     fn request(&mut self, library: &mut Library, action: Action) -> Result<()> {
         self.pending.capture(library);
         let request = Request {
             patch: std::mem::take(&mut self.pending),
             action,
+            joined: self.joined,
         };
         match self.tx.try_send(request) {
             Ok(()) => Ok(()),
@@ -1150,6 +1240,7 @@ impl StateWriter {
             let request = Request {
                 patch: Patch::default(),
                 action: Action::Restore(path, true),
+                joined: false,
             };
             self.tx
                 .try_send(request)
@@ -1164,6 +1255,7 @@ impl StateWriter {
         let request = Request {
             patch: Patch::default(),
             action: Action::Renew,
+            joined: false,
         };
         self.tx
             .try_send(request)
@@ -1793,6 +1885,28 @@ mod tests {
         writer.shutdown();
     }
     #[test]
+    fn a_mark_that_the_image_says_itself_does_not_wait_for_the_library() {
+        let (image, other) = (Path::new("a.jpg"), Path::new("b.jpg"));
+        let waits = |change: &dyn Fn(&mut Library)| {
+            let mut lib = Library::default();
+            change(&mut lib);
+            let mut patch = Patch::default();
+            patch.capture(&mut lib);
+            patch.has_marks()
+        };
+        assert!(!waits(&|_| {}));
+        assert!(!waits(&|lib| assert!(lib.rating_read(image, Some(5)))));
+        assert!(waits(&|lib| lib.set_mark(image, Some(Mark::Favorite))));
+        assert!(waits(&|lib| {
+            lib.rating_read(image, Some(5));
+            lib.set_mark(other, Some(Mark::Favorite));
+        }));
+        assert!(waits(&|lib| {
+            lib.rating_read(image, Some(5));
+            lib.set_mark(image, None);
+        }));
+    }
+    #[test]
     fn another_instance_cannot_write_and_retry_retains_unsaved_edits() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
@@ -1814,9 +1928,10 @@ mod tests {
                 marks: true
             }
         ));
+        // Tried again without asking the window, and without a word to it.
+        assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
         fs2::FileExt::unlock(&lock).unwrap();
-        writer.flush(&mut lib).unwrap();
-        saved(&rx, true).unwrap();
+        saved(&rx, false).unwrap();
         lib.photos.forget_keywords();
         assert_eq!(*store.load().unwrap().photos, *lib.photos);
         writer.shutdown();

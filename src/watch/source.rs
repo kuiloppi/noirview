@@ -407,7 +407,7 @@ impl DirectorySource {
                     continue;
                 };
                 if model::supported(&path) {
-                    let gone = removed && !path.exists();
+                    let gone = removed && !model::is_there(&path);
                     files.push((path, gone));
                 } else if path.is_dir()
                     || matches!(

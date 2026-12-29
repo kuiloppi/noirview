@@ -1658,6 +1658,19 @@ fn stored_name(path: &Path) -> Option<std::ffi::OsString> {
     let length = found.cFileName.iter().position(|c| *c == 0)?;
     (length > 0).then(|| std::ffi::OsString::from_wide(&found.cFileName[..length]))
 }
+/// Whether there is something at `path`, by this very name: Windows also finds
+/// it by the name it had before its letters' case was changed.
+pub fn is_there(path: &Path) -> bool {
+    path.exists() && is_name(path)
+}
+/// Whether what is at `path` is written so in its folder.
+pub fn is_name(path: &Path) -> bool {
+    #[cfg(windows)]
+    let right = stored_name(path).is_none_or(|name| path.file_name() == Some(&name));
+    #[cfg(not(windows))]
+    let right = !path.as_os_str().is_empty();
+    right
+}
 /// Whether `path` is `root` or inside it (on Windows case-insensitive,
 /// without the `\\?\` prefix).
 pub fn path_under(path: &Path, root: &Path) -> bool {

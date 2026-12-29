@@ -45,6 +45,8 @@ impl JournalClient for PipeJournal {
 const BATCH: usize = 50_000;
 /// `USN_REASON_CLOSE`: the file's handle was closed (its writing ended).
 const REASON_CLOSE: u32 = 0x8000_0000;
+/// `USN_REASON_FILE_DELETE`, `USN_REASON_RENAME_OLD_NAME`.
+const REASON_GONE: u32 = 0x200 | 0x1000;
 /// A file still open after this long is handed over anyway.
 const OPEN_WAIT: Duration = Duration::from_secs(120);
 /// How often the journal is read for live changes.
@@ -206,7 +208,7 @@ impl HybridSource {
             began.and_then(|(id, from)| self.read_since(folder, volume, id, from).ok().flatten());
         match changed {
             Some((_, images, _)) => out.extend(images.into_iter().map(|(path, removed, _)| {
-                if removed && !path.exists() {
+                if removed && !model::is_there(&path) {
                     Change::Removed { root, path }
                 } else {
                     Change::File { root, path }
@@ -276,7 +278,9 @@ impl HybridSource {
                 if !model::supported(&image) {
                     continue;
                 }
-                images.push((image, change.removed, change.reasons & REASON_CLOSE != 0));
+                // (Looked for by its very name when it is told on.)
+                let removed = change.removed || change.reasons & REASON_GONE != 0;
+                images.push((image, removed, change.reasons & REASON_CLOSE != 0));
             }
             position = next;
             if !more {
@@ -302,7 +306,7 @@ impl HybridSource {
         };
         let changed = images.len();
         for (image, removed, _) in images {
-            out.push(if removed && !image.exists() {
+            out.push(if removed && !model::is_there(&image) {
                 Change::Removed { root, path: image }
             } else {
                 Change::File { root, path: image }
@@ -423,7 +427,7 @@ impl HybridSource {
             .collect();
         for path in settled {
             let (root, removed, ..) = self.live_files.remove(&path).unwrap();
-            out.push(if removed && !path.exists() {
+            out.push(if removed && !model::is_there(&path) {
                 Change::Removed { root, path }
             } else {
                 Change::File { root, path }

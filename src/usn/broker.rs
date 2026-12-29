@@ -398,14 +398,15 @@ pub fn read_changes(
         if !roots.iter().any(|r| lower.starts_with(r.as_str())) {
             continue;
         }
-        match index.get(&lower) {
+        // (By letter case too: a name of which only that was changed.)
+        match index.get(&path) {
             Some(&i) => found[i].1 |= record.reason,
             None => {
                 if found.len() >= max {
                     more = true;
                     break;
                 }
-                index.insert(lower, found.len());
+                index.insert(path.clone(), found.len());
                 found.push((path, record.reason, record.dir));
             }
         }

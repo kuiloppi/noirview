@@ -873,7 +873,8 @@ fn run_roots<F: Into<metadata::Found>>(
                     let in_scope = in_roots(&roots, path);
                     let present = in_scope
                         && model::supported(path)
-                        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+                        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+                        && model::is_name(path);
                     let back = dropped.contains(path) && present && files.contains(path);
                     returned |= back;
                     if present && (back || !files.contains(path)) && !new.contains(path) {
@@ -2702,6 +2703,44 @@ mod tests {
         fs::remove_file(crate::model::short_path(&image(3)).unwrap()).unwrap();
         let left = all.iter().filter(|p| **p != image(3)).cloned().collect();
         until("deleted by its short name", &left);
+    }
+    /// Windows finds a file by its old name too when only the case of its
+    /// letters was changed.
+    #[test]
+    fn an_image_whose_letters_change_case_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::model::real_path(dir.path());
+        let image = |n: usize| folder.join(format!("image {n} äö.jpeg"));
+        let capital = folder.join("IMAGE 1 ÄÖ.JPEG");
+        for n in 0..3 {
+            fs::write(image(n), b"x").unwrap();
+        }
+        let mut loader = FolderLoader::new(|| {});
+        loader.start_reader(folder.clone(), false, None, false, |_| Ok(BTreeSet::new()));
+        let mut list = HashSet::new();
+        for (from, to) in [
+            (image(1), image(1)),
+            (image(1), capital.clone()),
+            (capital, image(1)),
+        ] {
+            fs::rename(from, &to).unwrap();
+            // (Wine leaves the name as it was.)
+            if !fs::read_dir(&folder)
+                .unwrap()
+                .any(|e| e.unwrap().path() == to)
+            {
+                return;
+            }
+            let wanted: HashSet<PathBuf> = [image(0), to, image(2)].into();
+            let end = Instant::now() + Duration::from_secs(15);
+            while list != wanted {
+                assert!(Instant::now() < end, "{list:?}, not {wanted:?}");
+                match loader.try_recv() {
+                    Ok(Update::Files(files)) => list = files.files.iter().cloned().collect(),
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
     }
     #[test]
     fn cancelling_an_idle_loader_wakes_its_event_wait() {

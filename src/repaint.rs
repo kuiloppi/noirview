@@ -9,7 +9,7 @@ pub const BROWSE_PAUSE: Duration = Duration::from_millis(1500);
 /// every image competes with reading the images.
 pub const BROWSE_SAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Between two tries while another window has the library.
-pub const HELD_INTERVAL: Duration = Duration::from_secs(5);
+pub const HELD_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 /// Time until a pending save may run: `SAVE_INTERVAL` after the last save,
 /// and while browsing not before a pause or `BROWSE_SAVE_INTERVAL`.
 pub fn save_due(last_save: Instant, image_changed: Instant, now: Instant) -> Duration {

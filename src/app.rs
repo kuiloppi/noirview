@@ -4359,8 +4359,10 @@ impl Viewer {
             Some(store) => store.refused(),
             None => loaded.library.as_ref().err().cloned(),
         };
+        let mut read = None;
         match loaded.library {
             Ok(lib) => {
+                read = Some(lib.header());
                 self.lib = lib;
                 self.lib.settings.initialize_after_load();
                 self.lib.photos.plain_keys();
@@ -4405,9 +4407,10 @@ impl Viewer {
         self.settings_saved = serde_json::to_value(&self.lib.settings).unwrap_or_default();
         self.grid = self.lib.last_grid;
         self.grid_normal = self.initial_grid_normal();
+        let opened = read.map(|read| Box::new([read, self.lib.header()]));
         self.writer = self.store.clone().map(|store| {
             let tx = self.tx.clone();
-            StateWriter::new(store, move |notice| {
+            StateWriter::of_window(store, opened, move |notice| {
                 let _ = tx.send(Event::State(notice));
             })
         });
@@ -6474,8 +6477,8 @@ impl Viewer {
                         }
                     }
                 },
+                // (The writer has the changes and saves them once it can.)
                 Event::State(Notice::OtherWindow { flush, marks }) => {
-                    self.dirty = true;
                     self.library_held = true;
                     // Else nothing of the user's waits (only what is open).
                     let settings = self.settings_changed();
@@ -6545,6 +6548,7 @@ impl Viewer {
                     self.log_line(text);
                     self.notify(text);
                 }
+                Event::State(Notice::Elsewhere(there)) => self.join(&there),
                 Event::State(Notice::Restored(r)) => {
                     self.busy = false;
                     self.restoring = false;
@@ -9011,8 +9015,16 @@ impl Viewer {
                         );
                         ui.add_space(20.);
                         ui.horizontal(|ui| {
-                            let gap = (ui.available_width() - 290.).max(0.) / 2.;
-                            ui.add_space(gap);
+                            let font = egui::TextStyle::Button.resolve(ui.style());
+                            let wide = |text: &str| {
+                                let text = text.to_owned();
+                                let text = ui.painter().layout_no_wrap(text, font.clone(), MUTED);
+                                text.size().x + 2. * ui.spacing().button_padding.x
+                            };
+                            let both = wide("Open folder")
+                                + ui.spacing().item_spacing.x
+                                + wide("Open image");
+                            ui.add_space((ui.available_width() - both).max(0.) / 2.);
                             if self
                                 .hover
                                 .button(ui, "Open folder", false, !self.busy, false)
@@ -18853,6 +18865,38 @@ impl Viewer {
         let l = crate::grid_layout::layout(self.grid_count(), area);
         Vec2::new(l.image_w, l.image_h)
     }
+    /// Another window had the library, and it is this one's turn: what was
+    /// changed there is taken in.
+    fn join(&mut self, there: &crate::two_windows::Elsewhere) {
+        let Some(lib) = there.joined(&self.lib) else {
+            return;
+        };
+        if let Some(writer) = &mut self.writer {
+            writer.joined();
+        }
+        if let Some(before) = &mut self.settings_snapshot {
+            if let Some(joined) = there.settings(before) {
+                **before = joined;
+            }
+        }
+        self.lib.tags = lib.tags;
+        self.lib.hidden_tags = lib.hidden_tags;
+        self.lib.manual_tags = lib.manual_tags;
+        self.lib.tag_revision = self.lib.tag_revision.wrapping_add(1);
+        self.lib.last_backup_slot = lib.last_backup_slot;
+        self.lib.last_deletion = lib.last_deletion;
+        let sorted = |s: &Settings| (s.sort_key, s.sort_descending);
+        let before = std::mem::replace(&mut self.lib.settings, lib.settings);
+        if serde_json::to_value(&before).ok() != serde_json::to_value(&self.lib.settings).ok() {
+            self.sync_history_limit();
+            self.images.invalidate();
+            if sorted(&before) != sorted(&self.lib.settings) {
+                self.sort_files();
+                self.rebuild();
+            }
+        }
+        self.changed();
+    }
     /// Settings' Cancel: back to the settings as they were when the window
     /// opened, and close it.
     fn cancel_settings(&mut self) {
@@ -23490,8 +23534,8 @@ mod tests {
         let save = |b: &mut Viewer| {
             b.writer.as_mut().unwrap().save(&mut b.lib).unwrap();
             let end = Instant::now() + Duration::from_secs(10);
-            b.dirty = false;
-            while !b.dirty {
+            b.library_held = false;
+            while !b.library_held {
                 b.poll(&ctx);
                 assert!(Instant::now() < end);
                 std::thread::sleep(Duration::from_millis(5));
@@ -23508,7 +23552,9 @@ mod tests {
         assert!(
             matches!(&b.dialog, Some(Dialog::CloseFailed { message, backup: false }) if message.contains("Another NoirView window"))
         );
-        assert!(!b.save_due(b.last_save + Duration::from_secs(4)).is_zero());
+        assert!(!b
+            .save_due(b.last_save + crate::repaint::HELD_INTERVAL / 2)
+            .is_zero());
         // Unchanged but for what NoirView sets itself: closes at once.
         b.dialog = None;
         b.lib.settings.slideshow_secs -= 1.;
@@ -23517,6 +23563,131 @@ mod tests {
         settle(&mut b);
         assert!(b.close_allowed && b.dialog.is_none());
         stopped(a);
+    }
+    #[test]
+    fn what_another_window_changed_stays_when_this_one_gets_the_library() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = data_store(dir.path());
+        let wait = |v: &mut Viewer, until: &dyn Fn(&Viewer) -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !until(v) {
+                v.poll(&ctx);
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let mut a = started(&ctx, &store);
+        a.writer.as_mut().unwrap().flush(&mut a.lib).unwrap();
+        wait(&mut a, &|_| crate::state::database_path(&store).exists());
+        let mut b = started(&ctx, &store);
+        b.lib.settings.lens_zoom = 3.5;
+        b.writer.as_mut().unwrap().save(&mut b.lib).unwrap();
+        wait(&mut b, &|b| b.library_held);
+        // Changed in the window that has the library, which then closes.
+        a.lib.settings.slideshow_secs = 11.;
+        a.lib.tags.insert("from a".into());
+        a.flush_before_close(&ctx);
+        wait(&mut a, &|a| a.close_allowed);
+        stopped(a);
+        // The other saves by itself, and has them too.
+        wait(&mut b, &|b| !b.library_held);
+        let both = |lib: &Library| {
+            assert_eq!(lib.settings.slideshow_secs, 11.);
+            assert_eq!(lib.settings.lens_zoom, 3.5);
+            assert!(lib.tags.contains("from a"));
+        };
+        both(&store.load().unwrap());
+        both(&b.lib);
+        // From then on it changes them as it likes.
+        b.lib.settings.slideshow_secs = 4.;
+        b.lib.tags.clear();
+        b.flush_before_close(&ctx);
+        wait(&mut b, &|b| b.close_allowed);
+        stopped(b);
+        let saved = store.load().unwrap();
+        assert_eq!(saved.settings.slideshow_secs, 4.);
+        assert!(saved.tags.is_empty());
+    }
+    #[test]
+    fn whatever_order_windows_open_and_close_in_every_change_is_kept() {
+        use rand::{Rng, SeedableRng};
+        const SETTINGS: usize = 6;
+        fn setting(s: &mut Settings, n: usize) -> &mut f32 {
+            match n {
+                0 => &mut s.slideshow_secs,
+                1 => &mut s.lens_px,
+                2 => &mut s.lens_zoom,
+                3 => &mut s.side_px,
+                4 => &mut s.top_px,
+                _ => &mut s.bar_edge_px,
+            }
+        }
+        let ctx = egui::Context::default();
+        for seed in 0..5 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let dir = tempfile::tempdir().unwrap();
+            let store = data_store(dir.path());
+            let mut windows: Vec<(usize, Viewer)> = vec![];
+            // The value each setting was last given, and the window that did.
+            let mut given: [Option<(f32, usize)>; SETTINGS] = Default::default();
+            let mut log = vec![];
+            let end = Instant::now() + Duration::from_secs(60);
+            for step in 0.. {
+                let closing = step >= 25;
+                if closing && windows.is_empty() {
+                    break;
+                }
+                assert!(Instant::now() < end, "seed {seed}: {log:?}");
+                let which = rng.gen_range(0..windows.len().max(1));
+                match rng.gen_range(0..10) {
+                    0..=1 if windows.len() < 3 && !closing => {
+                        log.push(format!("open {step}"));
+                        windows.push((step, started(&ctx, &store)));
+                    }
+                    2..=5 if !windows.is_empty() && !closing => {
+                        let open: Vec<usize> = windows.iter().map(|w| w.0).collect();
+                        let (name, v) = &mut windows[which];
+                        let n = rng.gen_range(0..SETTINGS);
+                        // (Changed in two windows, either is right.)
+                        if given[n].is_none_or(|(_, w)| w == *name || !open.contains(&w)) {
+                            let value = step as f32 + 20.;
+                            log.push(format!("{name}: setting {n} is {value}"));
+                            *setting(&mut v.lib.settings, n) = value;
+                            v.changed();
+                            given[n] = Some((value, *name));
+                            let _ = v.writer.as_mut().unwrap().save(&mut v.lib);
+                        }
+                    }
+                    6..=7 if !windows.is_empty() => {
+                        let (name, v) = &mut windows[which];
+                        v.flush_before_close(&ctx);
+                        let end = Instant::now() + Duration::from_secs(20);
+                        while v.dialog.is_none() && !v.close_allowed {
+                            v.poll(&ctx);
+                            assert!(Instant::now() < end);
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        log.push(format!("close {name}: {}", v.close_allowed));
+                        v.dialog = None;
+                        if v.close_allowed {
+                            stopped(windows.remove(which).1);
+                        }
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(rng.gen_range(0..200))),
+                }
+                for (_, v) in &mut windows {
+                    v.poll(&ctx);
+                }
+            }
+            let mut saved = store.load().unwrap().settings;
+            for (n, given) in given.iter().enumerate() {
+                if let Some((value, _)) = given {
+                    let saved = *setting(&mut saved, n);
+                    assert_eq!(saved, *value, "seed {seed}, setting {n}: {log:#?}");
+                }
+            }
+        }
     }
     #[test]
     fn the_last_changes_are_saved_as_windows_ends_the_session() {
@@ -27241,6 +27412,34 @@ mod tests {
             "load error must be visible, modal rect={:?}",
             ctx.memory(|m| m.area_rect(Id::new("confirmation")))
         );
+    }
+    #[test]
+    fn the_start_screen_is_centred() {
+        let ctx = egui::Context::default();
+        set_app_style(&ctx);
+        let mut v = viewer(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.));
+        let mut shapes = vec![];
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            shapes = ctx.run(raw, |ctx| v.central(ctx)).shapes;
+        }
+        let at = |words: &str| {
+            let found = shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == words => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("{words} is not there"))
+        };
+        let buttons = at("Open folder").union(at("Open image"));
+        for what in [at("A little less interface."), buttons] {
+            assert!((what.center().x - 640.).abs() < 1.5, "{what:?}");
+        }
     }
     #[test]
     fn raw_wheel_in_the_viewer_scrolls_up_to_next_and_setting_reversal_takes_effect() {
