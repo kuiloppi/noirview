@@ -2387,6 +2387,47 @@ impl Files {
         sort(&mut inner.paths);
         inner.index();
     }
+    /// These images in the order they have in `old`, those not in it first
+    /// (`new_first`) or last, in their own order.
+    pub fn ordered_like(&self, old: &Files, new_first: bool) -> Files {
+        // Both indexes are in path order: one pass finds what is in both.
+        const NONE: u32 = u32::MAX;
+        let mut here = vec![NONE; old.len()];
+        let mut known = vec![false; self.len()];
+        let (mine, theirs) = (self.places_by_path(), old.places_by_path());
+        let (mut i, mut j) = (0, 0);
+        while i < mine.len() && j < theirs.len() {
+            let (a, b) = (&self[mine[i] as usize], &old[theirs[j] as usize]);
+            let order = if a.as_os_str() == b.as_os_str() {
+                std::cmp::Ordering::Equal
+            } else {
+                a.cmp(b)
+            };
+            if order.is_eq() {
+                here[theirs[j] as usize] = mine[i];
+                known[mine[i] as usize] = true;
+            }
+            i += usize::from(order.is_le());
+            j += usize::from(order.is_ge());
+        }
+        let mut order: Vec<u32> = Vec::with_capacity(self.len());
+        let new = (0..self.len() as u32).filter(|at| !known[*at as usize]);
+        if new_first {
+            order.extend(new.clone());
+        }
+        order.extend(here.iter().filter(|at| **at != NONE));
+        if !new_first {
+            order.extend(new);
+        }
+        let mut place = vec![NONE; self.len()];
+        for (to, from) in order.iter().enumerate() {
+            place[*from as usize] = to as u32;
+        }
+        Files(std::sync::Arc::new(FilesInner {
+            paths: order.iter().map(|at| self[*at as usize].clone()).collect(),
+            by_path: mine.iter().map(|at| place[*at as usize]).collect(),
+        }))
+    }
     /// The same list (no copy was made since).
     pub fn same(&self, other: &Files) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
@@ -2655,13 +2696,8 @@ impl VisibleFiles {
         self.order.get(position).copied()
     }
     /// Whether the list place is shown.
-    #[cfg(test)]
     pub(crate) fn shows_place(&self, place: u32) -> bool {
         self.place.get(place as usize).is_some_and(|p| *p != HIDDEN)
-    }
-    /// The path at a display position, borrowed (no copy).
-    pub(crate) fn path_ref(&self, position: usize) -> Option<&PathBuf> {
-        self.order.get(position).map(|i| &self.files[*i as usize])
     }
 }
 /// The seam the compact `scope::View` replaces: the program
@@ -2804,11 +2840,6 @@ impl Navigator {
             })
             .collect();
         self.files = new.clone();
-    }
-    /// The Shuffle round `path` was shown in.
-    pub(crate) fn seen_cycle(&self, path: &Path) -> Option<u64> {
-        let place = self.files.index_of(path)?;
-        self.seen.get(&(place as u32)).copied()
     }
     /// `seen` by path (tests compare navigators over different lists).
     #[cfg(test)]
@@ -3624,6 +3655,36 @@ mod tests {
         assert_eq!(json, r#"["bridge","night"]"#);
         assert_eq!(serde_json::from_str::<Tags>(&json).unwrap(), c);
         assert_eq!(json, serde_json::to_string(&set).unwrap());
+    }
+    #[test]
+    fn a_list_takes_the_order_of_another_one() {
+        use rand::{seq::SliceRandom, Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        for _ in 0..500 {
+            let some = |rng: &mut rand::rngs::StdRng| {
+                let mut names: Vec<PathBuf> = (0..30)
+                    .filter(|_| rng.gen())
+                    .map(|n| format!("{}/{n}.jpg", ["a", "a b", "a.b"][n % 3]).into())
+                    .collect();
+                names.shuffle(rng);
+                names
+            };
+            let (new, old) = (some(&mut rng), some(&mut rng));
+            let first = rng.gen();
+            let both = old.iter().filter(|p| new.contains(p)).cloned();
+            let fresh = new.iter().filter(|p| !old.contains(p)).cloned();
+            let expected: Vec<PathBuf> = if first {
+                fresh.chain(both).collect()
+            } else {
+                both.chain(fresh).collect()
+            };
+            let files = Files::from(new.clone()).ordered_like(&old.clone().into(), first);
+            assert_eq!(files.to_vec(), expected);
+            assert_eq!(
+                files.places_by_path(),
+                Files::from(expected).places_by_path()
+            );
+        }
     }
     #[test]
     fn the_shared_list_keeps_its_index_through_edits_and_views_copy_no_path() {

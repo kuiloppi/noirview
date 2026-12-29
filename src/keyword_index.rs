@@ -154,6 +154,21 @@ static CHECKED: std::sync::Mutex<Option<std::collections::HashSet<std::path::Pat
 pub fn check_again() {
     CHECKED.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
+/// What `open` gives. A disk error can pass (another program looks at the
+/// file, the one who had it open is just closing it): tried again a few times,
+/// as without the catalog every image would be read again.
+fn opened_patiently<T>(mut open: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut tries = 0;
+    loop {
+        let opened = open();
+        let passing = |e: &anyhow::Error| format!("{e:#}").contains("disk I/O error");
+        if tries == 3 || !opened.as_ref().is_err_and(passing) {
+            return opened;
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(50 * tries));
+    }
+}
 impl KeywordIndex {
     /// The catalog beside an old keyword index path.
     /// Opens the catalog; once a session it is checked first, and a damaged
@@ -165,7 +180,7 @@ impl KeywordIndex {
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(Default::default)
             .insert(catalog_path.to_path_buf());
-        let opened = crate::catalog::Catalog::open(catalog_path);
+        let opened = opened_patiently(|| crate::catalog::Catalog::open(catalog_path));
         let damaged = match &opened {
             Ok(catalog) => first && !catalog.sound(),
             Err(e) => {
@@ -401,6 +416,22 @@ impl Drop for KeywordIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_disk_error_that_passes_is_waited_out() {
+        let failing = |errors: usize, text: &'static str| {
+            let mut asked = 0;
+            let opened = opened_patiently(|| {
+                asked += 1;
+                anyhow::ensure!(asked > errors, text);
+                Ok(())
+            });
+            (opened.is_ok(), asked)
+        };
+        assert_eq!(failing(0, ""), (true, 1));
+        assert_eq!(failing(2, "disk I/O error: Error code 5898"), (true, 3));
+        assert_eq!(failing(9, "disk I/O error"), (false, 4));
+        assert_eq!(failing(9, "file is not a database"), (false, 1));
+    }
     #[test]
     fn a_damaged_keyword_index_is_started_anew() {
         let dir = tempfile::tempdir().unwrap();

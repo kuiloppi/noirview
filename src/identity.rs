@@ -16,10 +16,16 @@ use std::{
 thread_local! {
     /// `capture` calls on this thread (tests).
     pub static CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How long each takes at least on this thread, as on a slow drive (tests).
+    pub static CAPTURE_TIME: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 pub fn capture(path: &Path) -> Option<String> {
     #[cfg(test)]
-    CAPTURES.with(|c| c.set(c.get() + 1));
+    {
+        CAPTURES.with(|c| c.set(c.get() + 1));
+        std::thread::sleep(CAPTURE_TIME.get());
+    }
     // Do not assign ownership through file symlinks or multiply linked files.
     if fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
         return None;

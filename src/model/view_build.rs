@@ -10,6 +10,10 @@ use std::time::Duration;
 /// a frame without input can do four times as much, so a long list is ready
 /// sooner when nobody is waiting on the frame.
 pub fn slice(input: bool) -> (Duration, usize) {
+    #[cfg(test)]
+    if let Some(steps) = TEST_FRAME_STEPS.get() {
+        return (Duration::from_secs(1), steps);
+    }
     if input {
         (Duration::from_millis(2), 2048)
     } else {
@@ -25,6 +29,10 @@ const FILTER_STEP: usize = 256;
 thread_local! {
     pub(crate) static TEST_FILTER_STEP: std::cell::Cell<usize> =
         const { std::cell::Cell::new(FILTER_STEP) };
+    /// A frame's steps: with few, a short list is built over as many frames as
+    /// a very long one.
+    pub(crate) static TEST_FRAME_STEPS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -35,12 +43,16 @@ enum Phase {
     Keep,
     History,
     Pool,
+    /// What was shown in the round so far, in this list's places.
+    Carry,
     Seen,
     Done,
 }
 pub struct ViewBuild {
     filter: Filter,
     reset: bool,
+    /// The image shown as the build began.
+    asked: Option<PathBuf>,
     preferred: Option<PathBuf>,
     fallback: Option<usize>,
     phase: Phase,
@@ -48,6 +60,11 @@ pub struct ViewBuild {
     before: usize,
     /// By place: matches the filter.
     matched: Vec<bool>,
+    /// The round so far (`Navigator::seen`) in order of place, and the list
+    /// of those places.
+    shown: (Vec<(u32, u64)>, Files),
+    /// How far places have moved in this list (where the last one was found).
+    moved: isize,
     /// Images per filter, pool and seen step (`FILTER_STEP`; a test watching a build part
     /// way sets fewer with `TEST_FILTER_STEP`).
     pub(crate) filter_step: usize,
@@ -58,6 +75,7 @@ pub struct BuiltView {
     pub visible: VisibleFiles,
     pub nav: Navigator,
     pub current: Option<PathBuf>,
+    pub asked: Option<PathBuf>,
     pub reset: bool,
 }
 impl ViewBuild {
@@ -70,12 +88,15 @@ impl ViewBuild {
         Self {
             filter,
             reset,
+            asked: preferred.clone(),
             preferred,
             fallback,
             phase: Phase::Filter,
             cursor: 0,
             before: 0,
             matched: Vec::new(),
+            shown: Default::default(),
+            moved: 0,
             #[cfg(not(test))]
             filter_step: FILTER_STEP,
             #[cfg(test)]
@@ -189,30 +210,56 @@ impl ViewBuild {
             Phase::Pool => {
                 if self.cursor < self.visible.len() {
                     let end = (self.cursor + self.filter_step).min(self.visible.len());
-                    // Over the same list a place is the same image: no lookup.
-                    let same = previous.files.same(self.visible.files());
-                    for at in self.cursor..end {
-                        self.nav.remaining.push(at);
-                        self.nav.slots.push(at);
-                        if !self.reset {
-                            let Some(place) = self.visible.place_at(at) else {
-                                continue;
-                            };
-                            let cycle = if same {
-                                previous.seen.get(&place).copied()
-                            } else {
-                                self.visible
-                                    .path_ref(at)
-                                    .and_then(|p| previous.seen_cycle(p))
-                            };
-                            if let Some(cycle) = cycle {
-                                self.nav.seen.insert(place, cycle);
-                            }
-                        }
-                    }
+                    self.nav.remaining.extend(self.cursor..end);
+                    self.nav.slots.extend(self.cursor..end);
                     self.cursor = end;
                 } else {
                     self.nav.remaining_len = self.visible.len();
+                    self.phase = Phase::Seen;
+                    self.cursor = 0;
+                    if !self.reset {
+                        let mut shown: Vec<_> =
+                            previous.seen.iter().map(|(p, c)| (*p, *c)).collect();
+                        shown.sort_unstable();
+                        self.shown = (shown, previous.files.clone());
+                        self.phase = Phase::Carry;
+                    }
+                }
+            }
+            Phase::Carry => {
+                // Only the images shown are looked for, not each image of the
+                // list: a long list is ready in the frame it came in.
+                let (shown, old) = &self.shown;
+                let new = self.visible.files();
+                let same = old.same(new);
+                let end = (self.cursor + self.filter_step).min(shown.len());
+                for &(was, cycle) in &shown[self.cursor..end] {
+                    let was = was as usize;
+                    let place = if same {
+                        Some(was)
+                    } else {
+                        old.get(was).and_then(|path| {
+                            // Images came or went before it: moved as much as
+                            // the one before it, mostly.
+                            let near = was.checked_add_signed(self.moved);
+                            near.filter(|at| {
+                                new.get(*at)
+                                    .is_some_and(|p| p.as_os_str() == path.as_os_str())
+                            })
+                            .or_else(|| new.index_of(path))
+                        })
+                    };
+                    let Some(at) = place else {
+                        continue;
+                    };
+                    self.moved = at as isize - was as isize;
+                    if self.visible.shows_place(at as u32) {
+                        self.nav.seen.insert(at as u32, cycle);
+                    }
+                }
+                self.cursor = end;
+                if self.cursor == shown.len() {
+                    self.shown = Default::default();
                     self.phase = Phase::Seen;
                     self.cursor = 0;
                 }
@@ -242,6 +289,7 @@ impl ViewBuild {
             visible: self.visible,
             nav: self.nav,
             current: self.preferred,
+            asked: self.asked,
             reset: self.reset,
         }
     }
@@ -622,6 +670,63 @@ mod filter_tests {
                 let built = build.finish();
                 assert_eq!(built.visible.as_slice(), expected, "step {step}");
             }
+        }
+    }
+    /// Whatever comes, goes or is sorted anew, each image shown in the round
+    /// is still that, in any size of steps.
+    #[test]
+    fn the_round_goes_over_to_any_other_list() {
+        use rand::{seq::SliceRandom, Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        for round in 0..400 {
+            let n = rng.gen_range(0..40);
+            let mut list: Vec<PathBuf> = (0..n).map(|k| format!("{k:02}.jpg").into()).collect();
+            if rng.gen() {
+                list.shuffle(&mut rng);
+            }
+            let old: Files = list.clone().into();
+            let mut nav = Navigator {
+                files: old.clone(),
+                cycle: 3,
+                ..Default::default()
+            };
+            for place in 0..n {
+                if rng.gen() {
+                    nav.seen.insert(place, rng.gen_range(1..4));
+                }
+            }
+            list.retain(|_| rng.gen_ratio(9, 10));
+            for new in 0..rng.gen_range(0..4) {
+                let at = rng.gen_range(0..=list.len());
+                list.insert(at, format!("new {new}.jpg").into());
+            }
+            if rng.gen_ratio(1, 4) {
+                list.shuffle(&mut rng);
+            }
+            let mut photos = Photos::default();
+            for p in &list {
+                if rng.gen() {
+                    photos.entry(p.clone()).or_default().favorite = true;
+                }
+            }
+            let favorite = rng.gen();
+            let filter = Filter {
+                favorite,
+                ..Default::default()
+            };
+            let mut job = ViewBuild::new(filter, false, None, None);
+            job.filter_step = [1, 3, 256][round % 3];
+            let same = rng.gen_ratio(1, 5);
+            let files = if same { old } else { list.clone().into() };
+            while !job.step(&files, &photos, &nav) {}
+            let expected: HashMap<_, _> = (nav.seen_paths().into_iter())
+                .filter(|(p, _)| files.contains(p))
+                .filter(|(p, _)| !favorite || photos.contains_key(p.as_path()))
+                .collect();
+            let nav = job.finish().nav;
+            assert_eq!(nav.seen_paths(), expected);
+            let left = nav.slots.len() - expected.values().filter(|c| **c == 3).count();
+            assert_eq!(nav.remaining_len, left);
         }
     }
 }

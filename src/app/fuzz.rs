@@ -94,6 +94,9 @@ struct World {
     /// Deleted from outside while images were being moved: perhaps after it
     /// was copied (then the copy is the image).
     either: BTreeSet<u32>,
+    /// Renamed by another program while images were moved: a move copies and
+    /// then removes, so both can stay if it comes in between.
+    twice: BTreeSet<u32>,
     errors: std::collections::BTreeMap<String, usize>,
     seen: std::collections::BTreeMap<PathBuf, String>,
     /// Its own files are broken each time it is closed.
@@ -103,6 +106,8 @@ struct World {
     spoiled: bool,
     /// The window is asked to close in the next frame.
     close: bool,
+    /// An image dropped on the window in the next frame.
+    dropped: Option<PathBuf>,
     /// The last sorting asked for, and when the frame before it ended: files
     /// not touched since have the dates and sizes it saw.
     sorted: (u64, SystemTime),
@@ -214,21 +219,30 @@ impl World {
         // are made while everything else goes on.
         std::env::set_var("NOIRVIEW_WATCH_CONTROL", dir.path().join("control"));
         let watched = if rng.gen_ratio(1, 2) {
-            vec![crate::model::WatchedFolder {
-                path: dir.path().join("photos"),
-                subfolders: rng.gen(),
-                thumbnail_mb: 64,
-                first_view_mb: 64,
-                remove_oldest: rng.gen(),
-            }]
+            ["photos", "other"][..rng.gen_range(1..3)]
+                .iter()
+                .map(|folder| crate::model::WatchedFolder {
+                    path: dir.path().join(folder),
+                    subfolders: rng.gen(),
+                    thumbnail_mb: 64,
+                    first_view_mb: 64,
+                    remove_oldest: rng.gen(),
+                })
+                .collect()
         } else {
             vec![]
         };
         let first_views = rng.gen();
+        use crate::model::Order::{Random, Sequential, Shuffle};
+        let orders = [Sequential, Random, Shuffle];
+        let order = orders[rng.gen_range(0..3)];
+        let pages = [Sequential, Sequential, Random, Shuffle][rng.gen_range(0..4)];
         let startup = Startup::with_reader(
             move || {
                 let mut library = Library::default();
                 library.settings.recursive = recursive;
+                library.settings.order = order;
+                library.settings.grid_page_order = pages;
                 library.settings.confirm_delete = confirm;
                 library.settings.confirm_restore = confirm;
                 library.settings.destination = dest;
@@ -250,6 +264,11 @@ impl World {
             },
             || {},
         );
+        // Two seeds of three: the view is built over many frames, as that of a
+        // very long list.
+        let slow = !seed.is_multiple_of(3);
+        crate::model::view_build::TEST_FILTER_STEP.set(if slow { 4 } else { 256 });
+        crate::model::view_build::TEST_FRAME_STEPS.set(slow.then_some(5));
         let photos = dir.path().join("photos");
         let v = Viewer::bootstrap(ctx.clone(), "test GPU".into(), Some(photos), startup);
         // The system's file dialogs stay shut.
@@ -277,6 +296,7 @@ impl World {
             restored: false,
             keeps: None,
             either: Default::default(),
+            twice: Default::default(),
             errors: Default::default(),
             seen: Default::default(),
             said: Default::default(),
@@ -287,6 +307,7 @@ impl World {
             pixels: Default::default(),
             pictures: vec![],
             close: false,
+            dropped: None,
             sorted: (u64::MAX, SystemTime::now()),
             frame_ended: SystemTime::now(),
             damage: false,
@@ -419,7 +440,16 @@ impl World {
                 folder = image.clone();
             }
         }
+        // Or with nothing: what was open last opens again.
+        let v = &self.v;
+        let last = (v.folder.clone(), v.library.clone(), v.current.clone());
+        let plain = !self.damage && image.is_none() && self.rng.gen();
+        if plain {
+            folder = None;
+        }
         if self.damage {
+            // (A list of folders is known by the library alone.)
+            folder = folder.or(last.1.iter().flatten().next().map(|(f, _)| f.clone()));
             self.damage_own_files();
         } else {
             self.saved_marks_are_whole()?;
@@ -491,6 +521,35 @@ impl World {
         if let Some(image) = image {
             self.note(format!("started with {}", image.display()));
             self.is_shown(&image, "given at the start")?;
+        } else if plain {
+            self.note("started with nothing given".into());
+            while self.v.pending_open.is_some() || self.v.view_pending || self.v.loading {
+                self.run(vec![]);
+                std::thread::sleep(Duration::from_millis(3));
+                if Instant::now() > end {
+                    return Err("started again: the folder never read".into());
+                }
+            }
+            let v = &self.v;
+            let deep = v.lib.settings.recursive;
+            let same = match &last {
+                (_, Some(roots), _) => v.library.as_ref() == Some(roots),
+                // (An image in a subfolder that is not read any more opens
+                // its own.)
+                (Some(folder), _, Some(image))
+                    if !crate::folder::in_roots(&[(folder.clone(), deep)], image) =>
+                {
+                    true
+                }
+                (folder, ..) => v.folder == *folder,
+            };
+            if !same || (last.2.as_ref().is_some_and(|p| p.is_file()) && v.current != last.2) {
+                return Err(format!(
+                    "open was {last:?}, after a start {:?} {:?} {:?}",
+                    v.folder, v.library, v.current
+                ));
+            }
+            *self.said.entry("(started plainly)".into()).or_default() += 1;
         }
         Ok(())
     }
@@ -629,6 +688,12 @@ impl World {
             events,
             ..Default::default()
         };
+        raw.dropped_files = (self.dropped.take().into_iter())
+            .map(|path| egui::DroppedFile {
+                path: Some(path),
+                ..Default::default()
+            })
+            .collect();
         let window = raw.viewports.entry(raw.viewport_id).or_default();
         window.native_pixels_per_point = Some(self.scale);
         if std::mem::take(&mut self.close) {
@@ -1087,6 +1152,31 @@ impl World {
                 self.run(vec![]);
                 return;
             }
+            65 => {
+                let all = self.v.watched_roots(None);
+                if all.is_empty() {
+                    return;
+                }
+                let one = all.choose(&mut self.rng).cloned().into_iter().collect();
+                let roots: Vec<_> = if self.rng.gen() { all } else { one };
+                self.note(format!("watched folders as one list: {}", roots.len()));
+                self.v.open_library(roots, None, false);
+                self.run(vec![]);
+                return;
+            }
+            66 => {
+                let force = self.rng.gen();
+                self.note(format!("listed again, index rebuilt: {force}"));
+                if force {
+                    self.failed = self.rebuild().err();
+                } else {
+                    self.v.dialog = Some(Dialog::Rescan);
+                    self.run(vec![]);
+                    self.run(vec![]);
+                    self.click_one_of(&["Rescan"]);
+                }
+                return;
+            }
             _ => {}
         }
         let what = self.rng.gen_range(0..100);
@@ -1215,6 +1305,9 @@ impl World {
                     // (A move under way can have taken it meanwhile.)
                     if std::fs::rename(&path, &to).is_ok() {
                         let _ = std::fs::rename(a, b);
+                        if self.v.move_control.is_some() {
+                            self.twice.extend(self.id(&to));
+                        }
                     }
                 }
             }
@@ -1254,8 +1347,9 @@ impl World {
                         self.note(format!("dropped on the window: {}", image.display()));
                         let free = !self.v.busy && self.v.dialog.is_none();
                         self.v.slideshow = false;
-                        self.v.open_dropped(image.clone());
-                        if free {
+                        self.dropped = Some(image.clone());
+                        self.run(vec![]);
+                        if free && !self.v.busy {
                             self.failed = self.is_shown(&image, "dropped on the window").err();
                         }
                     }
@@ -1283,6 +1377,40 @@ impl World {
         // (A JPEG's colours are nearly the ones saved.)
         let same = |id: &&u32| (0..3).all(|i| colour(**id)[i].abs_diff(pixel[i]) <= 2);
         self.made.keys().find(same).copied()
+    }
+    /// The index rebuilt: what is open stays open, at its image.
+    fn rebuild(&mut self) -> Result<(), String> {
+        let v = &mut self.v;
+        if v.busy || v.pending_open.is_some() || v.view_pending || v.loading {
+            return Ok(());
+        }
+        // (With the setting changed since, the folder opens another way.)
+        if v.library.is_none() && v.folder_deep != v.lib.settings.recursive {
+            return Ok(());
+        }
+        let open = |v: &Viewer| (v.folder.clone(), v.library.clone());
+        let (before, image) = (open(v), v.current.clone());
+        v.slideshow = false;
+        v.rebuild_index();
+        let end = Instant::now() + Duration::from_secs(25);
+        while self.v.pending_open.is_some() || self.v.view_pending || self.v.loading {
+            self.run(vec![]);
+            std::thread::sleep(Duration::from_millis(3));
+            if Instant::now() > end {
+                return Err("the index rebuilt: the folder never read".into());
+            }
+        }
+        let v = &self.v;
+        let there = image.as_ref().is_some_and(|p| p.is_file());
+        if open(v) != before || (there && v.current != image) {
+            return Err(format!(
+                "the index rebuilt: open was {before:?} at {image:?}, is {:?} at {:?}",
+                open(v),
+                v.current
+            ));
+        }
+        *self.said.entry("(index rebuilt)".into()).or_default() += 1;
+        Ok(())
     }
     /// An image was opened by itself: once its folder is read, it is the one
     /// shown, in the single view.
@@ -1329,7 +1457,7 @@ impl World {
         // A notice of a change can take its time: tried until it holds.
         let mut last = String::new();
         let mut looked = 0;
-        let (mut quiet, mut stopped) = (0, 0);
+        let (mut quiet, mut stopped, mut frames) = (0, 0, 0);
         while Instant::now() < end {
             self.v.dialog = None;
             self.v.slideshow = false;
@@ -1342,6 +1470,7 @@ impl World {
                 self.v.pause_tag_saving(false);
             }
             self.run(vec![]);
+            frames += 1;
             std::thread::sleep(Duration::from_millis(5));
             let v = &self.v;
             let still = v.tag_saving.is_none()
@@ -1369,7 +1498,7 @@ impl World {
                 self.v.save_marks(&paths);
                 quiet = 0;
             }
-            if quiet >= 20 && self.restored {
+            if quiet >= 20 && saves && self.restored {
                 let mut paths = self.v.lib.marks_not_in_images();
                 paths.retain(|p| self.id(p).is_some_and(|id| self.replacing.contains(&id)));
                 if !paths.is_empty() {
@@ -1393,9 +1522,10 @@ impl World {
         if last.is_empty() {
             let v = &self.v;
             last = format!(
-                "not settled: saving {:?} opening {:?} index {:?} last {} view {} identity {} loading {} busy {} {}",
+                "not settled in {frames} frames: saving {:?} opening {:?} index {:?} last {} view {} (dirty {} built {} room {} library {}) identity {} loading {} busy {} {}",
                 v.tag_saving, v.pending_open, v.index_progress, v.last_index.is_some(),
-                v.view_pending, v.identity_pending, v.loading, v.busy, v.busy_what
+                v.view_pending, v.view_dirty, v.view_build.is_some(), v.retire.available(),
+                v.pending_library.is_some(), v.identity_pending, v.loading, v.busy, v.busy_what
             );
         }
         Err(last)
@@ -1403,7 +1533,9 @@ impl World {
     /// The single view and every tile show what their files have now.
     fn pictures_are_of_their_files(&mut self) -> Result<(), String> {
         let v = &self.v;
-        let shown: Vec<_> = if v.grid && v.grid_viewer.is_none() {
+        // (An image opened from the grid is a single view over it.)
+        let tiles = v.grid && v.grid_viewer.is_none();
+        let shown: Vec<_> = if tiles {
             v.grid_tiles.clone()
         } else {
             (v.image_rect.zip(v.current.clone())).into_iter().collect()
@@ -1415,7 +1547,7 @@ impl World {
             };
             let there: Vec<_> = (self.pictures.iter())
                 // (An image filling the window goes over its edges.)
-                .filter(|(r, _)| !self.v.grid || place.expand(1.).contains_rect(*r))
+                .filter(|(r, _)| !tiles || place.expand(1.).contains_rect(*r))
                 .filter(|(r, _)| r.intersect(place).area() > place.area() / 9.)
                 .filter_map(|(_, texture)| self.pixels.get(texture))
                 .collect();
@@ -1429,7 +1561,7 @@ impl World {
                     continue;
                 }
                 let v = &self.v;
-                let key = v.images.key(path.clone(), v.grid);
+                let key = v.images.key(path.clone(), tiles);
                 let kept = (v.grid_ghosts.as_ref())
                     .map(|g| (g.page.len(), g.deleted.len(), g.waiting, g.start));
                 // Whatever is drawn there, the test's own look at it aside.
@@ -1440,8 +1572,7 @@ impl World {
                 let near = |(at, _): &&(Pos2, String)| place.contains(*at);
                 let texts: Vec<_> = (self.texts.iter()).filter(near).map(|t| &t.1).collect();
                 return Err(format!(
-                    "{path:?} is image {id} {wanted:?}, on screen {there:?} (grid {}, {}, failed {:?}, listed at {:?}, page kept {kept:?}, tile {place:?}, drawn {drawn:?}, texts {texts:?})",
-                    v.grid,
+                    "{path:?} is image {id} {wanted:?}, on screen {there:?} (tiles {tiles}, {}, failed {:?}, listed at {:?}, page kept {kept:?}, tile {place:?}, drawn {drawn:?}, texts {texts:?})",
                     v.images.describe(&key),
                     v.images.failure(&key),
                     v.visible.position_of_path(&path),
@@ -1449,7 +1580,7 @@ impl World {
             }
             looked += 1;
         }
-        let what = if self.v.grid { "tiles" } else { "single view" };
+        let what = if tiles { "tiles" } else { "single view" };
         *self
             .said
             .entry(format!("(pictures right: {what})"))
@@ -1458,14 +1589,19 @@ impl World {
     }
     fn compare(&mut self) -> Result<(), String> {
         let v = &self.v;
-        let folder = v.folder.clone().ok_or("no folder")?;
-        let deep = v.folder_deep;
-        let there: BTreeSet<_> = self.images(&folder, deep).into_iter().collect();
+        let open = match (&v.library, &v.folder) {
+            (Some(roots), _) => roots.clone(),
+            (None, Some(folder)) => vec![(folder.clone(), v.folder_deep)],
+            _ => return Err("nothing is open".into()),
+        };
+        let there: BTreeSet<_> = (open.iter())
+            .flat_map(|(folder, deep)| self.images(folder, *deep))
+            .collect();
         let listed: BTreeSet<_> = v.files.iter().map(|p| p.to_path_buf()).collect();
         let differ: Vec<_> = there.symmetric_difference(&listed).collect();
         if !differ.is_empty() || listed.len() != v.files.len() {
             return Err(format!(
-                "the list of {folder:?} (subfolders: {deep}) differs from the folder, listed {} of {}: {differ:?}",
+                "the list of {open:?} (with subfolders or not) differs from the folder, listed {} of {}: {differ:?}",
                 v.files.len(),
                 there.len()
             ));
@@ -1602,8 +1738,9 @@ impl World {
         }
         let v = &self.v;
         let how = format!(
-            "(checked: watched {}, filter {}, {:?}, grid {}, pages {:?})",
+            "(checked: watched {}, as one list {}, filter {}, {:?}, grid {}, pages {:?})",
             v.watch.handle.is_some(),
+            v.library.as_ref().map_or(0, Vec::len),
             v.filter.active(),
             v.lib.settings.sort_key,
             v.grid,
@@ -1624,7 +1761,9 @@ impl World {
         }
         for (id, kept) in &self.made {
             let places = seen.get(id).map_or(0, Vec::len);
-            if places != usize::from(*kept) && !(places == 1 && self.either.contains(id)) {
+            let known = (places == 1 && self.either.contains(id))
+                || (places == 2 && self.twice.contains(id));
+            if places != usize::from(*kept) && !known {
                 return Err(format!(
                     "image {id} is in {places} places: {:?}",
                     seen.get(id)
@@ -1674,10 +1813,10 @@ fn use_at_random(settings: bool, damage: bool) {
             if let Err(error) = ended {
                 // All that touched the image named, and the last steps.
                 let name = error
+                    .replace("\\\\", "/")
                     .split(['"', '\\'])
                     .find(|p| p.contains('/'))
-                    .and_then(|p| Path::new(p).file_name());
-                let name = name.map(|n| n.to_string_lossy().into_owned());
+                    .and_then(|p| p.rsplit('/').next().map(str::to_owned));
                 let lines = std::env::var("NOIRVIEW_FUZZ_LINES")
                     .ok()
                     .and_then(|n| n.parse().ok())

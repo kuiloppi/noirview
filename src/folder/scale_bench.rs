@@ -121,18 +121,14 @@ fn scale_bench_folder_open() {
         let started = Instant::now();
         let kept = Mutex::new(None);
         // A first open with nothing remembered: every file is opened.
-        assert!(send_identities(
-            &files,
-            &mut HashMap::new(),
-            &|_| false,
-            &mut Vec::new(),
-            &Revisions::default(),
-            &|| true,
-            &|update| {
+        let (mut identities, revisions) = (Identities::default(), Revisions::default());
+        identities.ask(&|_| false, &files, &revisions);
+        while identities.wanted.is_some() {
+            assert!(identities.step(&files, &revisions, &|update| {
                 *kept.lock().unwrap() = Some(update);
                 true
-            }
-        ));
+            }));
+        }
         report(
             NAME,
             count,

@@ -3741,6 +3741,9 @@ pub struct Viewer {
     delete_selection: crate::model::Selection,
     tag_selection: crate::model::Selection,
     grid_start: usize,
+    /// Where the page shown starts in the list built last, when it goes on
+    /// from its first image.
+    grid_moved: Option<usize>,
     /// Tile area of the last drawn grid, used by the page-size rounding.
     grid_area: Option<crate::grid_layout::Area>,
     /// The grid's image box as last drawn (points): the thumbnail size
@@ -3789,6 +3792,8 @@ pub struct Viewer {
     sort_wanted: Arc<AtomicU64>,
     /// A worker is sorting the list (`Event::Sorted`).
     sorting: bool,
+    /// Images came or went meanwhile: it is sorted once more after that.
+    sort_again: bool,
     /// Selection removed by Normal mode, Clear or Select all: (trash, tags).
     last_selection: Option<(crate::model::Selection, crate::model::Selection)>,
     /// Selection button that flashes as feedback.
@@ -3814,6 +3819,8 @@ pub struct Viewer {
     paused: bool,
     slide_suspended: bool,
     last_slide: Instant,
+    /// The right-click menu of an image was shown in this frame.
+    image_menu: bool,
     /// Since when the slideshow has waited for its image to load.
     slide_loading: Option<Instant>,
     /// The floating trash button, in the single image view and in the grid
@@ -4112,6 +4119,7 @@ impl Viewer {
             delete_selection: Default::default(),
             tag_selection: Default::default(),
             grid_start: 0,
+            grid_moved: None,
             grid_area: None,
             grid_tile: None,
             thumb_preview: Default::default(),
@@ -4139,6 +4147,7 @@ impl Viewer {
             sort_request: 0,
             sort_wanted: Arc::default(),
             sorting: false,
+            sort_again: false,
             last_selection: None,
             flash_button: None,
             grid_pages: Default::default(),
@@ -4155,6 +4164,7 @@ impl Viewer {
             paused: false,
             slide_suspended: false,
             last_slide: Instant::now(),
+            image_menu: false,
             slide_loading: None,
             delete_float_single: false,
             delete_float_grid: false,
@@ -4484,7 +4494,7 @@ impl Viewer {
         });
     }
     fn open(&mut self, path: PathBuf) {
-        self.open_indexed(path, false);
+        self.open_request(path, false, None);
     }
     /// An image dropped on the window is shown itself, as one opened from
     /// Explorer; a folder opens in the view in use.
@@ -4509,8 +4519,14 @@ impl Viewer {
             ));
         }
     }
-    fn open_indexed(&mut self, path: PathBuf, force: bool) {
-        self.open_request(path, force, None);
+    /// The keywords of the whole open list are read again; it stays open, at
+    /// its image (which can be in a subfolder).
+    fn rebuild_index(&mut self) {
+        if let Some(roots) = self.library.clone() {
+            self.open_library(roots, self.current.clone(), true);
+        } else if let Some(folder) = self.folder.clone() {
+            self.open_request(folder, true, self.current.clone());
+        }
     }
     /// Opens `folder` showing `image`: an image in a subfolder stays in the
     /// folder (if opened with its subfolders), where opening the image itself
@@ -4780,6 +4796,9 @@ impl Viewer {
         self.identity_pending = false;
         self.wheel.reset();
         self.lib.last_image = self.current.clone();
+        // The image given is the one to show, also when it had been chosen
+        // by itself before.
+        self.auto_first = None;
         self.filter = Filter::default();
         self.other_filter = Filter::default();
         self.delete_selection.clear();
@@ -5331,12 +5350,25 @@ impl Viewer {
         self.round_seen.retain(|p| files.contains(p));
         let first = self.loading;
         self.loading = false;
+        // Sorted on a worker: until then in the order there was, not in the
+        // folder worker's own (the images on screen would change places).
+        let files = if !first && self.sorts_on_worker(files.len()) && !self.files.is_empty() {
+            files.ordered_like(&self.files, self.new_images_first())
+        } else {
+            files
+        };
         // The selections move to the new list first, so the old one is
         // dropped off the UI thread with the list itself.
         let old_selected = self.rekey_selections_to(&files);
         self.retire
             .retire((std::mem::replace(&mut self.files, files), old_selected));
-        self.sort_files();
+        // A sort under way ends first: images coming faster than it reads
+        // the files would keep the list from ever being sorted.
+        if !first && self.sorting {
+            self.sort_again = true;
+        } else {
+            self.sort_files();
+        }
         // Sorted on a worker: the sorted list keeps the view (the round, the
         // history, the grid page) unless this is the folder's first list.
         self.sort_keeps_view = !first;
@@ -5500,6 +5532,16 @@ impl Viewer {
             let before = self.current.clone();
             let was_empty = self.visible.is_empty();
             let old = std::mem::replace(&mut self.visible, built.visible);
+            // Images that come or go before the page shown do not move it:
+            // it goes on from its first image still there. (The first page
+            // stays the first: what comes is seen there.)
+            let page_start = Some(self.grid_start)
+                .filter(|start| *start > 0 && !built.reset)
+                .and_then(|start| {
+                    (start..start + self.grid_count())
+                        .filter_map(|at| old.path_at(at))
+                        .find_map(|p| self.visible.position_of_path(&p))
+                });
             // Random grid pages: another list starts them over, images added
             // or gone do not.
             if built.reset {
@@ -5522,7 +5564,13 @@ impl Viewer {
                     self.files.len()
                 );
             }
-            self.current = built.current;
+            // Another image chosen while the view was built (from the move
+            // history, say) stays.
+            let chosen = before != built.asked
+                && (before.as_ref()).is_some_and(|c| self.visible.position_of_path(c).is_some());
+            if !chosen {
+                self.current = built.current;
+            }
             if self.auto_first.is_some() && self.auto_first == before {
                 // Still the image chosen by itself: the list's first.
                 self.current = self.visible.path_at(0);
@@ -5556,18 +5604,23 @@ impl Viewer {
             if self.unavailable.is_none() {
                 self.lib.last_image = self.current.clone();
             }
+            self.grid_moved = page_start.filter(|_| self.grid_ghosts.is_none());
             self.grid_start = if let Some(g) = &self.grid_ghosts {
                 // After a deletion the grid stays on the page the user was on.
                 g.start.min(self.visible.len().saturating_sub(1))
             } else if built.reset {
                 0
             } else {
-                self.grid_start.min(self.visible.len().saturating_sub(1))
+                (page_start.unwrap_or(self.grid_start)).min(self.visible.len().saturating_sub(1))
             };
             self.view_pending = false;
             self.view_reset = false;
             self.view_fallback = None;
-            self.last_slide = Instant::now();
+            // Images that come to the folder do not stop the slideshow: its
+            // time starts again for another image only.
+            if built.reset || self.current != before {
+                self.last_slide = Instant::now();
+            }
             if !self.loading {
                 if let Some((place, direct)) = self.restore_place.take() {
                     self.resume_place(place, direct);
@@ -6376,7 +6429,10 @@ impl Viewer {
                 Event::Sorted(request, mut files) => {
                     self.sorting &= request != self.sort_request;
                     let wanted = request == self.sort_request && !self.files.is_empty();
-                    if wanted && files.len() != self.files.len() {
+                    let again = wanted && std::mem::take(&mut self.sort_again);
+                    if again {
+                        files = self.files.ordered_like(&files, self.new_images_first());
+                    } else if wanted && files.len() != self.files.len() {
                         // Images deleted or moved while it was sorted.
                         files.retain(|p| self.files.contains(p));
                     }
@@ -6388,6 +6444,10 @@ impl Viewer {
                         } else {
                             self.rebuild();
                         }
+                    }
+                    if again {
+                        self.sort_files();
+                        self.sort_keeps_view = true;
                     }
                 }
                 Event::MovesLeft(folders) => self.moves_left = folders,
@@ -7269,6 +7329,10 @@ impl Viewer {
             self.loading || now >= shown_at
         });
         let progress = |text: &str| match indexing {
+            Some(p) if p.unopened > 0 => {
+                let opened = p.total.saturating_sub(p.unopened);
+                format!("Checking files… {opened} / {}", p.total)
+            }
             Some(p) => format!("{text} {} / {} · {} cached", p.done, p.total, p.cached),
             None => text.to_owned(),
         };
@@ -8932,7 +8996,12 @@ impl Viewer {
             if self.grid_viewer.is_none() && self.double_click.update(ctx, &response) {
                 self.toggle_fullscreen(ctx);
             }
-            response.context_menu(|ui| {
+            // The menu is this image's: another one shown in its place does
+            // not get what is chosen (`close_stale_menu`).
+            let mut menu = response.clone();
+            menu.id = response.id.with(&path);
+            menu.context_menu(|ui| {
+                self.image_menu = true;
                 if self.hover.button(
                     ui,
                     "Move to Recycle Bin",
@@ -9340,7 +9409,9 @@ impl Viewer {
         self.settle_ghosts();
         let count = self.shown_count();
         let all = self.move_grid_all();
-        if !all {
+        // Past the last page: that. (The last page moved by images that came
+        // before it starts where they put it.)
+        if !all && self.grid_moved != Some(self.grid_start) {
             self.grid_start = self
                 .grid_start
                 .min(self.visible.len().saturating_sub(1) / count * count);
@@ -10556,7 +10627,21 @@ impl Viewer {
         self.sort_request += 1;
         self.sort_wanted.store(self.sort_request, Ordering::Relaxed);
         self.sorting = false;
+        self.sort_again = false;
         self.sort_keeps_view = false;
+    }
+    /// Where images that come are until the list is sorted: the newest of a
+    /// list with the newest first are its first.
+    fn new_images_first(&self) -> bool {
+        use crate::sorting::SortKey;
+        let s = &self.lib.settings;
+        s.sort_descending && matches!(s.sort_key, SortKey::Modified | SortKey::Created)
+    }
+    /// Large lists sort on a worker too; small ones at once, so a small
+    /// folder does not visibly change order after opening.
+    fn sorts_on_worker(&self, images: usize) -> bool {
+        const FROM: usize = 20_000;
+        self.lib.settings.sort_key.needs_metadata() || images > FROM
     }
     fn sort_files(&mut self) {
         self.drop_sort();
@@ -10568,10 +10653,7 @@ impl Viewer {
         if crate::sorting::is_sorted(&self.files, key, desc) {
             return;
         }
-        // Large lists sort on a worker too; small ones at once, so a small
-        // folder does not visibly change order after opening.
-        const WORKER_SORT_FROM: usize = 20_000;
-        if key.needs_metadata() || self.files.len() > WORKER_SORT_FROM {
+        if self.sorts_on_worker(self.files.len()) {
             // (The list is shared, and copied there: a large one takes time.)
             let shared = self.files.clone();
             let (tx, request) = (self.tx.clone(), self.sort_request);
@@ -10748,6 +10830,7 @@ impl Viewer {
         };
         let idle = !self.busy && !self.view_pending;
         response.context_menu(|ui| {
+            self.image_menu = true;
             if self
                 .hover
                 .button(ui, "Toggle fullscreen", self.fullscreen, true, false)
@@ -13027,9 +13110,11 @@ impl Viewer {
                                 .hover
                                 .button(ui, "Stop indexing", false, !self.busy, false)
                         {
-                            self.folders.cancel();
                             if self.loading {
+                                self.folders.cancel();
                                 self.view_pending = false;
+                            } else {
+                                self.folders.stop_reading();
                             }
                             self.loading = false;
                             self.index_progress = None;
@@ -18737,7 +18822,7 @@ ui.horizontal(|ui|{if self.hover.button(ui,"Rescan",false,!self.busy,false){if l
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Reindex=>{ui.heading("Rebuild the keyword index?");
 ui.label("Keywords of every image in the open folder are read again from the files. This can take a while for a large folder.");
-ui.horizontal(|ui|{if self.hover.button(ui,"Rebuild",false,!self.busy,true){if let Some(roots)=self.library.clone(){self.open_library(roots,self.current.clone(),true);}else if let Some(path)=self.current.clone().or_else(||self.folder.clone()){self.open_indexed(path,true);}close=true;}
+ui.horizontal(|ui|{if self.hover.button(ui,"Rebuild",false,!self.busy,true){self.rebuild_index();close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Report(title, text) => {
                 ui.heading(title.to_string());
@@ -19615,6 +19700,16 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         self.help = open && !close;
     }
     /// Closes the choices open above a button. False: none were open.
+    /// The right-click menu of an image no longer shown (another slide,
+    /// another page, the image gone) closes.
+    fn close_stale_menu(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.image_menu) && ctx.is_context_menu_open() {
+            // (Where egui keeps it; it has no call for this.)
+            let id = Id::new("__egui::context_menu");
+            ctx.data_mut(|d| d.remove::<egui::menu::BarState>(id));
+            ctx.request_repaint();
+        }
+    }
     fn close_menu(&mut self) -> bool {
         let open = self.popup.is_some()
             || self.tag_favorite_popup.is_some()
@@ -20514,16 +20609,19 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         let s = self.lib.settings.clone();
         let popup = ctx.memory(|m| m.any_popup_open());
         let magnifying = s.magnifier && ctx.input(|i| i.pointer.primary_down());
-        let blocked = self.settings
+        let waits = self.settings
             || self.dialog.is_some()
             || self.keyword_editor.is_some()
             || self.keyword_loading.is_some()
             || self.new_tag_open
             || self.busy
-            || self.view_pending
             || self.help
             || self.info
             || popup;
+        // The wheel browses past a right-click menu (which closes).
+        let wheel_waits = waits || self.view_pending;
+        let waits = waits || ctx.is_context_menu_open();
+        let blocked = waits || self.view_pending;
         // In a window the pointer easily overshoots the bottom edge (no
         // screen edge stops it): leaving through the bottom strip also opens
         // the bar (but never closes it).
@@ -20626,7 +20724,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             }
         }
         let big = self.grid_viewer.is_some();
-        let wheel_active = !blocked
+        let wheel_active = !wheel_waits
             && (!big || self.big_browse())
             && (!self.grid || big || s.grid_wheel_pages || self.move_grid_all())
             && !self.visible.is_empty()
@@ -20679,7 +20777,9 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 ctx.request_repaint_after(after);
             }
         }
-        let suspended = self.paused || magnifying || blocked || self.grid;
+        // (A list being built holds the slideshow's next image back, not its
+        // time.)
+        let suspended = self.paused || magnifying || waits || self.grid;
         if self.slide_suspended && !suspended {
             self.last_slide = now;
         }
@@ -20695,7 +20795,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 Instant::now(),
             ));
         }
-        if blocked {
+        if waits {
             self.last_slide = now;
         }
     }
@@ -20998,6 +21098,7 @@ impl eframe::App for Viewer {
             }
         }
         self.handle_close(ctx);
+        self.close_stale_menu(ctx);
         let now = Instant::now();
         let suspended = self.paused
             || self.grid
@@ -21007,10 +21108,10 @@ impl eframe::App for Viewer {
             || self.keyword_loading.is_some()
             || self.new_tag_open
             || self.busy
-            || self.view_pending
             || self.help
             || self.info
             || ctx.memory(|m| m.any_popup_open())
+            || ctx.is_context_menu_open()
             || (self.lib.settings.magnifier && ctx.input(|i| i.pointer.primary_down()));
         if self.slide_suspended && !suspended {
             self.last_slide = now;
@@ -22194,6 +22295,17 @@ mod tests {
             v.busy_status(&ctx),
             Some(("Indexing keywords… 0 / 1 · 0 cached".to_owned(), true))
         );
+        // A large folder's first opening: its files are opened first.
+        v.index_progress = Some(Progress {
+            total: 20_000,
+            unopened: 19_000,
+            ..Default::default()
+        });
+        assert_eq!(
+            v.busy_status(&ctx),
+            Some(("Checking files… 1000 / 20000".to_owned(), true))
+        );
+        v.index_progress = Some(reread);
         // Saving: its own count, not the re-reads it causes.
         v.tag_saving = Some((0, 1000));
         v.tag_control.processed.store(250, Ordering::SeqCst);
@@ -23994,6 +24106,64 @@ mod tests {
         v.poll(&ctx);
         assert_eq!(v.files[..], before[..]);
     }
+    /// The files of a large folder take longer to read than the next image
+    /// takes to come.
+    #[test]
+    fn a_sort_ends_though_images_keep_coming() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let base = crate::model::real_path(dir.path());
+        let sized = |name: &str, bytes: usize| {
+            std::fs::write(base.join(name), vec![0; bytes]).unwrap();
+            base.join(name)
+        };
+        let mut v = viewer(&ctx);
+        v.lib.settings.sort_key = crate::sorting::SortKey::Size;
+        let by_name = [sized("a", 30), sized("b", 10), sized("c", 20)];
+        v.files = by_name.to_vec().into();
+        let order = |v: &Viewer| -> String {
+            (v.files.iter())
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        // A sort of these three is under way.
+        v.sorting = true;
+        let request = v.sort_request;
+        let d = sized("d", 15);
+        let arrive = |v: &mut Viewer, files: &[&PathBuf]| {
+            while !v.retire.available() {
+                v.retire.pump();
+                std::thread::yield_now();
+            }
+            v.files_arrived(files.iter().map(|p| p.to_path_buf()).collect());
+            finish_view(v, &ctx);
+        };
+        let [a, b, c] = &by_name;
+        arrive(&mut v, &[a, b, c, &d]);
+        arrive(&mut v, &[b, c, &d]);
+        assert!(v.sorting && v.sort_request == request, "started over");
+        assert_eq!(order(&v), "bcd");
+        // It ends: its order shows, and what came is sorted next.
+        let sorted: Vec<PathBuf> = [b, c, a].into_iter().cloned().collect();
+        v.tx.send(Event::Sorted(request, sorted.into())).unwrap();
+        v.poll(&ctx);
+        assert_eq!(order(&v), "bcd");
+        assert!(v.sorting && v.sort_request != request);
+        let end = Instant::now() + Duration::from_secs(10);
+        while v.sorting {
+            assert!(Instant::now() < end, "never sorted");
+            v.poll(&ctx);
+            v.retire.pump();
+        }
+        assert_eq!(order(&v), "bdc");
+        assert!(!v.sort_again);
+        // A new order chosen does not wait for the one before.
+        v.sorting = true;
+        let request = v.sort_request;
+        v.lib.settings.sort_descending = true;
+        v.sort_files();
+        assert_ne!(v.sort_request, request);
+    }
     #[test]
     fn a_folder_can_be_opened_while_keywords_are_saved_and_closing_waits() {
         let ctx = egui::Context::default();
@@ -25284,6 +25454,141 @@ mod tests {
         assert!(v.info);
         escape(&mut v);
         assert!(!v.info);
+    }
+    /// In a list sorted by date an image that comes leaves the others as they
+    /// were: the list is not in another order until it has been sorted.
+    #[test]
+    fn a_list_sorted_by_date_keeps_its_order_when_an_image_comes() {
+        use crate::sorting::SortKey;
+        let dir = tempfile::tempdir().unwrap();
+        let png = |name: String, age: u64| {
+            let path = dir.path().join(name);
+            image::RgbImage::new(8, 8).save(&path).unwrap();
+            let time = std::time::SystemTime::now() - Duration::from_secs(age);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_modified(time))
+                .unwrap();
+            path
+        };
+        // The newest first: neither the order of the names nor its reverse.
+        for n in 0..60u64 {
+            png(format!("{n:02}.png"), 1000 + n * 37 % 60);
+        }
+        for (descending, grid) in [(true, true), (true, false), (false, true)] {
+            let ctx = egui::Context::default();
+            let mut v = viewer(&ctx);
+            v.lib.settings.sort_key = SortKey::Modified;
+            v.lib.settings.sort_descending = descending;
+            v.grid = grid;
+            v.open(dir.path().to_path_buf());
+            let mut window = eframe::Frame::_new_kittest();
+            let mut frame = |v: &mut Viewer| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| eframe::App::update(v, ctx, &mut window));
+                std::thread::sleep(Duration::from_millis(3));
+            };
+            let end = Instant::now() + Duration::from_secs(20);
+            while v.last_index.is_none() || v.view_pending || v.loading || v.sorting {
+                assert!(Instant::now() < end, "never opened");
+                frame(&mut v);
+            }
+            let before = v.files.to_vec();
+            let gone = before[7].clone();
+            let new = png(format!("new {descending} {grid}.png"), 0);
+            let last = Instant::now() + Duration::from_secs(20);
+            let mut settled = 0;
+            while settled < 20 {
+                assert!(Instant::now() < last, "the new image never came");
+                frame(&mut v);
+                let mut now = v.files.to_vec();
+                let place = now.iter().position(|p| *p == new);
+                now.retain(|p| *p != new);
+                assert!(now == before, "another order while it was sorted");
+                if place == Some(if descending { 0 } else { before.len() }) {
+                    settled += 1;
+                }
+            }
+            // One goes: the others stay as they are.
+            std::fs::remove_file(&gone).unwrap();
+            let mut before = v.files.to_vec();
+            before.retain(|p| *p != gone);
+            settled = 0;
+            while settled < 20 {
+                assert!(Instant::now() < last, "the image never went");
+                frame(&mut v);
+                let mut now = v.files.to_vec();
+                settled += usize::from(!now.contains(&gone));
+                now.retain(|p| *p != gone);
+                assert!(now == before, "another order after one went");
+            }
+            png(
+                gone.file_name().unwrap().to_str().unwrap().into(),
+                1000 + 99,
+            );
+            std::fs::remove_file(&new).unwrap();
+        }
+    }
+    /// What is chosen in an image's right-click menu is done to that image: a
+    /// slideshow waits for the menu, and another image shown closes it.
+    #[test]
+    fn a_right_click_menu_belongs_to_its_image() {
+        let ctx = egui::Context::default();
+        let (_dir, images) = tagged_images(3);
+        let mut v = viewer(&ctx);
+        v.files = images.clone().into();
+        v.current = Some(images[0].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        let mut window = eframe::Frame::_new_kittest();
+        let mut frame = |v: &mut Viewer, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| eframe::App::update(v, ctx, &mut window));
+        };
+        v.lib.settings.slideshow_secs = 1.;
+        v.slideshow = true;
+        let end = Instant::now() + Duration::from_secs(20);
+        while v.image_rect.is_none() {
+            assert!(Instant::now() < end, "the image never showed");
+            std::thread::sleep(Duration::from_millis(5));
+            v.last_slide = Instant::now();
+            frame(&mut v, vec![]);
+        }
+        let at = v.image_rect.unwrap().center();
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut v, vec![egui::Event::PointerMoved(at), click]);
+        }
+        frame(&mut v, vec![]);
+        assert!(ctx.is_context_menu_open());
+        let shown = v.current.clone();
+        // The next slide is long due.
+        for _ in 0..5 {
+            v.last_slide = Instant::now() - Duration::from_secs(9);
+            frame(&mut v, vec![]);
+        }
+        assert_eq!(v.current, shown, "changed under the menu");
+        assert!(ctx.is_context_menu_open());
+        // The image goes (another program), or another is browsed to.
+        v.slideshow = false;
+        v.navigate(true);
+        assert_ne!(v.current, shown);
+        frame(&mut v, vec![]);
+        frame(&mut v, vec![]);
+        assert!(!ctx.is_context_menu_open(), "a menu for another image");
     }
     #[test]
     fn each_double_click_on_the_image_changes_fullscreen() {
@@ -27906,6 +28211,99 @@ mod tests {
         frame(&mut v);
         assert!(v.dialog.is_none());
     }
+    /// Images that come before the page shown in the grid (the newest first,
+    /// say) or go from there do not move its tiles.
+    #[test]
+    fn the_grid_page_stays_when_images_come_before_it() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let name = |n: i32| PathBuf::from(format!("{n:04}.jpg"));
+        v.files = (100..200).map(name).collect();
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.grid = true;
+        let list = |v: &mut Viewer, names: Vec<i32>| {
+            // (As `poll_folder` does: once the old lists have been let go.)
+            while !v.retire.available() {
+                v.retire.pump();
+                std::thread::yield_now();
+            }
+            v.files_arrived(names.into_iter().map(name).collect());
+            finish_view(v, &ctx);
+            v.page_paths().0
+        };
+        // On the first page, what comes is seen.
+        let page = list(&mut v, (99..200).collect());
+        assert_eq!(page[0], name(99));
+        v.grid_page(true);
+        v.grid_page(true);
+        let page = v.page_paths().0;
+        assert!(page.len() > 3 && page[0] != name(99));
+        assert_eq!(list(&mut v, (95..200).collect()), page);
+        assert_eq!(list(&mut v, (99..200).collect()), page);
+        // Its first image gone: the others move up, as before.
+        let rest = (99..200).filter(|n| name(*n) != page[0]).collect();
+        assert_eq!(list(&mut v, rest)[..page.len() - 1], page[1..]);
+        // The last page too, drawn as well; emptied, the one before it shows.
+        let count = v.grid_count();
+        let last = 200 - (count as i32 / 2).max(1);
+        let long = |from: i32| (from..200).collect::<Vec<_>>();
+        list(&mut v, long(last - 3 * count as i32));
+        v.grid_start = 3 * count;
+        let mut window = eframe::Frame::_new_kittest();
+        let mut drawn = |v: &mut Viewer| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| eframe::App::update(v, ctx, &mut window));
+            assert_eq!(v.grid_count(), count);
+            v.page_paths().0
+        };
+        assert_eq!(drawn(&mut v)[0], name(last));
+        list(&mut v, long(last - 3 * count as i32 - 2));
+        assert_eq!(drawn(&mut v)[0], name(last));
+        list(&mut v, (last - 3 * count as i32 - 2..last).collect());
+        assert_eq!(drawn(&mut v).last(), Some(&name(last - 1)));
+        // Another list starts at its first page.
+        list(&mut v, (99..200).collect());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        assert_eq!(v.page_paths().0[0], name(99));
+    }
+    /// Images coming to the folder all the time (from an image generator) do
+    /// not keep the slideshow at one image.
+    #[test]
+    fn a_slideshow_goes_on_while_images_come() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (dir, _) = tagged_images(4);
+        v.open(crate::model::real_path(dir.path()));
+        settle(&mut v, &ctx);
+        v.lib.settings.slideshow_secs = 0.3;
+        crate::model::view_build::TEST_FILTER_STEP.set(1);
+        crate::model::view_build::TEST_FRAME_STEPS.set(Some(4));
+        v.toggle_slideshow();
+        let mut window = eframe::Frame::_new_kittest();
+        let (mut seen, mut changed) = (BTreeSet::new(), Instant::now());
+        let end = Instant::now() + Duration::from_secs(12);
+        while seen.len() < 3 {
+            assert!(Instant::now() < end, "only {seen:?}");
+            if changed.elapsed() > Duration::from_millis(120) && !v.view_pending {
+                changed = Instant::now();
+                v.schedule_view(false);
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                eframe::App::update(&mut v, ctx, &mut window);
+            });
+            seen.extend(v.current.clone());
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
     #[test]
     fn a_slides_time_starts_when_its_image_is_seen() {
         let ctx = egui::Context::default();
@@ -28527,6 +28925,81 @@ mod tests {
                 assert_eq!(v.files.len(), 4 + n * 3 + way);
             }
         }
+    }
+    /// The folder's first image, shown by itself, gives way to one that comes
+    /// before it; not any more once it was asked for.
+    #[test]
+    fn the_image_asked_for_stays_when_others_come_before_it() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (dir, images) = tagged_images(2);
+        let folder = crate::model::real_path(dir.path());
+        let came = |v: &mut Viewer, name: &str| {
+            let new = folder.join(name);
+            std::fs::copy(&images[0], &new).unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            while !v.files.contains(&new) || v.view_pending {
+                settle(v, &ctx);
+                assert!(Instant::now() < end, "{name} not seen");
+            }
+            new
+        };
+        v.open(folder.clone());
+        settle(&mut v, &ctx);
+        let first = came(&mut v, "0 a.png");
+        // (The first list was empty of choices: the first image follows.)
+        assert!(v.current.is_some());
+        let shown = v.current.clone().unwrap();
+        v.rebuild_index();
+        settle(&mut v, &ctx);
+        assert_eq!(v.current.as_ref(), Some(&shown));
+        came(&mut v, "0 0.png");
+        assert_eq!(v.current.as_ref(), Some(&shown), "{first:?}");
+    }
+    /// An image chosen while the view of a long list is being built is not
+    /// lost when it is ready.
+    #[test]
+    fn an_image_chosen_while_the_view_is_built_stays() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (dir, _) = tagged_images(6);
+        let folder = crate::model::real_path(dir.path());
+        v.open(folder.clone());
+        settle(&mut v, &ctx);
+        crate::model::view_build::TEST_FILTER_STEP.set(1);
+        crate::model::view_build::TEST_FRAME_STEPS.set(Some(1));
+        let wanted = v.visible.path_at(4).unwrap();
+        for grid in [false, true] {
+            v.current = v.visible.path_at(0);
+            v.grid = grid;
+            v.schedule_view(false);
+            v.poll_view(&ctx);
+            assert!(v.view_pending);
+            v.history_go(folder.clone(), Some(wanted.clone()), true);
+            settle(&mut v, &ctx);
+            assert_eq!(v.current.as_ref(), Some(&wanted), "grid {grid}");
+        }
+    }
+    /// The index is rebuilt for the folder that is open, also when the image
+    /// shown is in one of its subfolders.
+    #[test]
+    fn rebuilding_the_index_keeps_the_folder_open() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (dir, images) = tagged_images(2);
+        let folder = crate::model::real_path(dir.path());
+        let inside = folder.join("sub").join("inside.png");
+        std::fs::create_dir(folder.join("sub")).unwrap();
+        std::fs::copy(&images[0], &inside).unwrap();
+        v.lib.settings.recursive = true;
+        v.open_in(folder.clone(), inside.clone());
+        settle(&mut v, &ctx);
+        assert_eq!((v.files.len(), v.current.as_ref()), (3, Some(&inside)));
+        v.rebuild_index();
+        settle(&mut v, &ctx);
+        assert_eq!(v.folder.as_ref(), Some(&folder));
+        assert_eq!((v.files.len(), v.current.as_ref()), (3, Some(&inside)));
+        assert_eq!(v.last_index.unwrap().read, 3);
     }
     /// What is not there (an old shortcut, a drive not connected) does not
     /// take the place of what was open last.

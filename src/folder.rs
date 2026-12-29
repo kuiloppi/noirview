@@ -51,6 +51,8 @@ pub struct Progress {
     pub cached: usize,
     pub read: usize,
     pub failed: usize,
+    /// Files still to be opened for their identity before any is read.
+    pub unopened: usize,
     pub elapsed: Duration,
 }
 #[derive(Debug)]
@@ -141,6 +143,8 @@ impl Revisions {
         now.0.is_multiple_of(2) && now == (item.revision, item.generation)
     }
 }
+/// How many updates wait for the window at most, before the reader does.
+const UNTOLD: usize = 8;
 pub struct FolderLoader {
     rx: Receiver<Update>,
     changes: Option<Arc<ChangeInbox>>,
@@ -221,7 +225,7 @@ impl FolderLoader {
         let shown = self.shown.take();
         let token = self.epoch.load(Ordering::Relaxed);
         let epoch = self.epoch.clone();
-        let (tx, rx) = bounded(8);
+        let (tx, rx) = bounded(UNTOLD);
         self.rx = rx;
         self.revisions = Revisions::default();
         // Writes under way go on: their images are read once they end.
@@ -238,7 +242,13 @@ impl FolderLoader {
                 if !current() {
                     return false;
                 }
-                let ok = tx.send(update).is_ok();
+                // How far it is can be left untold: it takes no room from the
+                // rest when the window has not looked at the ones before.
+                let room = tx.len() < UNTOLD / 2;
+                let ok = match update {
+                    Update::Progress(_) if !room => true,
+                    update => tx.send(update).is_ok(),
+                };
                 wake();
                 ok
             };
@@ -258,6 +268,13 @@ impl FolderLoader {
         self.rx = rx;
         if let Some(changes) = self.changes.take() {
             changes.stop();
+        }
+    }
+    /// Reads no more keywords until a folder is opened again. Images that
+    /// come and go are still told of.
+    pub fn stop_reading(&self) {
+        if let Some(changes) = &self.changes {
+            changes.stop_reading();
         }
     }
     pub fn try_recv(&self) -> Result<Update, crossbeam_channel::TryRecvError> {
@@ -757,37 +774,25 @@ fn run_roots<F: Into<metadata::Found>>(
     }
     // Identities: remembered ones are used while the file is unchanged by
     // size, modification and creation time; the rest are captured and kept.
-    let mut observed = index
-        .as_ref()
-        .and_then(|db| {
-            let mut all = HashMap::new();
-            for (folder, recursive) in &roots {
-                if folder.is_dir() {
-                    all.extend(
-                        db.remembered_identities(folder, *recursive, &listed, &created)
-                            .ok()?,
-                    );
+    let mut identities = Identities {
+        observed: index
+            .as_ref()
+            .and_then(|db| {
+                let mut all = HashMap::new();
+                for (folder, recursive) in &roots {
+                    if folder.is_dir() {
+                        all.extend(
+                            db.remembered_identities(folder, *recursive, &listed, &created)
+                                .ok()?,
+                        );
+                    }
                 }
-            }
-            Some(all)
-        })
-        .unwrap_or_default();
-    let mut captured = Vec::new();
-    if !send_identities(
-        &files,
-        &mut observed,
-        &|_| false,
-        &mut captured,
-        revisions,
-        current,
-        send,
-    ) {
-        return;
-    }
-    // Stored when the pass ends (one write): reading a changed file's keywords
-    // updates its file state, which would clear an identity stored earlier.
-    // An interrupted pass only means capturing them again next time.
-    let mut identities_this_pass = std::mem::take(&mut captured);
+                Some(all)
+            })
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    identities.ask(&|_| false, &files, revisions);
     let mut work = IndexWork::default();
     for path in &files {
         work.schedule(path.clone(), force, false);
@@ -988,23 +993,40 @@ fn run_roots<F: Into<metadata::Found>>(
             }
             progress.total += work.pending.len().saturating_sub(before);
             if identity_dirty {
-                let mut captured = Vec::new();
-                if !send_identities(
-                    &files,
-                    &mut observed,
+                identities.ask(
                     &|path| refresh_all || changed.contains(path),
-                    &mut captured,
+                    &files,
                     revisions,
-                    current,
-                    send,
-                ) {
-                    return;
-                }
-                identities_this_pass.append(&mut captured);
+                );
             }
             if !send(Update::Progress(progress)) {
                 return;
             }
+        }
+        if changes.reading_stopped() {
+            work = IndexWork::default();
+            retries = Retries::default();
+            identities.queue.clear();
+            identities.wanted = None;
+        }
+        // Before the keywords: a moved image's marks go with its identity.
+        // One file at a time, so that images that come and go are shown while
+        // a large folder's files are opened for the first time.
+        if identities.wanted.is_some() {
+            if !identities.step(&files, revisions, send) {
+                return;
+            }
+            if progress.done == 0 {
+                started = Instant::now();
+            }
+            progress.unopened = identities.queue.len();
+            if last.elapsed() >= Duration::from_millis(100) {
+                if !send(Update::Progress(progress)) {
+                    return;
+                }
+                last = Instant::now();
+            }
+            continue;
         }
         if let Some((path, check)) = work.pop() {
             if files.contains(&path) {
@@ -1057,7 +1079,7 @@ fn run_roots<F: Into<metadata::Found>>(
                     "Keyword index could not be saved: {e:#}"
                 )));
             }
-            remember(&index, &std::mem::take(&mut identities_this_pass));
+            remember(&index, &std::mem::take(&mut identities.captured));
             if !entries.is_empty() && !send(Update::Keywords(std::mem::take(&mut entries))) {
                 return;
             }
@@ -1147,50 +1169,73 @@ fn remember(index: &Option<KeywordIndex>, captured: &[(PathBuf, Option<String>)]
         let _ = db.remember_identities(captured);
     }
 }
-/// Send the identity snapshot of `files`. `observed` holds the latest
-/// identity of each file (remembered from the catalog at the first open, then
-/// kept here): a file is opened again only when it has none or `recapture`
-/// says it changed. What was captured is added to `captured`; files no longer
-/// listed are forgotten.
-fn send_identities(
-    files: &[PathBuf],
-    observed: &mut HashMap<PathBuf, Option<String>>,
-    recapture: &dyn Fn(&Path) -> bool,
-    captured: &mut Vec<(PathBuf, Option<String>)>,
-    revisions: &Revisions,
-    current: &impl Fn() -> bool,
-    send: &impl Fn(Update) -> bool,
-) -> bool {
-    let serial = revisions.0.lock().unwrap().serial;
-    let mut snapshot = crate::identity::Snapshot {
-        serial,
-        ..Default::default()
-    };
-    for path in files {
-        if !current() {
-            return false;
+/// The identities of the open list's files, sent as one snapshot.
+#[derive(Default)]
+struct Identities {
+    /// The latest of each file: remembered from the catalog at the first open,
+    /// then kept here. A file is opened again only when it has none.
+    observed: HashMap<PathBuf, Option<String>>,
+    /// Files still to be opened for theirs.
+    queue: VecDeque<PathBuf>,
+    /// A snapshot is due when the queue is empty: the serial of the changes
+    /// made in NoirView when it was asked for.
+    wanted: Option<u64>,
+    /// Those of this pass. Stored when it ends (one write): reading a changed
+    /// file's keywords updates its file state, which would clear an identity
+    /// stored earlier. An interrupted pass only means opening the files again
+    /// next time.
+    captured: Vec<(PathBuf, Option<String>)>,
+}
+impl Identities {
+    /// A snapshot of `files` is wanted; those `changed` are opened again.
+    fn ask(&mut self, changed: &dyn Fn(&Path) -> bool, files: &[PathBuf], revisions: &Revisions) {
+        self.wanted = Some(revisions.0.lock().unwrap().serial);
+        self.observed.retain(|path, _| !changed(path));
+        self.queue_unknown(files);
+    }
+    fn queue_unknown(&mut self, files: &[PathBuf]) {
+        self.queue = (files.iter())
+            .filter(|path| !self.observed.contains_key(*path))
+            .cloned()
+            .collect();
+    }
+    /// Opens the next file, or sends the snapshot when all are known. `false`
+    /// when nobody listens any more.
+    fn step(
+        &mut self,
+        files: &[PathBuf],
+        revisions: &Revisions,
+        send: &impl Fn(Update) -> bool,
+    ) -> bool {
+        if let Some(path) = self.queue.pop_front() {
+            let identity = crate::identity::capture(&path);
+            self.captured.push((path.clone(), identity.clone()));
+            self.observed.insert(path, identity);
+            return true;
         }
-        let identity = match observed.get(path) {
-            Some(identity) if !recapture(path) => identity.clone(),
-            _ => {
-                let identity = crate::identity::capture(path);
-                observed.insert(path.clone(), identity.clone());
-                captured.push((path.clone(), identity.clone()));
-                identity
-            }
+        // Come to the list since.
+        self.queue_unknown(files);
+        if !self.queue.is_empty() {
+            return true;
+        }
+        let Some(serial) = self.wanted.take() else {
+            return true;
         };
-        snapshot
-            .paths
-            .insert(path.clone(), crate::identity::Observation { identity });
+        let paths = files.iter().map(|path| {
+            let identity = self.observed[path].clone();
+            (path.clone(), crate::identity::Observation { identity })
+        });
+        let snapshot = crate::identity::Snapshot {
+            serial,
+            paths: paths.collect(),
+        };
+        if self.observed.len() > files.len() {
+            let listed: HashSet<&PathBuf> = files.iter().collect();
+            self.observed.retain(|path, _| listed.contains(path));
+        }
+        // Changed in NoirView meanwhile: its own notification asks again.
+        serial != revisions.0.lock().unwrap().serial || send(Update::Identities(Arc::new(snapshot)))
     }
-    if observed.len() > files.len() {
-        let listed: HashSet<&PathBuf> = files.iter().collect();
-        observed.retain(|path, _| listed.contains(path));
-    }
-    if serial != revisions.0.lock().unwrap().serial {
-        return true;
-    }
-    send(Update::Identities(Arc::new(snapshot)))
 }
 /// How one queued path is looked at (`IndexWork::pop`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1804,42 +1849,36 @@ mod tests {
             }
             true
         };
-        let mut observed = HashMap::new();
-        let snapshot = |files: &[PathBuf],
-                        observed: &mut HashMap<PathBuf, Option<String>>,
-                        recapture: &dyn Fn(&Path) -> bool| {
-            CAPTURES.with(|c| c.set(0));
-            let mut captured = Vec::new();
-            assert!(send_identities(
-                files,
-                observed,
-                recapture,
-                &mut captured,
-                &revisions,
-                &|| true,
-                &send
-            ));
-            assert_eq!(captured.len(), CAPTURES.with(|c| c.get()));
-            CAPTURES.with(|c| c.get())
-        };
-        assert_eq!(snapshot(&files, &mut observed, &|_| false), 100);
+        let mut identities = Identities::default();
+        let snapshot =
+            |files: &[PathBuf], identities: &mut Identities, changed: &dyn Fn(&Path) -> bool| {
+                CAPTURES.with(|c| c.set(0));
+                identities.ask(changed, files, &revisions);
+                while identities.wanted.is_some() {
+                    assert!(identities.step(files, &revisions, &send));
+                }
+                let captured = std::mem::take(&mut identities.captured);
+                assert_eq!(captured.len(), CAPTURES.with(|c| c.get()));
+                captured.len()
+            };
+        assert_eq!(snapshot(&files, &mut identities, &|_| false), 100);
         // One dirty path: one capture.
         let dirty = files[42].clone();
-        assert_eq!(snapshot(&files, &mut observed, &|p| p == dirty), 1);
+        assert_eq!(snapshot(&files, &mut identities, &|p| p == dirty), 1);
         // A rescan adding two files: two.
         for name in ["new-a.bin", "new-b.bin"] {
             let p = dir.path().join(name);
             fs::write(&p, b"n").unwrap();
             files.push(p);
         }
-        assert_eq!(snapshot(&files, &mut observed, &|_| false), 2);
+        assert_eq!(snapshot(&files, &mut identities, &|_| false), 2);
         // Lost events (refresh all): every file.
-        assert_eq!(snapshot(&files, &mut observed, &|_| true), 102);
+        assert_eq!(snapshot(&files, &mut identities, &|_| true), 102);
         // A removed path is gone from the next snapshot and from memory.
         let removed = files.remove(0);
-        assert_eq!(snapshot(&files, &mut observed, &|_| false), 0);
+        assert_eq!(snapshot(&files, &mut identities, &|_| false), 0);
         let sent = last.lock().unwrap().clone().unwrap();
-        assert!(!sent.paths.contains_key(&removed) && !observed.contains_key(&removed));
+        assert!(!sent.paths.contains_key(&removed) && !identities.observed.contains_key(&removed));
         assert_eq!(sent.paths.len(), 101);
     }
     #[test]
@@ -2123,7 +2162,59 @@ mod tests {
         assert_eq!(lists(), vec![vec![a, c]]);
         // Removed while closed: nothing of the catalog's list is shown.
         std::fs::remove_dir_all(dir.path()).unwrap();
+        // (Windows: once the last watch has let go of it.)
+        let end = Instant::now() + Duration::from_secs(8);
+        while dir.path().is_dir() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(lists(), Vec::<Vec<PathBuf>>::new());
+    }
+    /// The first opening of a large folder on a slow drive: each file is
+    /// opened for its identity, which can take minutes.
+    #[test]
+    fn images_come_and_go_while_the_files_are_opened_for_their_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = model::real_path(dir.path());
+        let name = |i: usize| folder.join(format!("{i:03}.png"));
+        for i in 0..200 {
+            fs::write(name(i), [i as u8]).unwrap();
+        }
+        let (tx, rx) = unbounded();
+        let active = Arc::new(AtomicBool::new(true));
+        let (working, path) = (active.clone(), folder.clone());
+        let worker = std::thread::spawn(move || {
+            crate::identity::CAPTURE_TIME.set(Duration::from_millis(100));
+            let revisions = Revisions::default();
+            let changes = Arc::new(ChangeInbox::new(revisions.clone(), Arc::new(|| {})));
+            run(
+                path,
+                false,
+                None,
+                false,
+                &|u| tx.send(u).is_ok(),
+                &|| working.load(Ordering::Relaxed),
+                &revisions,
+                changes,
+                |_| Ok(BTreeSet::new()),
+            );
+        });
+        let opened = std::cell::Cell::new(0);
+        let next = || loop {
+            match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
+                Update::Files(list) => return list.files,
+                Update::Progress(p) => opened.set(p.total - p.unopened),
+                Update::Identities(_) => panic!("shown only after every file was opened"),
+                _ => {}
+            }
+        };
+        assert_eq!(next().len(), 200);
+        fs::write(name(300), b"new").unwrap();
+        while !next().contains(&name(300)) {}
+        fs::remove_file(name(7)).unwrap();
+        while next().contains(&name(7)) {}
+        assert!((1..200).contains(&opened.get()), "{}", opened.get());
+        active.store(false, Ordering::Relaxed);
+        worker.join().unwrap();
     }
     #[test]
     fn live_images_wake_while_reader_is_blocked_and_dirty_keywords_take_priority() {
@@ -2196,6 +2287,71 @@ mod tests {
                 < reads.iter().position(|p| p == &paths[2]).unwrap()
         );
     }
+    /// A minimised window looks at nothing for a while.
+    #[test]
+    fn the_files_are_opened_though_nobody_looks_how_far_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..30 {
+            fs::write(dir.path().join(format!("{i:03}.png")), [i as u8]).unwrap();
+        }
+        // Told every 100 ms: more than fit in line. (Called on the reader's
+        // thread too.)
+        let mut loader =
+            FolderLoader::new(|| crate::identity::CAPTURE_TIME.set(Duration::from_millis(60)));
+        let (entered, ack) = unbounded();
+        loader.start_reader(dir.path().into(), false, None, false, move |_| {
+            entered.send(()).unwrap();
+            Ok(BTreeSet::new())
+        });
+        ack.recv_timeout(Duration::from_secs(8)).unwrap();
+        let mut told = 0;
+        loop {
+            match next_update(&loader, Duration::from_secs(8)) {
+                Update::Progress(_) => told += 1,
+                Update::Complete(p) => break assert_eq!(p.read, 30),
+                _ => {}
+            }
+        }
+        assert!(told > 0);
+    }
+    #[test]
+    fn images_come_and_go_after_the_reading_was_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = model::real_path(dir.path());
+        for i in 0..20 {
+            fs::write(folder.join(format!("{i:03}.png")), [i as u8]).unwrap();
+        }
+        let (entered, ack) = bounded(1);
+        let (release, wait) = bounded(1);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let mut loader = FolderLoader::new(|| {});
+        loader.start_reader(folder.clone(), false, None, false, move |_| {
+            if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(8))?;
+            }
+            Ok(BTreeSet::new())
+        });
+        ack.recv_timeout(Duration::from_secs(8)).unwrap();
+        loader.stop_reading();
+        release.send(()).unwrap();
+        while !matches!(
+            next_update(&loader, Duration::from_secs(8)),
+            Update::Complete(_)
+        ) {}
+        let next = || loop {
+            if let Update::Files(list) = next_update(&loader, Duration::from_secs(8)) {
+                return list.files;
+            }
+        };
+        let new = folder.join("new.png");
+        fs::write(&new, b"new").unwrap();
+        while !next().contains(&new) {}
+        fs::remove_file(folder.join("007.png")).unwrap();
+        while next().len() != 20 {}
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
     #[test]
     fn queued_warm_keywords_cannot_overwrite_a_timestamp_preserving_sidecar_edit() {
         let dir = tempfile::tempdir().unwrap();
@@ -2250,9 +2406,8 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        let stale: Vec<_> = loader
-            .rx
-            .try_iter()
+        let told: Vec<_> = loader.rx.try_iter().collect();
+        let stale: Vec<_> = (told.iter())
             .filter_map(|u| {
                 if let Update::Keywords(rows) = u {
                     Some(rows)
@@ -2262,9 +2417,11 @@ mod tests {
             })
             .flatten()
             .collect();
-        assert!(stale
-            .iter()
-            .any(|r| r.path == changed && r.tags.contains("old")));
+        assert!(
+            (stale.iter()).any(|r| r.path == changed && r.tags.contains("old")),
+            "{told:?} {:?}",
+            loader.revisions.snapshot(&changed)
+        );
         assert!(stale
             .iter()
             .filter(|r| r.path == changed)

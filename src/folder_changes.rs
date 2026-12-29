@@ -57,6 +57,8 @@ pub(super) struct ChangeInbox {
     pub signal: Receiver<()>,
     tx: Sender<()>,
     stopped: AtomicBool,
+    /// See `stop_reading`.
+    unread: AtomicBool,
     revisions: Revisions,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -69,6 +71,7 @@ impl ChangeInbox {
             signal,
             tx,
             stopped: AtomicBool::new(false),
+            unread: AtomicBool::new(false),
             revisions,
             wake,
         }
@@ -76,6 +79,14 @@ impl ChangeInbox {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         let _ = self.tx.try_send(());
+    }
+    /// No image is read any more; the list still follows the folder.
+    pub fn stop_reading(&self) {
+        self.unread.store(true, Ordering::Relaxed);
+        let _ = self.tx.try_send(());
+    }
+    pub fn reading_stopped(&self) -> bool {
+        self.unread.load(Ordering::Relaxed)
     }
     pub fn record(&self, event: notify::Result<notify::Event>) {
         if self.stopped.load(Ordering::Relaxed) || event.as_ref().is_ok_and(|e| !relevant(e)) {
