@@ -1,6 +1,8 @@
 //! Image order for both the grid and the single-image view.
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, path::Path, path::PathBuf, time::SystemTime};
+use std::{
+    cmp::Ordering, collections::HashMap, fs::Metadata, path::Path, path::PathBuf, time::SystemTime,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortKey {
@@ -111,6 +113,54 @@ pub fn is_sorted(paths: &[PathBuf], key: SortKey, descending: bool) -> bool {
     })
 }
 
+fn value(m: &Metadata, key: SortKey) -> Option<u128> {
+    let time = match key {
+        SortKey::Modified => m.modified(),
+        SortKey::Created => m.created(),
+        _ => return Some(m.len() as u128),
+    };
+    let since = time.ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(since.as_nanos())
+}
+/// Each file's date or size, `None` once `stop` says so. A folder with many
+/// of them is listed: on Windows the listing has them all, and asking file
+/// by file opens every one (seconds in a large folder, much longer over a
+/// network).
+fn values(paths: &[PathBuf], key: SortKey, stop: impl Fn() -> bool) -> Option<Vec<Option<u128>>> {
+    const MANY: usize = 8;
+    let mut values = vec![None; paths.len()];
+    let mut folders = HashMap::<_, HashMap<_, usize>>::new();
+    for (n, path) in paths.iter().enumerate() {
+        if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
+            folders.entry(folder).or_default().insert(name, n);
+        }
+    }
+    let mut asked = vec![false; paths.len()];
+    for (folder, names) in folders.iter().filter(|(_, names)| names.len() >= MANY) {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            if stop() {
+                return None;
+            }
+            let Some(&n) = names.get(entry.file_name().as_os_str()) else {
+                continue;
+            };
+            // (A link has the date and size of its file.)
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                if let Ok(m) = entry.metadata() {
+                    (values[n], asked[n]) = (value(&m, key), true);
+                }
+            }
+        }
+    }
+    for (n, path) in paths.iter().enumerate().filter(|(n, _)| !asked[*n]) {
+        if stop() {
+            return None;
+        }
+        values[n] = std::fs::metadata(path).ok().and_then(|m| value(&m, key));
+    }
+    Some(values)
+}
+
 /// Sort in place. Metadata keys read each file's metadata once; unreadable
 /// files sort last. Ties fall back to the natural name order.
 pub fn sort(paths: &mut [PathBuf], key: SortKey, descending: bool) {
@@ -150,27 +200,11 @@ pub fn sort_until(
         SortKey::Name => decorated(paths, false),
         SortKey::Type => decorated(paths, true),
         _ => {
-            let value = |p: &PathBuf| -> Option<u128> {
-                let m = std::fs::metadata(p).ok()?;
-                let time = |t: std::io::Result<SystemTime>| {
-                    t.ok()?
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .ok()
-                        .map(|d| d.as_nanos())
-                };
-                match key {
-                    SortKey::Modified => time(m.modified()),
-                    SortKey::Created => time(m.created()),
-                    _ => Some(m.len() as u128),
-                }
+            let Some(values) = values(paths, key, stop) else {
+                return false;
             };
-            let mut keyed: Vec<(Option<u128>, PathBuf)> = Vec::with_capacity(paths.len());
-            for p in paths.iter() {
-                if stop() {
-                    return false;
-                }
-                keyed.push((value(p), p.clone()));
-            }
+            let mut keyed: Vec<(Option<u128>, PathBuf)> =
+                (values.into_iter()).zip(paths.iter().cloned()).collect();
             keyed.sort_by(|(x, a), (y, b)| match (x, y) {
                 (Some(x), Some(y)) => {
                     let o = x.cmp(y);
@@ -196,6 +230,66 @@ pub fn sort_until(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dates_and_sizes_of_a_listing_are_those_of_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = vec![];
+        for folder in ["many", "few", "many/below"] {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let many = !folder.ends_with("few");
+            for n in 0..if many { 40u64 } else { 3 } {
+                let path = folder.join(format!("{n} ä.jpg"));
+                std::fs::write(&path, vec![0; (n * 7 % 11) as usize]).unwrap();
+                let date = SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_000_000_000 + n * 13 % 17);
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(date).unwrap();
+                paths.push(path);
+            }
+            // Gone since, and one that is no file at all.
+            paths.push(folder.join("gone.jpg"));
+            std::fs::write(folder.join("other.txt"), b"other").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("many/link.jpg");
+            std::os::unix::fs::symlink(&paths[3], &link).unwrap();
+            paths.push(link);
+        }
+        for key in [SortKey::Modified, SortKey::Created, SortKey::Size] {
+            let each: Vec<_> = (paths.iter())
+                .map(|p| value(&std::fs::metadata(p).ok()?, key))
+                .collect();
+            assert_eq!(values(&paths, key, || false).unwrap(), each, "{key:?}");
+        }
+        let asked = std::cell::Cell::new(0);
+        let stop = || asked.replace(asked.get() + 1) > 5;
+        assert!(values(&paths, SortKey::Size, stop).is_none());
+    }
+    /// `cargo test bench_sort -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_sort_by_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = vec![];
+        for n in 0..10_000 {
+            let path = dir.path().join(format!("image {n}.jpg"));
+            std::fs::write(&path, b"image").unwrap();
+            paths.push(path);
+        }
+        for round in 0..3 {
+            let start = std::time::Instant::now();
+            for path in &paths {
+                std::hint::black_box(std::fs::metadata(path).unwrap());
+            }
+            let each = start.elapsed();
+            let start = std::time::Instant::now();
+            values(&paths, SortKey::Modified, || false).unwrap();
+            let listed = start.elapsed();
+            println!("round {round}: 10 000 dates file by file {each:.1?}, from the listing {listed:.1?}");
+        }
+    }
     /// The comparator before keys were made once (reference for the order).
     fn old_natural(a: &str, b: &str) -> Ordering {
         let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());

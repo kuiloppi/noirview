@@ -186,6 +186,12 @@ pub fn snapshot() -> ([u64; 4], Vec<Failure>) {
     let counts = What::ALL.map(|w| log.counts[w.index()]);
     (counts, log.recent.iter().cloned().collect())
 }
+/// How many images could not be read (the list has the newest only).
+pub fn images() -> usize {
+    let log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let paths: HashSet<_> = log.seen.iter().flatten().map(|(_, path)| path).collect();
+    paths.len()
+}
 pub fn clear() {
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     *log = Log::default();
@@ -218,6 +224,7 @@ mod tests {
         record(What::Thumbnail, a, "still bad");
         record(What::Keywords, b, "unreadable XMP");
         assert!(serial() >= before + 3);
+        assert!(images() >= 2);
         let (counts, recent) = snapshot();
         // The same image failing again is counted once.
         assert!(counts[1] > old[1] && counts[3] > old[3]);

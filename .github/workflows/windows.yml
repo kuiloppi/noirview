@@ -81,6 +81,8 @@ jobs:
         shell: pwsh
         continue-on-error: true
         run: cargo test --locked --bin noirview windows_shows -- --ignored --nocapture
+      - name: Sorting a large folder by date
+        run: cargo test --locked --bin noirview bench_sort -- --ignored --nocapture
       - name: Thumbnail benchmark (decode and resize)
         run: cargo test --release --locked bench_thumbnails -- --ignored --nocapture
       - name: PNG and full-view benchmark (0.1.30 steps against current)

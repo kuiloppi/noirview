@@ -6364,6 +6364,11 @@ impl Viewer {
                         }
                     }
                 }
+                Event::State(Notice::Mended) => {
+                    let text = "NoirView's library was damaged on the disk and has been written anew. The damaged files are kept in the data folder.";
+                    self.log_line(text);
+                    self.notify(text);
+                }
                 Event::State(Notice::Restored(r)) => {
                     self.busy = false;
                     self.restoring = false;
@@ -17510,11 +17515,11 @@ impl Viewer {
                         h.note(ui, "Nothing unreadable since NoirView started.");
                     } else {
                         let files = crate::failures::by_file(&recent);
+                        let all = crate::failures::images();
                         h.note(
                             ui,
                             RichText::new(format!(
-                                "{} image(s) could not be read since NoirView started ({})",
-                                files.len(),
+                                "{all} image(s) could not be read since NoirView started ({})",
                                 crate::failures::describe(counts)
                             ))
                             .color(RED),
@@ -17533,7 +17538,11 @@ impl Viewer {
                         ui.horizontal(|ui| {
                             if h.button(
                                 ui,
-                                format!("Show all ({} images)…", files.len()),
+                                if all > files.len() {
+                                    format!("Show the newest {}…", files.len())
+                                } else {
+                                    format!("Show all ({all} images)…")
+                                },
                                 false,
                                 true,
                                 false,
@@ -18953,6 +18962,10 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                     if recent.is_empty() { "nothing".to_string() } else { crate::failures::describe(counts) }
                 ));
                 let files = crate::failures::by_file(&recent);
+                let all = crate::failures::images();
+                if all > files.len() {
+                    ui.label(format!("The newest {} of {all} images:", files.len()));
+                }
                 egui::ScrollArea::vertical().max_height(420.).auto_shrink([false, true]).show(ui, |ui| {
                     for file in &files {
                         ui.label(path_label(ui, "", &file.path, true, &self.lib.settings.path_tail_other, Some(ui.visuals().strong_text_color())));

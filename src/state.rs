@@ -113,6 +113,13 @@ pub fn patiently<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
         std::thread::sleep(Duration::from_millis(50 * tries));
     }
 }
+/// SQLite says that the file is not as it should be.
+fn damaged(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    e.chain()
+        .filter_map(|e| e.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+        .any(|code| matches!(code, DatabaseCorrupt | NotADatabase))
+}
 pub fn load(store: &Store) -> Result<Library> {
     patiently(|| load_once(store))
 }
@@ -882,6 +889,9 @@ pub enum Notice {
     },
     BackedUp(Result<crate::storage::Written, String>, Option<String>),
     Restored(Result<Box<Library>, String>),
+    /// The library was damaged on the disk but whole to read: written anew,
+    /// the damaged files kept beside it.
+    Mended,
     /// The library's keyword copies removed (once, after a backup), or why not.
     Cleaned(Result<Cleanup, String>),
 }
@@ -918,6 +928,7 @@ impl StateWriter {
             let mut lock = None;
             let mut connection = None;
             let mut pending = Patch::default();
+            let mut mended = 0;
             while let Ok(request) = rx.recv() {
                 pending.merge(request.patch);
                 let lock_result = (|| -> Result<()> {
@@ -987,7 +998,7 @@ impl StateWriter {
                     notify(Notice::Restored(result));
                     continue;
                 }
-                let result = (|| -> Result<()> {
+                let save = |connection: &mut Option<Connection>, pending: &mut Patch| {
                     if connection.is_none() {
                         let mut opened = open(&store)?;
                         // Before any change is written: the backup then has
@@ -997,13 +1008,30 @@ impl StateWriter {
                             Ok(None) => {}
                             Err(e) => notify(Notice::Cleaned(Err(format!("{e:#}")))),
                         }
-                        connection = Some(opened);
+                        *connection = Some(opened);
                     }
                     pending.apply(connection.as_mut().unwrap())?;
-                    pending = Patch::default();
-                    Ok(())
-                })()
-                .map_err(|e| format!("{e:#}"));
+                    *pending = Patch::default();
+                    anyhow::Ok(())
+                };
+                let mut result = save(&mut connection, &mut pending);
+                // Damaged where only a change looks (an index), though all of
+                // it can be read: nothing would be saved ever again. Written
+                // anew. (Not again and again: the disk may be failing.)
+                if result.as_ref().is_err_and(damaged) && mended < 3 {
+                    mended += 1;
+                    connection = None;
+                    let anew = (|| -> Result<()> {
+                        let library = load_once(&store)?;
+                        preserve_unreadable(&store)?;
+                        rebuild(&store, &library)
+                    })();
+                    if anew.is_ok() {
+                        notify(Notice::Mended);
+                        result = save(&mut connection, &mut pending);
+                    }
+                }
+                let result = result.map_err(|e| format!("{e:#}"));
                 match request.action {
                     Action::Identify(snapshot, token) => {
                         let plan = result.and_then(|()| {
@@ -1204,6 +1232,65 @@ mod tests {
             serde_json::to_value(wanted).unwrap()
         );
         assert!(readable_header("{\"schema\": 1, \"sett").is_none());
+    }
+    /// Damaged in an index, which only changes look at.
+    #[test]
+    fn a_library_that_can_be_read_but_not_changed_is_written_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mut library = Library {
+            schema: 1,
+            ..Default::default()
+        };
+        library.settings.volume = 0.25;
+        let path = |n: usize| PathBuf::from(format!("/images/{n:05}.jpg"));
+        for n in 0..300 {
+            library.photos.entry(path(n)).or_default().favorite = true;
+        }
+        rebuild(&store, &library).unwrap();
+        let damage = || {
+            let database = database_path(&store);
+            let root: i64 = Connection::open(&database)
+                .unwrap()
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE name='sqlite_autoindex_images_1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut data = std::fs::read(&database).unwrap();
+            data[(root as usize - 1) * 4096..root as usize * 4096].fill(0xa5);
+            std::fs::write(&database, data).unwrap();
+        };
+        damage();
+        let mut library = load(&store).unwrap();
+        let kept = || {
+            let names = std::fs::read_dir(dir.path()).unwrap();
+            names
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name();
+                    (name.to_string_lossy()).starts_with("before-restore-unreadable-")
+                })
+                .count()
+        };
+        let (mut writer, rx) = writer(&store);
+        library.photos.entry(path(7)).or_default().elite = true;
+        library.photos.entry(path(400)).or_default().favorite = true;
+        writer.save(&mut library).unwrap();
+        let next = || rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(matches!(next(), Notice::Mended));
+        assert!(matches!(next(), Notice::Saved(Ok(()), false)));
+        assert_eq!(kept(), 1);
+        // And saved as usual from now on.
+        library.photos.entry(path(401)).or_default().favorite = true;
+        writer.flush(&mut library).unwrap();
+        assert!(matches!(next(), Notice::Saved(Ok(()), true)));
+        writer.shutdown();
+        assert_eq!(kept(), 1);
+        let read = load(&store).unwrap();
+        assert_eq!(read.settings.volume, 0.25);
+        assert_eq!(read.photos.iter().filter(|(_, m)| m.favorite).count(), 302);
+        assert!(read.photos.get(&path(7)).unwrap().elite);
     }
     #[test]
     fn a_new_library_keeps_what_can_be_read_of_a_broken_one() {

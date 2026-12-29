@@ -104,6 +104,9 @@ struct World {
     /// The stored thumbnails were among them: one can have wrong colours
     /// since (it opens, and nothing tells).
     spoiled: bool,
+    /// The library was among them: a letter of a stored path or a mark can
+    /// have changed without anyone being able to tell.
+    rotted: bool,
     /// The window is asked to close in the next frame.
     close: bool,
     /// An image dropped on the window in the next frame.
@@ -316,6 +319,7 @@ impl World {
             frame_ended: SystemTime::now(),
             damage: false,
             spoiled: false,
+            rotted: false,
             settings,
         };
         for i in 0..40 {
@@ -357,6 +361,7 @@ impl World {
         std::fs::write(path, data).unwrap();
         self.note(format!("damaged {name:?}"));
         self.spoiled |= name.to_string_lossy().contains("thumbnails");
+        self.rotted |= name.to_string_lossy().contains("library.sqlite3");
         let kind: String = (name.to_string_lossy().chars())
             .filter(|c| !c.is_ascii_digit())
             .collect();
@@ -1656,6 +1661,11 @@ impl World {
                 ));
             }
             let mark = now.rating.and_then(Mark::from_rating);
+            if self.rotted && v.lib.mark(path) != mark && v.lib.ratings.get(path) == mark {
+                let text = "(a mark changed on the damaged disk)".into();
+                *self.said.entry(text).or_default() += 1;
+                continue;
+            }
             if v.lib.mark(path) != mark && v.lib.settings.marks_in_images {
                 return Err(format!(
                     "mark of {path:?}: {:?}, in the file {:?} (known there {:?}, waiting {:?}, image {:?}, in another's place {:?}, restored {})",

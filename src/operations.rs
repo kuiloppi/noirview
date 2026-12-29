@@ -76,9 +76,22 @@ struct JournalFile {
 }
 impl JournalFile {
     fn create(path: PathBuf, items: &[MoveItem]) -> Result<Self> {
+        // A name that is not text cannot be written down: such an image keeps
+        // its place in the list only, and must not hold back the others.
+        let written = |item: &MoveItem| {
+            if crate::model::savable(&item.source) && crate::model::savable(&item.target) {
+                item.clone()
+            } else {
+                MoveItem {
+                    source: PathBuf::new(),
+                    target: PathBuf::new(),
+                    done: true,
+                }
+            }
+        };
         let mut bytes = serde_json::to_vec(&Journal {
             version: 2,
-            items: items.to_vec(),
+            items: items.iter().map(written).collect(),
         })?;
         bytes.push(b'\n');
         crate::storage::atomic_write(&path, &bytes)?;
@@ -87,8 +100,9 @@ impl JournalFile {
     }
     /// `needed`: on the disk before the move goes on. (That an image has been
     /// moved is seen from the files too.)
-    fn add(&mut self, step: Step, needed: bool) -> Result<()> {
+    fn add(&mut self, mut step: Step, needed: bool) -> Result<()> {
         use std::io::Write;
+        step.target = step.target.filter(|t| crate::model::savable(t));
         let mut line = serde_json::to_vec(&step)?;
         line.push(b'\n');
         self.file.write_all(&line)?;
@@ -1523,6 +1537,40 @@ mod tests {
         assert!(r.error.is_some());
         assert_eq!(fs::read(a).unwrap(), b"source");
         assert_eq!(fs::read(b).unwrap(), b"existing");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_text_does_not_hold_back_a_move() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = std::ffi::OsStr::from_bytes(b"b\xff.png");
+        for keep_names in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("dest");
+            fs::create_dir_all(&dest).unwrap();
+            let files = ["a.png".as_ref(), odd, "c.png".as_ref()].map(|n| dir.path().join(n));
+            for file in &files {
+                fs::write(file, file.as_os_str().as_bytes()).unwrap();
+            }
+            let items = plan_with(&files, &dest, keep_names, 3).unwrap();
+            // Cut short before the first image: the others are found again.
+            let journal = dest.join(".noirview-move-1.json");
+            JournalFile::create(journal, &items).unwrap();
+            let (moved, errors) = recover(&dest);
+            assert_eq!((moved.len(), errors.len()), (2, 0), "{errors:?}");
+            assert!(files[1].exists());
+            for (from, to) in moved {
+                fs::rename(to, from).unwrap();
+            }
+            // One of its name is there already.
+            fs::write(&items[1].target, "x").unwrap();
+            let report = move_batch(items, true, Conflict::Rename);
+            assert_eq!((report.error, report.moved.len()), (None, 3));
+            for (from, to) in &report.moved {
+                assert_eq!(fs::read(to).unwrap(), from.as_os_str().as_bytes());
+                assert!(!from.exists());
+            }
+            assert!(journals(&dest).unwrap().is_empty());
+        }
     }
     #[test]
     fn recovery_finishes_verified_copy_with_sidecar() {

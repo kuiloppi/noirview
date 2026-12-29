@@ -1,7 +1,7 @@
 //! The moves made with NoirView: when, and each image's place before and
 //! after, kept in a file of the data folder (newest last) so that images
 //! moved somewhere unexpected can be found again.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -57,11 +57,14 @@ fn sum((from, to): &(PathBuf, PathBuf)) -> u32 {
     crc.finalize()
 }
 impl Line {
+    /// (A name that is not text cannot be written down: the others can.)
     fn of(record: &Record) -> Self {
+        let mut items = record.items.clone();
+        items.retain(|(a, b)| crate::model::savable(a) && crate::model::savable(b));
         Self {
             at: record.at,
-            items: record.items.clone(),
-            sums: record.items.iter().map(sum).collect(),
+            sums: items.iter().map(sum).collect(),
+            items,
         }
     }
     /// The record, without the items that are not as they were written.
@@ -78,13 +81,35 @@ impl Line {
 /// One writer at a time (moves end on worker threads).
 static WRITING: Mutex<()> = Mutex::new(());
 
+/// Another program (a virus scanner) can have the file open for a moment.
+fn patiently<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
+    for wait in [20, 50, 100, 200] {
+        match work() {
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(wait)),
+            done => return done,
+        }
+    }
+    work()
+}
+/// What the file has (nothing, if there is none yet). An error is told, so
+/// that nothing is written over what could not be read.
+fn bytes(path: &Path) -> Result<Vec<u8>> {
+    patiently(|| match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        read => read.with_context(|| path.display().to_string()),
+    })
+}
 /// The moves kept, oldest first (a damaged line or item is left out).
 pub fn read(dir: &Path) -> Vec<Record> {
+    kept(dir).unwrap_or_default()
+}
+fn kept(dir: &Path) -> Result<Vec<Record>> {
     // (Bytes: one damaged letter must not hide the other lines.)
-    let data = std::fs::read(dir.join(FILE)).unwrap_or_default();
-    data.split(|b| *b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Line>(line).ok()?.record())
-        .collect()
+    let data = bytes(&dir.join(FILE))?;
+    let records = data
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Line>(line).ok()?.record());
+    Ok(records.collect())
 }
 
 /// Adds a move, keeping the newest moves of at most `keep` images in all
@@ -98,7 +123,7 @@ pub fn add(dir: &Path, record: Record, keep: usize) -> Result<()> {
         }
         return Ok(());
     }
-    let mut records = read(dir);
+    let mut records = kept(dir)?;
     records.push(record);
     trim(&mut records, keep);
     write(dir, &records)
@@ -108,7 +133,7 @@ pub fn add(dir: &Path, record: Record, keep: usize) -> Result<()> {
 /// gone) leave it; a move with none left goes.
 pub fn forget(dir: &Path, at: i64, back: &[PathBuf]) -> Result<()> {
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut records = read(dir);
+    let mut records = kept(dir)?;
     // (A set: a move can have tens of thousands of images.)
     let back: std::collections::HashSet<&PathBuf> = back.iter().collect();
     for r in records.iter_mut().filter(|r| r.at == at) {
@@ -120,18 +145,19 @@ pub fn forget(dir: &Path, at: i64, back: &[PathBuf]) -> Result<()> {
 
 /// The folders with a move that did not end in order.
 pub fn under_way(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_to_string(dir.join(UNDER_WAY))
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    not_ended(dir).unwrap_or_default()
+}
+fn not_ended(dir: &Path) -> Result<Vec<PathBuf>> {
+    let data = bytes(&dir.join(UNDER_WAY))?;
+    let folders = data
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok());
+    Ok(folders.collect())
 }
 /// A move to `folder` starts (`on`), or has ended with no journal left.
 pub fn set_under_way(dir: &Path, folder: &Path, on: bool) -> Result<()> {
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut folders = under_way(dir);
+    let mut folders = not_ended(dir)?;
     let known = folders.iter().any(|f| f == folder);
     if known == on {
         return Ok(());
@@ -143,30 +169,31 @@ pub fn set_under_way(dir: &Path, folder: &Path, on: bool) -> Result<()> {
     }
     let path = dir.join(UNDER_WAY);
     if folders.is_empty() {
-        std::fs::remove_file(path)?;
-        return Ok(());
+        return patiently(|| Ok(std::fs::remove_file(&path)?));
     }
     let mut text = String::new();
     for f in &folders {
         text.push_str(&serde_json::to_string(f)?);
         text.push('\n');
     }
-    crate::storage::atomic_write(&path, text.as_bytes())?;
-    Ok(())
+    patiently(|| crate::storage::atomic_write(&path, text.as_bytes()))
 }
 
 fn write(dir: &Path, records: &[Record]) -> Result<()> {
     let path = dir.join(FILE);
     let mut text = String::new();
-    for r in records {
-        text.push_str(&serde_json::to_string(&Line::of(r))?);
-        text.push('\n');
+    for line in records.iter().map(Line::of) {
+        if !line.items.is_empty() {
+            text.push_str(&serde_json::to_string(&line)?);
+            text.push('\n');
+        }
     }
     // Written beside it first, so a cut-off write never loses the history.
     let temporary = dir.join(format!("{FILE}.new"));
-    std::fs::write(&temporary, text)?;
-    std::fs::rename(&temporary, &path)?;
-    Ok(())
+    patiently(|| {
+        std::fs::write(&temporary, &text)?;
+        Ok(std::fs::rename(&temporary, &path)?)
+    })
 }
 
 /// Forgets every move kept.
@@ -196,6 +223,66 @@ fn trim(records: &mut Vec<Record>, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn moved(at: i64, name: &str) -> Record {
+        let item = (Path::new("from").join(name), Path::new("to").join(name));
+        Record {
+            at,
+            items: vec![item],
+        }
+    }
+    /// (A link to itself cannot be read, but can be replaced.)
+    #[cfg(unix)]
+    #[test]
+    fn a_history_that_cannot_be_read_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, whole) = (dir.path().join(FILE), dir.path().join("whole"));
+        add(dir.path(), moved(1, "a.png"), 100).unwrap();
+        std::fs::rename(&file, &whole).unwrap();
+        std::os::unix::fs::symlink(FILE, &file).unwrap();
+        assert!(add(dir.path(), moved(2, "b.png"), 100).is_err());
+        assert!(forget(dir.path(), 1, &["to/a.png".into()]).is_err());
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_symlink());
+        // Read again a moment later.
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::fs::rename(&whole, &file).unwrap();
+        });
+        add(dir.path(), moved(2, "b.png"), 100).unwrap();
+        back.join().unwrap();
+        assert_eq!(read(dir.path()), [moved(1, "a.png"), moved(2, "b.png")]);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_history_another_program_has_open_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        add(dir.path(), moved(1, "a.png"), 100).unwrap();
+        for n in 2..6 {
+            let mut alone = std::fs::OpenOptions::new();
+            let file = alone.read(true).share_mode(0).open(dir.path().join(FILE));
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(file.unwrap());
+            });
+            add(dir.path(), moved(n, "b.png"), 100).unwrap();
+            other.join().unwrap();
+            assert_eq!(read(dir.path()).len(), n as usize);
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_text_leaves_the_other_images_in_the_history() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"to/\xff.png"));
+        let mut record = moved(1, "a.png");
+        record.items.push(("from/x.png".into(), bad.clone()));
+        add(dir.path(), record, 100).unwrap();
+        let mut record = moved(2, "b.png");
+        record.items = vec![("from/x.png".into(), bad)];
+        add(dir.path(), record, 100).unwrap();
+        assert_eq!(read(dir.path()), [moved(1, "a.png")]);
+    }
     #[test]
     fn folders_with_a_move_under_way_are_remembered_until_it_ends() {
         let d = tempfile::tempdir().unwrap();

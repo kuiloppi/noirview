@@ -63,9 +63,13 @@ impl<'a> Edit<'a> {
 const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/";
 /// (And a version.) Its Rating is a percentage, written by Windows Explorer.
 const MICROSOFT_NS: &[u8] = b"http://ns.microsoft.com/photo/";
-/// The packet's `xmp:Rating`, an attribute or an element of its own (other
-/// ratings, such as Microsoft's percentage, are something else).
+/// The packet's `xmp:Rating` (other ratings, such as Microsoft's percentage,
+/// are something else).
 fn rating_of(xmp: &[u8]) -> Option<i8> {
+    rating_in(xmp, |ns| ns == XMP_NS)
+}
+/// The Rating of a namespace, an attribute or an element of its own.
+fn rating_in(xmp: &[u8], wanted: fn(&[u8]) -> bool) -> Option<i8> {
     use quick_xml::{events::Event, name::ResolveResult, NsReader};
     // Most images have none: nothing more to parse.
     if !xmp.windows(6).any(|w| w == b"Rating") {
@@ -81,13 +85,13 @@ fn rating_of(xmp: &[u8]) -> Option<i8> {
     let mut inside = false;
     loop {
         let (ns, event) = reader.read_resolved_event().ok()?;
-        let own = matches!(&ns, ResolveResult::Bound(n) if n.as_ref() == XMP_NS);
+        let own = matches!(&ns, ResolveResult::Bound(n) if wanted(n.as_ref()));
         let start = matches!(event, Event::Start(_));
         match event {
             Event::Start(e) | Event::Empty(e) => {
                 for attribute in e.attributes().flatten() {
                     let (ns, name) = reader.resolver().resolve_attribute(attribute.key);
-                    if matches!(ns, ResolveResult::Bound(n) if n.as_ref() == XMP_NS)
+                    if matches!(ns, ResolveResult::Bound(n) if wanted(n.as_ref()))
                         && name.as_ref() == b"Rating"
                     {
                         return number(&attribute.value);
@@ -859,7 +863,9 @@ pub fn write_mark(path: &Path, mark: Option<crate::ratings::Mark>) -> Result<(Fo
         None if marked => 0,
         None => return Ok((now, Wrote::Nothing)),
     };
-    if now.rating == Some(rating) {
+    if now.rating == Some(rating)
+        && !crate::failures::guarded(|| other_stars(path, rating)).unwrap_or(false)
+    {
         return Ok((now, Wrote::Nothing));
     }
     let edit = Edit {
@@ -870,15 +876,42 @@ pub fn write_mark(path: &Path, mark: Option<crate::ratings::Mark>) -> Result<(Fo
     let rating = Some(rating);
     Ok((Found { rating, ..now }, wrote))
 }
-/// The parts of an image file that a mark leaves as they are.
-fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
+/// Whether the image has another number of stars where Windows Explorer looks
+/// for them (a program that changed the XMP only leaves them so).
+fn other_stars(path: &Path, stars: i8) -> Result<bool> {
+    let data = fs::read(path)?;
+    let ext = extension(path);
+    let ext = kind(&ext, &data[..data.len().min(HEAD as usize)]);
+    let mut reader = std::io::Cursor::new(&data[..]);
+    let xmp = match ext {
+        "png" => png_stream(&mut reader)?,
+        "jpg" => jpeg_stream(&mut reader)?.0,
+        "webp" => webp_stream(&mut reader)?,
+        _ => return Ok(false),
+    };
+    let xmp = xmp.unwrap_or_default();
+    let percent = rating_in(&xmp, |ns| ns.starts_with(MICROSOFT_NS));
+    Ok(rating_of(&xmp).is_some_and(|there| there != stars)
+        || percent.is_some_and(|there| there as u16 != crate::xpkeywords::percent(stars))
+        || payload(ext, &data, Some(stars))? != payload(ext, &data, None)?)
+}
+/// The parts of an image file that a mark leaves as they are, but for the
+/// stars in its EXIF, which are changed to `stars`.
+fn payload<'a>(
+    ext: &str,
+    data: &'a [u8],
+    stars: Option<i8>,
+) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
+    let rated = |body: &'a [u8]| match stars {
+        Some(stars) => crate::xpkeywords::rated(body, stars).into(),
+        None => std::borrow::Cow::from(body),
+    };
     Ok(match ext {
         "png" => png_parts(data)?
             .into_iter()
             .filter(|(kind, body)| *kind != b"iTXt" || !body.starts_with(XMP_KEY.as_bytes()))
             .flat_map(|(kind, body)| match kind {
-                // (But for the stars in it.)
-                b"eXIf" => [kind.into(), crate::xpkeywords::rated(body, 0).into()],
+                b"eXIf" => [kind.into(), rated(body)],
                 _ => [kind.into(), body.into()],
             })
             .collect(),
@@ -889,7 +922,7 @@ fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<std::borrow::Cow<'a, [u8
                 .filter(|p| p.marker != 0xe1 || !p.body.starts_with(JPEG_XMP))
                 .filter(|p| p.marker != 0xe2 || !p.body.starts_with(MPF))
                 .map(|p| match p.body.starts_with(crate::xpkeywords::EXIF) {
-                    true => crate::xpkeywords::rated(p.body, 0).into(),
+                    true => rated(p.body),
                     false => p.raw.into(),
                 })
                 .chain([scan.into()])
@@ -905,7 +938,7 @@ fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<std::borrow::Cow<'a, [u8
                 // The header (VP8X) says that there is XMP now.
                 match &chunk[..4] {
                     b"XMP " | b"VP8X" => {}
-                    b"EXIF" => chunks.push(crate::xpkeywords::rated(&chunk[8..], 0).into()),
+                    b"EXIF" => chunks.push(rated(&chunk[8..])),
                     _ => chunks.push(chunk.into()),
                 }
                 i = end;
@@ -1148,7 +1181,7 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
     if let (None, Some(bytes)) = (edit.tags, &output) {
         // Nothing but the XMP differs: no need to decode the image.
         ensure!(
-            payload(ext, &original)? == payload(ext, bytes)?,
+            payload(ext, &original, Some(0))? == payload(ext, bytes, Some(0))?,
             "Image data changed during metadata update; original preserved"
         );
     } else if let Some(bytes) = &output {
@@ -1532,6 +1565,28 @@ mod tests {
                 .unwrap();
             assert_eq!(crate::xpkeywords::read(exif.body).unwrap(), tags);
         }
+    }
+    #[test]
+    fn a_jpeg_with_a_full_exif_block_takes_new_keywords_again_and_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        jpeg(&path);
+        let image = image::open(&path).unwrap();
+        // A generator's workflow in a text field, and keywords.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x10\x01\x02\0".to_vec();
+        exif.extend(64_000u32.to_le_bytes());
+        exif.extend([26, 0, 0, 0, 0, 0, 0, 0]);
+        exif.extend([b'w'; 63_999]);
+        exif.push(0);
+        insert(&path, &exif);
+        for n in 0..120 {
+            let tags = (0..n % 30).map(|i| format!("word {n} {i}")).collect();
+            write(&path, &tags).unwrap();
+            assert_eq!(read(&path).unwrap(), tags, "{n}");
+        }
+        assert_eq!(image::open(&path).unwrap(), image);
+        let now = fs::read(&path).unwrap();
+        assert!(now.windows(64_000).any(|w| *w == exif[32..]));
     }
     #[test]
     fn sidecar_is_authoritative_and_both_keyword_fields_are_synchronized() {
@@ -1938,6 +1993,17 @@ mod tests {
             let mut expected = exif.clone();
             (expected[24], expected[36]) = (stars, percent);
             assert_eq!(now.unwrap().body, expected);
+            // Another program changes them where only Explorer looks.
+            assert_eq!(write_mark(&path, mark).unwrap().1, Wrote::Nothing);
+            let at = (image.windows(exif.len()).position(|w| *w == expected[..])).unwrap();
+            let mut other = image.clone();
+            (other[at + 24], other[at + 36]) = (2, 25);
+            fs::write(&path, &other).unwrap();
+            let (now, wrote) = write_mark(&path, mark).unwrap();
+            assert_eq!(now.rating, Some(stars as i8));
+            // (Without a mark there is nothing to say.)
+            assert_eq!(wrote == Wrote::Image, mark.is_some());
+            fs::write(&path, &image).unwrap();
         }
         // And in a PNG and a WebP, where the EXIF has no signature before it.
         for ext in ["png", "webp"] {
@@ -2003,6 +2069,47 @@ function Show($path) {
     $words = $item.ExtendedProperty('System.Keywords') -join ';'
     "$stars|$words"
 }
+# As the Details page of Explorer changes them.
+function Give($path, $percent, $words) {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Store {
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public struct Key { public Guid Set; public uint Id; }
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    public struct Value { [FieldOffset(0)] public ushort Kind; [FieldOffset(8)] public uint Number; [FieldOffset(16)] public IntPtr Rest; }
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    public interface IStore {
+        void GetCount(out uint count);
+        void GetAt(uint at, out Key key);
+        void GetValue(ref Key key, out Value value);
+        void SetValue(ref Key key, ref Value value);
+        void Commit();
+    }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr context, int flags, ref Guid kind, out IStore store);
+    [DllImport("propsys.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void InitPropVariantFromStringVector([In, MarshalAs(UnmanagedType.LPArray, ArraySubType = UnmanagedType.LPWStr)] string[] texts, uint count, out Value value);
+    public static void Give(string path, uint percent, string[] words) {
+        Guid kind = typeof(IStore).GUID;
+        IStore store;
+        SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref kind, out store);
+        Key rating = new Key { Set = new Guid("64440492-4C8B-11D1-8B70-080036B11A03"), Id = 9 };
+        Value value = new Value { Kind = (ushort)(percent == 0 ? 0 : 19), Number = percent };
+        store.SetValue(ref rating, ref value);
+        Key keywords = new Key { Set = new Guid("F29F85E0-4FF9-1068-AB91-08002B27B3D9"), Id = 5 };
+        Value texts = new Value();
+        if (words.Length > 0) { InitPropVariantFromStringVector(words, (uint)words.Length, out texts); }
+        store.SetValue(ref keywords, ref texts);
+        store.Commit();
+        Marshal.FinalReleaseComObject(store);
+    }
+}
+'@
+    [Store]::Give($path, $percent, [string[]]$words)
+    'given'
+}
 "#;
         let dir = tempfile::tempdir().unwrap();
         let folder = crate::model::real_path(dir.path());
@@ -2052,10 +2159,29 @@ function Show($path) {
             format!("{}|{tags}", f.rating.unwrap_or(0))
         };
         same("Windows' image read here", read(&found), stamp);
+        // Where each program's stars and keywords are.
+        let places = |path: &Path| {
+            let data = fs::read(path).unwrap();
+            for part in jpeg_parts(&data).unwrap().0 {
+                if part.body.starts_with(crate::xpkeywords::EXIF) {
+                    let words = crate::xpkeywords::read(part.body);
+                    println!(
+                        "  EXIF: {:x?} {words:?}",
+                        crate::xpkeywords::stars(part.body)
+                    );
+                } else if part.body.starts_with(JPEG_XMP) {
+                    println!("  XMP: {}", String::from_utf8_lossy(part.body).trim());
+                } else if part.body.starts_with(crate::iptc::PHOTOSHOP) {
+                    println!("  IPTC: {:?}", crate::iptc::read(&[part.body]));
+                }
+            }
+        };
+        places(&made);
         for (mark, stars) in [
             (Some(crate::ratings::Mark::Elite), "5"),
             (Some(crate::ratings::Mark::Favorite), "4"),
-            (None, ""),
+            // (No stars is 0 for Windows too.)
+            (None, "0"),
         ] {
             write_mark(&made, mark).unwrap();
             same(
@@ -2086,7 +2212,27 @@ function Show($path) {
         }
         old.extend_from_slice(jpeg_parts(&bytes).unwrap().1);
         fs::write(&made, old).unwrap();
-        println!("5 in the XMP, 3 in the EXIF: {:?}", shown(&made));
+        println!("5 in the XMP, 3 as Windows wrote it: {:?}", shown(&made));
+        // Stars in the EXIF only, and others there than in the XMP.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x02\0".to_vec();
+        exif.extend(b"\x46\x47\x03\0\x01\0\0\0\x03\0\0\0");
+        exif.extend(b"\x49\x47\x03\0\x01\0\0\0\x32\0\0\0\0\0\0\0");
+        let main = fs::read(&plain).unwrap();
+        for xmp in [None, Some(5)] {
+            let mut image = main[..2].to_vec();
+            jpeg_app1(&mut image, &exif).unwrap();
+            if let Some(rating) = xmp {
+                let edit = Edit {
+                    tags: None,
+                    rating: Some(rating),
+                };
+                let xmp = merge_xmp(None, edit).unwrap();
+                jpeg_app1(&mut image, &[JPEG_XMP, &xmp].concat()).unwrap();
+            }
+            image.extend_from_slice(&main[2..]);
+            fs::write(&made, image).unwrap();
+            println!("{xmp:?} in the XMP, 3 in the EXIF: {:?}", shown(&made));
+        }
         // Made here alone.
         for ext in ["jpg", "png", "webp", "tif"] {
             let path = folder.join("own").with_extension(ext);
@@ -2100,6 +2246,23 @@ function Show($path) {
                 "jpg" => same("a JPEG marked here", shown(&path), "4|sky;järvi"),
                 _ => println!("a {ext} marked here: {:?}", shown(&path)),
             }
+        }
+        // Marked here, then changed in Explorer.
+        let path = folder.join("own.jpg");
+        places(&path);
+        for (percent, given, expected) in [
+            (50, "'lake', 'sky'", "3|lake;sky"),
+            (99, "'sky'", "5|sky"),
+            (0, "", "0|"),
+        ] {
+            ask(&format!("Give '{}' {percent} @({given})", path.display()));
+            same("Windows shows its own", shown(&path), expected);
+            same(
+                "Windows' changes read here",
+                read(&read_all(&path).unwrap()),
+                expected,
+            );
+            places(&path);
         }
         assert!(wrong.is_empty(), "{wrong:?}");
     }
