@@ -2,7 +2,7 @@
 mod scale_bench;
 pub use crate::image_queue::Key;
 use crate::image_queue::{PrefetchDeferred, Prepared, ReadStopped, Request, WorkQueue};
-use crate::model::{Settings, Upscale};
+use crate::model::{ListInOrder, Settings, Upscale};
 use crate::thumbnail_cache::{Kind, ThumbnailCache};
 use anyhow::{ensure, Context, Result};
 use eframe::egui;
@@ -732,12 +732,22 @@ impl Images {
                 && crate::pregen::watcher_quiet()
         })
     }
-    pub fn pregenerate(&self, paths: Vec<PathBuf>, s: &Settings) {
-        if let Some(p) = &self.pregen {
-            let enabled = s.loading_mode == crate::model::LoadingMode::Aggressive
-                && self.disk_cache.budget() > 0;
-            p.set(if enabled { paths } else { Vec::new() }, s, enabled);
-        }
+    /// The list it had, to be dropped off the UI thread.
+    pub fn pregenerate(&self, list: ListInOrder, s: &Settings) -> ListInOrder {
+        let Some(p) = &self.pregen else {
+            return list;
+        };
+        let enabled =
+            s.loading_mode == crate::model::LoadingMode::Aggressive && self.disk_cache.budget() > 0;
+        p.set(
+            if enabled {
+                list
+            } else {
+                ListInOrder::default()
+            },
+            s,
+            enabled,
+        )
     }
     pub fn pregen_progress(&self) -> Option<crate::pregen::Progress> {
         self.pregen.as_ref().and_then(|p| p.progress())
@@ -1877,7 +1887,7 @@ mod tests {
             512,
         );
         // Standard: nothing happens in the background.
-        images.pregenerate(paths.clone(), &Settings::default());
+        images.pregenerate(paths.clone().into(), &Settings::default());
         std::thread::sleep(Duration::from_millis(150));
         assert!(images.pregen_progress().is_none());
         let aggressive = Settings {
@@ -1886,7 +1896,7 @@ mod tests {
         };
         // Blocked (unfocused window / indexing): the pass waits.
         crate::pregen::set_blocked(true);
-        images.pregenerate(paths.clone(), &aggressive);
+        images.pregenerate(paths.clone().into(), &aggressive);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(images.pregen_progress().unwrap().done, 0);
         crate::pregen::set_blocked(false);
@@ -1898,7 +1908,7 @@ mod tests {
         assert_eq!(images.pregen_progress().unwrap().generated, 6);
         wait_writes(&images.disk_cache, 6);
         // A second pass finds everything cached.
-        images.pregenerate(paths, &aggressive);
+        images.pregenerate(paths.into(), &aggressive);
         let deadline = Instant::now() + Duration::from_secs(20);
         while images.pregen_progress().unwrap().done < 6 {
             assert!(Instant::now() < deadline, "second pass did not finish");

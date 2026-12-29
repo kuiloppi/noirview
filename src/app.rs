@@ -878,6 +878,8 @@ enum Event {
     MovesLeft(Vec<PathBuf>),
     /// Files sorted by a metadata key on a worker: (request, files).
     Sorted(u64, crate::model::Files),
+    /// The list was in its order already.
+    InOrder(u64),
     /// The keyword index check's report (Settings → Folders & tags).
     IndexChecked(Result<String, String>),
 }
@@ -1010,20 +1012,22 @@ enum Popup {
     /// The Profile button: the profiles as text.
     Profiles,
 }
+/// A long list a dialog is about: the dialog is copied for every frame.
+type Shared<T> = std::sync::Arc<Vec<T>>;
 #[derive(Clone)]
 enum Dialog {
     RemovePreset(usize),
     RemoveTags(BTreeSet<String>),
     /// Keywords off these images' files: the chosen ones, or all?
     RemoveKeywords {
-        images: Vec<PathBuf>,
+        images: Shared<PathBuf>,
         words: BTreeSet<String>,
     },
     /// Favorite and Elite off these (marked) images?
-    RemoveMarks(Vec<PathBuf>),
-    Delete(Vec<PathBuf>),
+    RemoveMarks(Shared<PathBuf>),
+    Delete(Shared<PathBuf>),
     /// Restore deleted: these images back from the Recycle Bin?
-    RestoreDeleted(Vec<PathBuf>),
+    RestoreDeleted(Shared<PathBuf>),
     /// Every image of the list has been shown (round notice).
     RoundDone(usize),
     /// Delete this profile?
@@ -1033,7 +1037,7 @@ enum Dialog {
     Move(MovePlan),
     /// The move goes to another folder than the one set: move anyway?
     MoveElsewhere(MovePlan),
-    Conflict(Vec<MoveItem>),
+    Conflict(Shared<MoveItem>),
     Restore(PathBuf),
     /// The folders where interrupted moves are looked for, and whether one
     /// was found there when NoirView started.
@@ -4901,7 +4905,10 @@ impl Viewer {
     fn reset_for_open(&mut self) {
         self.place_recorded = None;
         self.identity_token = self.identity_token.wrapping_add(1);
-        self.identity_snapshot = None;
+        // (That of a large folder takes time to free.)
+        if let Some(old) = self.identity_snapshot.take() {
+            self.retire.retire_too(old);
+        }
         self.identity_pending = false;
         self.wheel.reset();
         self.lib.last_image = self.current.clone();
@@ -5341,7 +5348,10 @@ impl Viewer {
             match update {
                 Update::Identities(snapshot) => {
                     if snapshot.serial == self.folders.identity_serial() {
-                        self.identity_snapshot = Some(snapshot);
+                        let old = self.identity_snapshot.replace(snapshot);
+                        if let Some(old) = old {
+                            self.retire.retire_too(old);
+                        }
                         self.identity_token = self.identity_token.wrapping_add(1);
                         self.identity_pending = true;
                     }
@@ -5473,7 +5483,7 @@ impl Viewer {
         }
         // Images came (copied in, restored): the marked page would hide
         // them or show deleted ones again.
-        if self.grid_ghosts.is_some() && files.iter().any(|p| !self.files.contains(p)) {
+        if self.grid_ghosts.is_some() && !self.files.has_all_of(&files) {
             self.grid_ghosts = None;
         }
         // Images gone from the folder leave this round's count (a new image
@@ -5497,8 +5507,10 @@ impl Viewer {
         // the files would keep the list from ever being sorted.
         if !first && self.sorting {
             self.sort_again = true;
-        } else {
+        } else if first {
             self.sort_files();
+        } else {
+            self.sort_changed();
         }
         // Sorted on a worker: the sorted list keeps the view (the round, the
         // history, the grid page) unless this is the folder's first list.
@@ -5927,13 +5939,13 @@ impl Viewer {
         {
             self.grid_viewer = None;
         }
-        self.files.retain(|p| !removed.contains(p));
+        self.files.remove_all(&removed);
         self.folders.dropped(paths);
         // A new image may come under a freed name: it is not seen yet.
         self.round_seen.retain(|p| !removed.contains(p));
-        self.delete_selection.retain(|p| !removed.contains(p));
-        self.tag_selection.retain(|p| !removed.contains(p));
-        self.move_selection.retain(|p| !removed.contains(p));
+        self.delete_selection.remove_all(&removed);
+        self.tag_selection.remove_all(&removed);
+        self.move_selection.remove_all(&removed);
         self.marked.retain(|p| !removed.contains(p));
         if self.files.is_empty() {
             // Every image deleted or moved: nothing left to go back to.
@@ -6410,7 +6422,7 @@ impl Viewer {
                         }
                     }
                     if !report.conflict.is_empty() {
-                        self.tell(Dialog::Conflict(report.conflict));
+                        self.tell(Dialog::Conflict(report.conflict.into()));
                     } else if let Some(e) = report.error {
                         self.tell(Dialog::Error(e));
                     }
@@ -6600,7 +6612,7 @@ impl Viewer {
                         files = self.files.ordered_like(&files, self.new_images_first());
                     } else if wanted && files.len() != self.files.len() {
                         // Images deleted or moved while it was sorted.
-                        files.retain(|p| self.files.contains(p));
+                        files.retain_in(&self.files);
                     }
                     if wanted && files.len() == self.files.len() {
                         let before = std::mem::replace(&mut self.files, files);
@@ -6612,8 +6624,17 @@ impl Viewer {
                         }
                     }
                     if again {
-                        self.sort_files();
+                        self.sort_changed();
                         self.sort_keeps_view = true;
+                    }
+                }
+                Event::InOrder(request) => {
+                    if request == self.sort_request {
+                        self.sorting = false;
+                        if std::mem::take(&mut self.sort_again) {
+                            self.sort_changed();
+                            self.sort_keeps_view = true;
+                        }
                     }
                 }
                 Event::MovesLeft(folders) => self.moves_left = folders,
@@ -7594,7 +7615,7 @@ impl Viewer {
             return;
         }
         self.dialog = Some(Dialog::RemoveKeywords {
-            images,
+            images: images.into(),
             words: self.selected_tags.clone(),
         });
     }
@@ -7621,7 +7642,7 @@ impl Viewer {
             // Their thumbnails are kept now, while they are on screen: the
             // deleted tiles stay marked with their images after the answer.
             self.freeze_grid_page(&paths);
-            self.dialog = Some(Dialog::Delete(paths));
+            self.dialog = Some(Dialog::Delete(paths.into()));
         } else {
             self.delete(paths);
         }
@@ -7657,8 +7678,8 @@ impl Viewer {
             return;
         }
         if self.lib.settings.confirm_restore {
-            let paths = deletion.items.iter().map(|(p, _)| p.clone()).collect();
-            self.dialog = Some(Dialog::RestoreDeleted(paths));
+            let paths: Vec<_> = deletion.items.iter().map(|(p, _)| p.clone()).collect();
+            self.dialog = Some(Dialog::RestoreDeleted(paths.into()));
         } else {
             self.restore_deleted();
         }
@@ -8808,7 +8829,7 @@ impl Viewer {
                 "None of the images is a Favorite or Elite"
             }),
             1 => self.remove_marks(&paths),
-            _ => self.dialog = Some(Dialog::RemoveMarks(paths)),
+            _ => self.dialog = Some(Dialog::RemoveMarks(paths.into())),
         }
     }
     fn remove_marks(&mut self, paths: &[PathBuf]) {
@@ -10824,25 +10845,46 @@ impl Viewer {
             return;
         }
         if self.sorts_on_worker(self.files.len()) {
-            // (The list is shared, and copied there: a large one takes time.)
-            let shared = self.files.clone();
-            let (tx, request) = (self.tx.clone(), self.sort_request);
-            let wanted = self.sort_wanted.clone();
-            self.sorting = true;
-            std::thread::spawn(move || {
-                crate::sysinfo::lower_current_thread_priority();
-                let mut files = shared.to_vec();
-                drop(shared);
-                let overtaken = || wanted.load(Ordering::Relaxed) != request;
-                if crate::sorting::sort_until(&mut files, key, desc, overtaken) {
-                    // Indexed here, not on the UI thread.
-                    let _ = tx.send(Event::Sorted(request, files.into()));
-                }
-            });
+            self.sort_on_worker();
         } else {
             self.files
                 .reorder(|files| crate::sorting::sort(files, key, desc));
         }
+    }
+    /// `sort_files` for a list on screen with images added or gone: whether
+    /// a large one is in order still is looked at on the worker as well.
+    fn sort_changed(&mut self) {
+        if self.sorts_on_worker(self.files.len()) {
+            self.drop_sort();
+            self.sort_on_worker();
+        } else {
+            self.sort_files();
+        }
+    }
+    fn sort_on_worker(&mut self) {
+        let (key, desc) = (
+            self.lib.settings.sort_key,
+            self.lib.settings.sort_descending,
+        );
+        // (The list is shared, and copied there: a large one takes time.)
+        let shared = self.files.clone();
+        let (tx, request) = (self.tx.clone(), self.sort_request);
+        let wanted = self.sort_wanted.clone();
+        self.sorting = true;
+        std::thread::spawn(move || {
+            crate::sysinfo::lower_current_thread_priority();
+            if crate::sorting::is_sorted(&shared, key, desc) {
+                let _ = tx.send(Event::InOrder(request));
+                return;
+            }
+            let mut files = shared.to_vec();
+            drop(shared);
+            let overtaken = || wanted.load(Ordering::Relaxed) != request;
+            if crate::sorting::sort_until(&mut files, key, desc, overtaken) {
+                // Indexed here, not on the UI thread.
+                let _ = tx.send(Event::Sorted(request, files.into()));
+            }
+        });
     }
     fn open_grid_viewer(&mut self, path: PathBuf) {
         self.lib.last_image = Some(path.clone());
@@ -12995,7 +13037,7 @@ impl Viewer {
                     )
                     .clicked()
                 {
-                    self.dialog = Some(Dialog::Delete(vec![path.clone()]));
+                    self.dialog = Some(Dialog::Delete(vec![path.clone()].into()));
                 }
             }
             "tags" => {
@@ -18846,15 +18888,15 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
 ui.label("They are removed from the image files (or their .xmp files). This cannot be undone. Favorite and Elite marks and the palette stay as they are.");
 if !words.is_empty(){ui.label(format!("Chosen: {}{}",words.iter().take(12).map(|t|tag_label(t).into_owned()).collect::<Vec<_>>().join(", "),if words.len()>12{", …"}else{""}));}
 ui.horizontal_wrapped(|ui|{let ready=!self.busy && !self.view_pending;
-if !words.is_empty() && self.hover.button(ui,remove_only_label(&words),false,ready,true){self.remove_keywords(images.clone(),words.clone());close=true;}
-if self.hover.button(ui,"Remove all keywords",false,ready,true){self.remove_keywords(images.clone(),BTreeSet::new());close=true;}
+if !words.is_empty() && self.hover.button(ui,remove_only_label(&words),false,ready,true){self.remove_keywords(images.to_vec(),words.clone());close=true;}
+if self.hover.button(ui,"Remove all keywords",false,ready,true){self.remove_keywords(images.to_vec(),BTreeSet::new());close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::RemoveMarks(paths)=>{ui.heading(format!("Remove Favorite and Elite from {} images?",paths.len()));
 ui.label("The images and their keywords are not changed.");
 ui.horizontal(|ui|{if self.hover.button(ui,"Remove",false,true,true){self.remove_marks(&paths);close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Delete(paths)=>{ui.heading("Move to Recycle Bin?");
-ui.label(format!("{} image(s) and their metadata sidecars will be moved to Recycle Bin.",paths.len()));for line in delete_dialog_lines(&paths){ui.label(line);}ui.horizontal(|ui|{if self.hover.button(ui,"Move to Recycle Bin",false,!self.busy && !self.view_pending,true){self.delete(paths);close=true;}
+ui.label(format!("{} image(s) and their metadata sidecars will be moved to Recycle Bin.",paths.len()));for line in delete_dialog_lines(&paths){ui.label(line);}ui.horizontal(|ui|{if self.hover.button(ui,"Move to Recycle Bin",false,!self.busy && !self.view_pending,true){self.delete(paths.to_vec());close=true;}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::RestoreDeleted(paths)=>{ui.heading("Restore from Recycle Bin?");
 ui.label(format!("{} image(s) deleted last will be moved back to their folders.",paths.len()));for line in delete_dialog_lines(&paths){ui.label(line);}ui.horizontal(|ui|{if self.hover.button(ui,"Restore",false,!self.busy && !self.view_pending,false){self.restore_deleted();close=true;}
@@ -19000,8 +19042,8 @@ if self.hover.button(ui,"OK",false,true,false){close=true;}},
             }
             Dialog::Conflict(items)=>{ui.heading("Destination name conflict");
 ui.label("A target image or sidecar already exists. Existing files will be preserved.");
-ui.horizontal(|ui|{if self.hover.button(ui,"Skip",false,!self.busy && !self.view_pending,false){close=self.start_move(items.clone(),Conflict::Skip);}
-if self.hover.button(ui,"Rename",false,!self.busy && !self.view_pending,false){close=self.start_move(items,Conflict::Rename);}
+ui.horizontal(|ui|{if self.hover.button(ui,"Skip",false,!self.busy && !self.view_pending,false){close=self.start_move(items.to_vec(),Conflict::Skip);}
+if self.hover.button(ui,"Rename",false,!self.busy && !self.view_pending,false){close=self.start_move(items.to_vec(),Conflict::Rename);}
 if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             Dialog::Restore(path)=>{ui.heading("Restore this backup?");
 ui.label(path_label(ui,"",&path,true,&self.lib.settings.path_tail_other,None));
@@ -20608,7 +20650,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         self.pregen_key = Some(key);
         // Nothing is made in the background: no copy of a long list for it.
         if self.lib.settings.loading_mode != crate::model::LoadingMode::Aggressive {
-            return self.images.pregenerate(Vec::new(), &self.lib.settings);
+            let old = (self.images).pregenerate(Default::default(), &self.lib.settings);
+            return self.drop_list(old);
         }
         let start = if self.grid {
             self.grid_start
@@ -20617,12 +20660,17 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 .as_ref()
                 .and_then(|p| self.visible.position_of_path(p))
                 .unwrap_or(0)
-        }
-        .min(self.visible.len());
+        };
         // From the place shown on, then the images before it.
-        let mut paths = self.visible.page(start, usize::MAX);
-        paths.extend(self.visible.page(0, start));
-        self.images.pregenerate(paths, &self.lib.settings);
+        let list = self.visible.listed_from(start);
+        let old = self.images.pregenerate(list, &self.lib.settings);
+        self.drop_list(old);
+    }
+    /// A long list takes time to free: not here.
+    fn drop_list(&mut self, list: crate::model::ListInOrder) {
+        if list.len() > 1000 {
+            self.retire.retire_too(list);
+        }
     }
     /// A notice for images that could not be read since the last one (at
     /// most every 10 s, so a removed folder does not flood the screen).
@@ -23858,7 +23906,7 @@ mod tests {
         assert_eq!(v.marked, images);
         assert!(v.marking && v.move_grid.is_some());
         // Skip: the one left where it was stays marked.
-        assert!(v.start_move(items, Conflict::Skip));
+        assert!(v.start_move(items.to_vec(), Conflict::Skip));
         assert!(v.move_grid.is_none());
         wait(&mut v);
         finish_view(&mut v, &ctx);
@@ -27280,7 +27328,7 @@ mod tests {
     }
     fn delete_dialog(v: &Viewer) -> Option<Vec<PathBuf>> {
         match &v.dialog {
-            Some(Dialog::Delete(paths)) => Some(paths.clone()),
+            Some(Dialog::Delete(paths)) => Some(paths.to_vec()),
             _ => None,
         }
     }
@@ -28274,13 +28322,13 @@ mod tests {
                 "Aside",
                 Dialog::MarksAside(paths.iter().map(aside).collect()),
             ),
-            ("Delete", Dialog::Delete(paths.clone())),
-            ("Restore", Dialog::RestoreDeleted(paths.clone())),
+            ("Delete", Dialog::Delete(paths.clone().into())),
+            ("Restore", Dialog::RestoreDeleted(paths.clone().into())),
             ("Tags", Dialog::RemoveTags(words().collect())),
             (
                 "Keywords",
                 Dialog::RemoveKeywords {
-                    images: paths.clone(),
+                    images: paths.clone().into(),
                     words: words().collect(),
                 },
             ),
@@ -28520,7 +28568,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut v = viewer(&ctx);
         let image = PathBuf::from("a.jpg");
-        v.dialog = Some(Dialog::Delete(vec![image]));
+        v.dialog = Some(Dialog::Delete(vec![image].into()));
         let failed = |text: &str| Event::State(Notice::BackedUp(Err(text.into()), None));
         for event in [failed("first"), failed("second")] {
             v.tx.send(event).unwrap();
@@ -28884,7 +28932,7 @@ mod tests {
         };
         let untouched = std::fs::read(&images[2]).unwrap();
         // The chosen ones: the others stay, an image without them too.
-        v.remove_keywords(of, w);
+        v.remove_keywords(of.to_vec(), w);
         assert!(v.tag_selection.is_empty());
         finish_saving(&mut v, &ctx);
         assert_eq!(metadata::read(&images[0]).unwrap(), words(&["sun"]));

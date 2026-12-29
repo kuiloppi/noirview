@@ -1,0 +1,65 @@
+name: Random use on Windows
+# By hand: the program used at random for a while on a real Windows, with the
+# steps of a failure in the log.
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long each of the tests runs
+        default: "600"
+      seed:
+        description: The first seed (none for a random one)
+        default: ""
+      tests:
+        description: The tests, at the same time
+        default: "random_use_keeps random_use_of_the_settings damage_to_its_own_files marks_changed_elsewhere"
+permissions:
+  contents: read
+jobs:
+  random:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo test --locked --no-run --bin noirview
+      - name: Random use
+        shell: pwsh
+        env:
+          NOIRVIEW_FUZZ_SECONDS: ${{ inputs.seconds }}
+          NOIRVIEW_FUZZ_SEED: ${{ inputs.seed }}
+          NOIRVIEW_FUZZ_LINES: "120"
+          TESTS: ${{ inputs.tests }}
+        run: |
+          $runs = foreach ($test in -split $env:TESTS) {
+            $what = "test --locked --bin noirview $test -- --ignored --nocapture --test-threads 1"
+            $p = Start-Process cargo -ArgumentList $what -NoNewWindow -PassThru -RedirectStandardOutput "$test.txt" -RedirectStandardError "$test.err.txt"
+            $null = $p.Handle
+            [pscustomobject]@{ Test = $test; Process = $p }
+          }
+          $end = (Get-Date).AddSeconds([int]$env:NOIRVIEW_FUZZ_SECONDS + 300)
+          $failed = @()
+          foreach ($run in $runs) {
+            $left = [Math]::Max(1, [int]($end - (Get-Date)).TotalMilliseconds)
+            if (-not $run.Process.WaitForExit($left)) {
+              "$($run.Test) is stuck"
+              $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+              foreach ($stuck in Get-Process noirview*) {
+                if (Test-Path $cdb) { & $cdb -p $stuck.Id -lines -c "~*kn 60;qd" | Out-Host }
+                Stop-Process -Id $stuck.Id -Force
+              }
+              $run.Process.WaitForExit()
+            }
+            if ($run.Process.ExitCode -ne 0) { $failed += $run.Test }
+          }
+          foreach ($run in $runs) {
+            "##[group]$($run.Test): $($run.Process.ExitCode)"
+            Get-Content "$($run.Test).err.txt" -Tail 40
+            Get-Content "$($run.Test).txt" -Tail 1500
+            "##[endgroup]"
+          }
+          if ($failed) { throw "failed: $failed" }

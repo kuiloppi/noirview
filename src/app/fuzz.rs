@@ -70,6 +70,8 @@ struct World {
     /// The display's scale: another one when the window goes to a display
     /// of another kind.
     scale: f32,
+    /// How long the frames took, in milliseconds.
+    took: Vec<u32>,
     /// What floats partly outside the window, for how many frames.
     outside: HashMap<Id, u32>,
     rng: StdRng,
@@ -197,6 +199,12 @@ fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Pos2, String)>) {
         _ => {}
     }
 }
+/// Whether a file made here is an image by its name.
+fn image_name(path: &Path) -> bool {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    let image = |e| name.contains(e);
+    [".png", ".webp", ".bmp", ".jpg", ".jpeg"].iter().any(image) && !name.contains(".xmp")
+}
 impl World {
     fn new(seed: u64, settings: bool) -> Self {
         // Every fourth seed: paths longer than the 260 letters that Windows
@@ -273,7 +281,7 @@ impl World {
         );
         // Two seeds of three: the view is built over many frames, as that of a
         // very long list.
-        let slow = !seed.is_multiple_of(3);
+        let slow = !seed.is_multiple_of(3) && many().is_none();
         crate::model::view_build::TEST_FILTER_STEP.set(if slow { 4 } else { 256 });
         crate::model::view_build::TEST_FRAME_STEPS.set(slow.then_some(5));
         let photos = dir.path().join("photos");
@@ -298,6 +306,7 @@ impl World {
             ballast: std::env::var_os("NOIRVIEW_FUZZ_FULL")
                 .map(|_| std::env::temp_dir().join("ballast")),
             failed: None,
+            took: vec![],
             outside: Default::default(),
             rng,
             began: Instant::now(),
@@ -332,6 +341,12 @@ impl World {
         };
         for i in 0..40 {
             w.make(if i < 28 { "photos" } else { "other" });
+        }
+        let mut small = std::io::Cursor::new(vec![]);
+        (image::RgbImage::new(4, 4).write_to(&mut small, image::ImageFormat::Png)).unwrap();
+        for i in 0..many().unwrap_or(0) {
+            let path = w.dir.path().join(format!("photos/m{i:06}.png"));
+            std::fs::write(path, small.get_ref()).unwrap();
         }
         w
     }
@@ -440,6 +455,8 @@ impl World {
             std::thread::sleep(Duration::from_millis(3));
         }
         eframe::App::on_exit(&mut self.v, None);
+        // (Closed before the library was read: nothing changed or saved.)
+        let unread = self.v.startup.is_some();
         // Closed with the Move grid open: the grid's usual settings back.
         let mut before = self.v.lib.settings.clone();
         before.leave_move_grid_settings();
@@ -533,7 +550,7 @@ impl World {
         let custom = self.v.lib.settings.memory_use() == crate::model::MemoryUse::Custom;
         for (name, value) in before.as_object().unwrap() {
             // Counted from the computer's memory, once a second.
-            if name == "cache_mb" && !custom {
+            if (name == "cache_mb" && !custom) || unread {
                 continue;
             }
             let now = after.get(name);
@@ -740,6 +757,7 @@ impl World {
         static LONGEST: std::sync::LazyLock<Option<u128>> =
             std::sync::LazyLock::new(|| std::env::var("NOIRVIEW_FUZZ_FRAME").ok()?.parse().ok());
         let took = began.elapsed().as_millis();
+        self.took.push(took as u32);
         if LONGEST.is_some_and(|longest| took > longest) {
             let at = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
             let step = self.log.back();
@@ -905,10 +923,7 @@ impl World {
                 if deep {
                     found.extend(self.images(&path, deep));
                 }
-            } else if [".png", ".webp", ".bmp", ".jpg", ".jpeg"]
-                .iter()
-                .any(|e| path.to_string_lossy().to_ascii_lowercase().contains(e))
-                && !path.to_string_lossy().contains(".xmp")
+            } else if image_name(&path)
                 && !path.starts_with(self.dir.path().join("home/Trash/info"))
             {
                 found.push(path);
@@ -1831,7 +1846,12 @@ impl World {
         self.pictures_are_of_their_files()?;
         // No image is lost (the Recycle Bin has some), and none is there twice.
         let mut seen = std::collections::BTreeMap::<u32, Vec<PathBuf>>::new();
-        for path in self.images(self.dir.path(), true) {
+        let places = self.images(self.dir.path(), true).into_iter();
+        // (Windows has a Recycle Bin for the whole drive.)
+        #[cfg(windows)]
+        let places =
+            places.chain(crate::operations::binned_from(self.dir.path()).filter(|p| image_name(p)));
+        for path in places {
             if path.starts_with(self.dir.path().join("data")) {
                 continue;
             }
@@ -1853,6 +1873,11 @@ impl World {
         }
         Ok(())
     }
+}
+/// `NOIRVIEW_FUZZ_MANY`: so many small images more in the folder, to see with
+/// `NOIRVIEW_FUZZ_FRAME` what takes long in a large one.
+fn many() -> Option<usize> {
+    std::env::var("NOIRVIEW_FUZZ_MANY").ok()?.parse().ok()
 }
 fn use_at_random(settings: bool, damage: bool) {
     let end = Instant::now() + crate::fuzz::seconds();
@@ -1889,7 +1914,10 @@ fn use_at_random(settings: bool, damage: bool) {
                     values.insert(value.to_string().chars().take(40).collect::<String>());
                 }
             }
-            let ended = if w.rng.gen_ratio(if damage { 3 } else { 1 }, 4) {
+            let ended = if many().is_some() {
+                // (The frames are what is looked at.)
+                w.failed.take().map_or(Ok(()), Err)
+            } else if w.rng.gen_ratio(if damage { 3 } else { 1 }, 4) {
                 w.restart().and_then(|()| w.check())
             } else {
                 w.check()
@@ -1965,6 +1993,92 @@ fn random_use_keeps_images_marks_and_keywords() {
 #[ignore = "random use, by hand"]
 fn damage_to_its_own_files_breaks_no_image() {
     use_at_random(false, true);
+}
+/// How long the window stops when all the images of a large folder are
+/// marked, tagged, deleted, restored and moved (`NOIRVIEW_FUZZ_MANY`).
+#[test]
+#[ignore = "a measurement"]
+fn everything_done_to_all_the_images_of_a_large_folder() {
+    let mut w = World::new(7, false);
+    let photos = w.dir.path().join("photos");
+    let stage = |w: &mut World, name: &str, act: &dyn Fn(&mut World)| {
+        w.took.clear();
+        w.note(name.into());
+        let began = Instant::now();
+        act(w);
+        let acted = began.elapsed().as_millis();
+        let (mut quiet, end) = (0, Instant::now() + Duration::from_secs(600));
+        while quiet < 10 {
+            assert!(Instant::now() < end, "{name}: never ready");
+            w.run(vec![]);
+            std::thread::sleep(Duration::from_millis(4));
+            let v = &w.v;
+            let still = v.tag_saving.is_none()
+                && v.pending_open.is_none()
+                && !(v.view_pending || v.loading || v.busy || v.sorting || v.identity_pending)
+                && v.index_progress.is_none();
+            quiet = if still { quiet + 1 } else { 0 };
+        }
+        let mut took = std::mem::take(&mut w.took);
+        took.sort_unstable();
+        let last = took.iter().rev().take(6).collect::<Vec<_>>();
+        println!(
+            "{name}: {} ms, the call {acted} ms, {} frames, the longest {last:?} ms; {:?}",
+            began.elapsed().as_millis(),
+            took.len(),
+            w.v.dialog.is_some()
+        );
+    };
+    stage(&mut w, "open", &|w| w.v.open(photos.clone()));
+    stage(&mut w, "grid", &|w| w.v.grid = true);
+    let all = |w: &World| w.v.visible.all();
+    println!("{} images", all(&w).len());
+    stage(&mut w, "favorite", &|w| {
+        w.v.mark_paths(&all(w), false, true)
+    });
+    stage(&mut w, "elite", &|w| w.v.mark_paths(&all(w), true, true));
+    stage(&mut w, "marks off", &|w| w.v.remove_marks(&all(w)));
+    let words = BTreeSet::from(["sky".to_owned()]);
+    stage(&mut w, "a keyword", &|w| {
+        let entries = all(w).into_iter().map(|p| (p, words.clone())).collect();
+        w.v.queue_tag_job(entries, TagChange::Add, false);
+    });
+    stage(&mut w, "filter", &|w| {
+        w.v.filter.tags.insert("sky".into());
+        w.v.rebuild();
+    });
+    stage(&mut w, "no filter", &|w| {
+        w.v.filter = Default::default();
+        w.v.rebuild();
+    });
+    stage(&mut w, "keywords off", &|w| {
+        w.v.remove_keywords(all(w), BTreeSet::new())
+    });
+    w.v.lib.settings.confirm_delete = true;
+    stage(&mut w, "delete?", &|w| w.v.request_delete(all(w)));
+    w.v.dialog = None;
+    let half = all(&w).len() / 2;
+    stage(&mut w, "delete half", &|w| {
+        w.v.delete(all(w)[..half].to_vec())
+    });
+    stage(&mut w, "restore", &|w| w.v.restore_deleted());
+    w.v.lib.settings.move_keep_names = true;
+    stage(&mut w, "move?", &|w| {
+        w.v.move_mode = true;
+        w.v.move_selection = all(w).into_iter().collect();
+        w.v.move_clicked();
+    });
+    stage(&mut w, "move", &|w| {
+        let button = w.texts.iter().rfind(|(_, t)| t == "Move images").unwrap().0;
+        w.click(button, egui::PointerButton::Primary, false);
+    });
+    println!("{} images left", all(&w).len());
+    stage(&mut w, "move back", &|w| {
+        let records = crate::move_history::read(&w.dir.path().join("data"));
+        let last = records.into_iter().max_by_key(|r| r.at).unwrap();
+        w.v.undo_moves(last.at, last.items);
+    });
+    println!("{} images", all(&w).len());
 }
 /// Renamed and marked by other programs while another folder is open, then
 /// found while NoirView is closed and started again at any moment.

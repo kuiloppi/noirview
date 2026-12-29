@@ -2300,6 +2300,11 @@ impl Deref for Files {
         &self.0.paths
     }
 }
+/// No place in a list.
+pub const NOWHERE: u32 = u32::MAX;
+/// Fewer than one of so many images are looked up one by one; more, in one
+/// pass over the list.
+const FEW: usize = 16;
 impl Files {
     /// Every place, in path order (the order `Photos` keeps its records in).
     pub fn places_by_path(&self) -> &[u32] {
@@ -2362,8 +2367,58 @@ impl Files {
     }
     /// Keeps the paths `keep` accepts, in order (the index is renumbered,
     /// not sorted again).
-    pub fn retain(&mut self, mut keep: impl FnMut(&PathBuf) -> bool) {
-        let kept: Vec<bool> = self.0.paths.iter().map(&mut keep).collect();
+    pub fn retain(&mut self, keep: impl FnMut(&PathBuf) -> bool) {
+        let kept: Vec<bool> = self.0.paths.iter().map(keep).collect();
+        self.retain_places(&kept);
+    }
+    /// Those in `other` stay.
+    pub fn retain_in(&mut self, other: &Files) {
+        let places = self.places_in(other);
+        let kept: Vec<bool> = places.iter().map(|p| *p != NOWHERE).collect();
+        self.retain_places(&kept);
+    }
+    /// `gone` leave the list.
+    pub fn remove_all(&mut self, gone: &std::collections::HashSet<&PathBuf>) {
+        if gone.len() > self.len() / FEW {
+            return self.retain(|p| !gone.contains(p));
+        }
+        let mut kept = vec![true; self.len()];
+        for place in gone.iter().filter_map(|p| self.index_of(p)) {
+            kept[place] = false;
+        }
+        self.retain_places(&kept);
+    }
+    /// For every place of this list the place of its image in `other`, or
+    /// `NOWHERE`: one pass over both, as looking every path up in a long
+    /// list takes many times longer.
+    pub fn places_in(&self, other: &Files) -> Vec<u32> {
+        if self.same(other) {
+            return (0..self.len() as u32).collect();
+        }
+        // Both indexes are in path order.
+        let mut there = vec![NOWHERE; self.len()];
+        let (mine, theirs) = (self.places_by_path(), other.places_by_path());
+        let (mut i, mut j) = (0, 0);
+        while i < mine.len() && j < theirs.len() {
+            let (a, b) = (&self[mine[i] as usize], &other[theirs[j] as usize]);
+            let order = if a.as_os_str() == b.as_os_str() {
+                std::cmp::Ordering::Equal
+            } else {
+                a.cmp(b)
+            };
+            if order.is_eq() {
+                there[mine[i] as usize] = theirs[j];
+            }
+            i += usize::from(order.is_le());
+            j += usize::from(order.is_ge());
+        }
+        there
+    }
+    /// Whether every image of `other` is in this list.
+    pub fn has_all_of(&self, other: &Files) -> bool {
+        other.len() <= self.len() && !other.places_in(self).contains(&NOWHERE)
+    }
+    fn retain_places(&mut self, kept: &[bool]) {
         if kept.iter().all(|k| *k) {
             return;
         }
@@ -2395,36 +2450,22 @@ impl Files {
     /// These images in the order they have in `old`, those not in it first
     /// (`new_first`) or last, in their own order.
     pub fn ordered_like(&self, old: &Files, new_first: bool) -> Files {
-        // Both indexes are in path order: one pass finds what is in both.
-        const NONE: u32 = u32::MAX;
-        let mut here = vec![NONE; old.len()];
+        let mine = self.places_by_path();
+        let here = old.places_in(self);
         let mut known = vec![false; self.len()];
-        let (mine, theirs) = (self.places_by_path(), old.places_by_path());
-        let (mut i, mut j) = (0, 0);
-        while i < mine.len() && j < theirs.len() {
-            let (a, b) = (&self[mine[i] as usize], &old[theirs[j] as usize]);
-            let order = if a.as_os_str() == b.as_os_str() {
-                std::cmp::Ordering::Equal
-            } else {
-                a.cmp(b)
-            };
-            if order.is_eq() {
-                here[theirs[j] as usize] = mine[i];
-                known[mine[i] as usize] = true;
-            }
-            i += usize::from(order.is_le());
-            j += usize::from(order.is_ge());
+        for at in here.iter().filter(|at| **at != NOWHERE) {
+            known[*at as usize] = true;
         }
         let mut order: Vec<u32> = Vec::with_capacity(self.len());
         let new = (0..self.len() as u32).filter(|at| !known[*at as usize]);
         if new_first {
             order.extend(new.clone());
         }
-        order.extend(here.iter().filter(|at| **at != NONE));
+        order.extend(here.iter().filter(|at| **at != NOWHERE));
         if !new_first {
             order.extend(new);
         }
-        let mut place = vec![NONE; self.len()];
+        let mut place = vec![NOWHERE; self.len()];
         for (to, from) in order.iter().enumerate() {
             place[*from as usize] = to as u32;
         }
@@ -2575,6 +2616,15 @@ impl Selection {
         }
         self.others.retain(|p| keep(p));
     }
+    /// `gone` leave the selection.
+    pub fn remove_all(&mut self, gone: &std::collections::HashSet<&PathBuf>) {
+        if gone.len() > self.len() / FEW {
+            return self.retain(|p| !gone.contains(p));
+        }
+        for path in gone {
+            self.remove(path);
+        }
+    }
     /// The same selection over `files`: images not in it leave. The list
     /// it referred to until now is returned (to be dropped off the UI
     /// thread), or nothing when `files` is that list already.
@@ -2582,7 +2632,17 @@ impl Selection {
         if self.files.same(files) && self.others.is_empty() {
             return None;
         }
-        let kept: Vec<usize> = self.iter().filter_map(|p| files.index_of(p)).collect();
+        let mut kept: Vec<usize> = if self.count > self.files.len() / FEW {
+            let to = self.files.places_in(files);
+            let to = self.places().map(|place| to[place]);
+            to.filter(|to| *to != NOWHERE)
+                .map(|to| to as usize)
+                .collect()
+        } else {
+            let paths = self.places().map(|place| &self.files[place]);
+            paths.filter_map(|p| files.index_of(p)).collect()
+        };
+        kept.extend(self.others.iter().filter_map(|p| files.index_of(p)));
         let old = std::mem::replace(&mut self.files, files.clone());
         self.clear();
         if !kept.is_empty() {
@@ -2667,7 +2727,29 @@ pub struct VisibleFiles {
     /// Display position of each place in `files`, or `HIDDEN`.
     place: Vec<u32>,
 }
-const HIDDEN: u32 = u32::MAX;
+const HIDDEN: u32 = NOWHERE;
+/// The images of a list by their number in another order (the background's
+/// work): no path is copied.
+#[derive(Default)]
+pub struct ListInOrder {
+    files: Files,
+    order: Vec<u32>,
+}
+impl ListInOrder {
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+    pub fn path_at(&self, at: usize) -> Option<PathBuf> {
+        (self.order.get(at)).map(|place| self.files[*place as usize].clone())
+    }
+}
+impl From<Vec<PathBuf>> for ListInOrder {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        let order = (0..paths.len() as u32).collect();
+        let files = paths.into();
+        Self { files, order }
+    }
+}
 impl From<Vec<PathBuf>> for VisibleFiles {
     fn from(paths: Vec<PathBuf>) -> Self {
         let files: Files = paths.into();
@@ -2743,6 +2825,22 @@ impl VisibleFiles {
             .skip(start)
             .take(count)
             .map(|i| self.files[*i as usize].clone())
+            .collect()
+    }
+    /// The shown images from position `start` on, then those before it.
+    pub fn listed_from(&self, start: usize) -> ListInOrder {
+        let mut order = self.order.clone();
+        order.rotate_left(start.min(self.len()));
+        let files = self.files.clone();
+        ListInOrder { files, order }
+    }
+    /// For every position of this view the one of its image in `other`, or
+    /// `NOWHERE`.
+    pub fn positions_in(&self, other: &VisibleFiles) -> Vec<u32> {
+        let to = self.files.places_in(&other.files);
+        let to = self.order.iter().map(|place| to[*place as usize]);
+        // (`HIDDEN` is `NOWHERE`.)
+        to.map(|to| other.place.get(to as usize).copied().unwrap_or(NOWHERE))
             .collect()
     }
     /// All shown paths in order (a copy for a selection or a move).
@@ -3595,6 +3693,73 @@ mod tests {
         assert_eq!(shown_path(Path::new("/home/a/kept")), "/home/a/kept");
     }
     use super::*;
+    #[test]
+    fn lists_compared_in_one_pass_give_what_looking_up_each_path_does() {
+        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(161);
+        for round in 0..200 {
+            let mut some = |of: usize| -> Vec<PathBuf> {
+                let mut list: Vec<PathBuf> = (0..of)
+                    .filter(|_| rng.gen_ratio(3, 4))
+                    .map(|n| format!("a{}/{n}.png", n % 3).into())
+                    .collect();
+                list.shuffle(&mut rng);
+                list
+            };
+            let (a, b): (Files, Files) = (some(60).into(), some(70).into());
+            let place = |p: &PathBuf| b.index_of(p).map_or(NOWHERE, |p| p as u32);
+            let expected: Vec<u32> = a.iter().map(place).collect();
+            assert_eq!(a.places_in(&b), expected);
+            assert_eq!(b.has_all_of(&a), a.iter().all(|p| b.contains(p)));
+            let mut kept = a.clone();
+            kept.retain_in(&b);
+            let both: Vec<PathBuf> = a.iter().filter(|p| b.contains(p)).cloned().collect();
+            assert_eq!(kept.to_vec(), both);
+            assert!(both.iter().all(|p| kept.contains(p)));
+
+            // Few chosen and many, some of them outside the list.
+            let few = [1, 2, 20, 60][round % 4];
+            let chosen: Vec<PathBuf> = some(80).into_iter().take(few).collect();
+            let mut selection = Selection::default();
+            selection.rekey(&a);
+            selection.extend(chosen.iter().cloned());
+            let mut moved = selection.clone();
+            moved.rekey(&b);
+            let left = chosen.iter().filter(|p| b.contains(p)).cloned();
+            assert_eq!(moved, left.collect::<HashSet<_>>());
+
+            // Gone from the list and from the selection.
+            let gone: HashSet<&PathBuf> = chosen.iter().collect();
+            let mut rest = a.clone();
+            rest.remove_all(&gone);
+            let stay = a.iter().filter(|p| !chosen.contains(p)).cloned();
+            assert_eq!(rest.to_vec(), stay.collect::<Vec<_>>());
+            let half: HashSet<&PathBuf> = chosen.iter().step_by(2).collect();
+            selection.remove_all(&half);
+            let stay = chosen.iter().skip(1).step_by(2).cloned();
+            assert_eq!(selection, stay.collect::<HashSet<_>>());
+
+            // The views over them.
+            let mut view = |files: &Files| {
+                let mut view = VisibleFiles::over(files.clone());
+                for place in 0..files.len() {
+                    if rng.gen_ratio(2, 3) {
+                        view.push(place);
+                    }
+                }
+                view
+            };
+            let (old, new) = (view(&a), view(&b));
+            let position = |p: &PathBuf| new.position_of_path(p).map_or(NOWHERE, |p| p as u32);
+            let expected: Vec<u32> = old.iter().map(position).collect();
+            assert_eq!(old.positions_in(&new), expected);
+            let start = old.len() / 3;
+            let list = old.listed_from(start);
+            let listed: Vec<PathBuf> = (0..list.len()).filter_map(|n| list.path_at(n)).collect();
+            assert_eq!(listed[..old.len() - start], old.page(start, usize::MAX));
+            assert_eq!(listed[old.len() - start..], old.page(0, start));
+        }
+    }
     #[test]
     fn a_selection_is_a_bit_per_image_and_follows_a_new_list_by_path() {
         let paths: Vec<PathBuf> = (0..100_000)

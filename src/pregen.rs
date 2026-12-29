@@ -2,9 +2,9 @@
 //! next path only while the viewer is otherwise idle, skip entries already in
 //! the disk cache and stop when the cache budget is nearly used, so a pass
 //! never evicts its own earlier results.
-use crate::model::Settings;
+use crate::model::{ListInOrder, Settings};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex, OnceLock,
@@ -74,7 +74,7 @@ pub struct Progress {
 
 #[derive(Default)]
 struct State {
-    paths: Vec<PathBuf>,
+    images: ListInOrder,
     next: usize,
     progress: Progress,
     list: u64,
@@ -206,7 +206,7 @@ impl Pregen {
         pregen
     }
     fn pending(s: &State) -> bool {
-        s.enabled && !s.progress.full && s.next < s.paths.len()
+        s.enabled && !s.progress.full && s.next < s.images.len()
     }
     fn run(&self, idle: &dyn Fn() -> bool, work: &dyn Fn(&Path, &Settings) -> Step) {
         loop {
@@ -234,7 +234,9 @@ impl Pregen {
                 if !Self::pending(&s) {
                     continue;
                 }
-                let path = s.paths[s.next].clone();
+                let Some(path) = s.images.path_at(s.next) else {
+                    continue;
+                };
                 s.next += 1;
                 (path, s.settings.clone(), s.list)
             };
@@ -277,20 +279,22 @@ impl Pregen {
             }
         }
     }
-    /// Replace the list (already ordered from the current page onward).
-    pub fn set(&self, paths: Vec<PathBuf>, settings: &Settings, enabled: bool) {
+    /// Replace the list (already ordered from the current page onward); the
+    /// one there was, as a long one takes time to drop.
+    pub fn set(&self, images: ListInOrder, settings: &Settings, enabled: bool) -> ListInOrder {
         let mut s = self.state.lock().unwrap();
         s.list += 1;
         s.progress = Progress {
-            total: paths.len(),
+            total: images.len(),
             ..Default::default()
         };
-        s.paths = paths;
+        let old = std::mem::replace(&mut s.images, images);
         s.next = 0;
         s.settings = settings.clone();
         s.enabled = enabled;
         s.started = Some(Instant::now());
         self.wake.notify_all();
+        old
     }
     pub fn progress(&self) -> Option<Progress> {
         let s = self.state.lock().unwrap();
@@ -307,6 +311,7 @@ mod tests {
     use super::*;
     use std::{
         collections::HashSet,
+        path::PathBuf,
         sync::atomic::{AtomicBool, Ordering},
         time::Instant,
     };
@@ -342,7 +347,7 @@ mod tests {
             },
         );
         let paths: Vec<PathBuf> = (0..6).map(|n| PathBuf::from(n.to_string())).collect();
-        pregen.set(paths.clone(), &Settings::default(), true);
+        pregen.set(paths.clone().into(), &Settings::default(), true);
         std::thread::sleep(Duration::from_millis(150));
         assert!(seen.lock().unwrap().is_empty(), "must wait for idle");
         idle.store(true, Ordering::Relaxed);
@@ -379,7 +384,7 @@ mod tests {
             },
         );
         let list = ["made", "had", "small", "full", "bad", "other"].map(PathBuf::from);
-        pregen.set(list.to_vec(), &Settings::default(), true);
+        pregen.set(list.to_vec().into(), &Settings::default(), true);
         let p = wait(&pregen, |p| p.done == 6);
         assert_eq!(
             (
@@ -408,13 +413,13 @@ mod tests {
             },
         );
         let list = ["a", "b", "stop", "c", "d"].map(PathBuf::from).to_vec();
-        pregen.set(list, &Settings::default(), true);
+        pregen.set(list.into(), &Settings::default(), true);
         let p = wait(&pregen, |p| p.full);
         assert_eq!((p.done, p.total), (2, 5));
-        pregen.set(vec![PathBuf::from("x")], &Settings::default(), true);
+        pregen.set(vec![PathBuf::from("x")].into(), &Settings::default(), true);
         let p = wait(&pregen, |p| p.done == 1);
         assert_eq!((p.total, p.full), (1, false));
-        pregen.set(vec![PathBuf::from("y")], &Settings::default(), false);
+        pregen.set(vec![PathBuf::from("y")].into(), &Settings::default(), false);
         assert_eq!(pregen.progress(), None);
         pregen.stop();
     }

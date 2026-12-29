@@ -1,7 +1,7 @@
 //! Random / Shuffle page order for the grid. Pages are remembered so Previous
 //! goes back through what was seen; the next page is prepared one step ahead so
 //! its thumbnails can be preloaded.
-use crate::model::{Order, VisibleFiles};
+use crate::model::{Order, VisibleFiles, NOWHERE};
 use rand::seq::SliceRandom;
 use std::path::PathBuf;
 
@@ -60,17 +60,18 @@ impl Pages {
         }
         if order == Order::Shuffle {
             // Places in the list as it is now.
-            self.left = std::mem::take(&mut self.left)
-                .into_iter()
-                .filter_map(|p| new.position_of_path(&old.path_at(p as usize)?))
-                .map(|p| p as u32)
-                .collect();
+            let now = old.positions_in(new);
+            let mut known = vec![false; new.len()];
+            for p in now.iter().filter(|p| **p != NOWHERE) {
+                known[*p as usize] = true;
+            }
+            self.left.retain_mut(|p| {
+                *p = now.get(*p as usize).copied().unwrap_or(NOWHERE);
+                *p != NOWHERE
+            });
             let before = self.left.len();
-            self.left.extend((0..new.len()).filter_map(|p| {
-                old.position_of_path(&new.path_at(p)?)
-                    .is_none()
-                    .then_some(p as u32)
-            }));
+            let come = (0..new.len() as u32).filter(|p| !known[*p as usize]);
+            self.left.extend(come);
             if self.left.len() > before {
                 self.left.shuffle(&mut rand::thread_rng());
             }

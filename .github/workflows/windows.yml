@@ -78,8 +78,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --bin noirview -- names_in_other_languages long_path --nocapture
       - name: Stars and keywords as Windows itself shows them
-        shell: pwsh
-        continue-on-error: true
         run: cargo test --locked --bin noirview windows_shows -- --ignored --nocapture
       - name: Sorting a large folder by date
         run: cargo test --locked --bin noirview bench_sort -- --ignored --nocapture

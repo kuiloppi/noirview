@@ -917,6 +917,24 @@ fn restore_from_bins(
     }
     (done, rest)
 }
+/// What the Recycle Bin has of `folder`.
+#[cfg(all(windows, test))]
+pub fn binned_from(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    let mut found = vec![];
+    for bin in recycle_bin_folders(&[folder.to_path_buf()]) {
+        for e in fs::read_dir(&bin).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let record = fs::read(e.path()).ok().and_then(|b| recycle_info(&b));
+            if let (Some(rest), Some((from, _))) = (name.strip_prefix("$I"), record) {
+                let data = bin.join(format!("$R{rest}"));
+                if crate::model::plain_path(&from).starts_with(folder) && data.exists() {
+                    found.push(data);
+                }
+            }
+        }
+    }
+    found.into_iter()
+}
 /// The Recycle Bin folders (one per user) on the drives of `paths`.
 #[cfg(windows)]
 fn recycle_bin_folders(paths: &[PathBuf]) -> Vec<PathBuf> {
