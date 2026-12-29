@@ -316,6 +316,15 @@ impl Library {
             meta.elite |= aside.elite;
         }
     }
+    /// Keywords were written in the file at `path`, which was `was` just
+    /// before: whether another program had put its own image there since the
+    /// marks were made (they are not that image's, and stay with their own).
+    pub fn another_file(&self, path: &Path, was: Option<&String>) -> bool {
+        let known = self.photos.get(path).and_then(|m| m.identity.as_ref());
+        known.zip(was).is_some_and(|(known, was)| {
+            known != was && !(self.tracked_marks.get(known)).is_some_and(|m| m.by_path)
+        })
+    }
     /// NoirView wrote the file at `path` again: the marks are the new file's,
     /// `now` as its writer saw it. (None: whatever is there when the library
     /// is saved.)

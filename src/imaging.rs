@@ -21,11 +21,22 @@ use std::{
 const FAILURE_RECHECK: Duration = Duration::from_secs(2);
 use crate::failures::STILL_WRITTEN;
 /// An image that could not be read, and its file as it was then.
-struct Failed {
+#[derive(Debug)]
+pub struct Failed {
     error: String,
     stamp: Option<Stamp>,
     young: bool,
+    /// Told of in the list of unreadable images.
+    reported: bool,
 }
+#[cfg(test)]
+impl From<&str> for Failed {
+    fn from(error: &str) -> Self {
+        Self::new(std::path::Path::new(""), error.into())
+    }
+}
+/// Images whose file is not as it was when they failed (that `Stamp`).
+type Changed = Vec<(Key, Option<Stamp>)>;
 /// A file's length and time: whether it is the same as before.
 pub type Stamp = (u64, Option<std::time::SystemTime>);
 pub fn file_stamp(path: &std::path::Path) -> Option<Stamp> {
@@ -34,6 +45,7 @@ pub fn file_stamp(path: &std::path::Path) -> Option<Stamp> {
         .map(|m| (m.len(), m.modified().ok()))
 }
 impl Failed {
+    /// Asks the drive about the file (not for the window's thread).
     fn new(path: &std::path::Path, error: String) -> Self {
         let stamp = file_stamp(path);
         let young = stamp
@@ -43,12 +55,14 @@ impl Failed {
         // Away for a moment (a move undone): it is there again, as it was.
         let back = stamp.is_some() && crate::failures::was_missing(&error);
         Self {
+            reported: crate::failures::reported(path, &error),
             error,
             stamp,
             young: young || back,
         }
     }
     /// The file changed since, or was still new when it failed.
+    #[cfg(test)]
     fn worth_retrying(&self, path: &std::path::Path) -> bool {
         self.young || file_stamp(path) != self.stamp
     }
@@ -171,6 +185,8 @@ pub struct Images {
     failures: HashMap<Key, Failed>,
     /// When the failed files were last looked at again (`recheck_failures`).
     failures_checked: Instant,
+    /// Those that have changed, once the drive has answered.
+    failures_changed: Option<std::sync::mpsc::Receiver<Changed>>,
     /// The image memory budget (MiB) they failed with: with a larger one
     /// they are tried again.
     failures_budget: usize,
@@ -573,7 +589,9 @@ impl Images {
                         );
                     }
                     drop(job);
-                    queue.complete(request, prepared, background);
+                    let path = &request.key.path;
+                    let prepared = prepared.map_err(|error| Failed::new(path, error));
+                    queue.complete(request.clone(), prepared, background);
                     ctx.request_repaint();
                     // The image is already on its way to the screen.
                     if let Some((work, image, source)) = after {
@@ -600,6 +618,7 @@ impl Images {
             textures: HashMap::new(),
             failures: HashMap::new(),
             failures_checked: Instant::now(),
+            failures_changed: None,
             failures_budget: 0,
             revision: 0,
             tick: 0,
@@ -622,24 +641,53 @@ impl Images {
     /// A failed image is read again when its file changed since, or when it
     /// was still being written as it failed (a generator saving it, a copy):
     /// it is asked for again the next time it is shown or prefetched.
-    fn recheck_failures(&mut self) {
-        self.failures
-            .retain(|key, failed| !failed.worth_retrying(&key.path));
+    fn recheck_failures(&mut self, ctx: &egui::Context) {
+        self.failures.retain(|_, failed| !failed.young);
+        if self.failures.is_empty() || self.failures_changed.is_some() {
+            return;
+        }
+        let mut asked: Vec<_> = (self.failures.iter())
+            .map(|(key, failed)| (key.clone(), failed.stamp))
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.failures_changed = Some(rx);
+        let ctx = ctx.clone();
+        // (A drive asleep or away answers late.)
+        std::thread::spawn(move || {
+            asked.retain(|(key, stamp)| file_stamp(&key.path) != *stamp);
+            let any = !asked.is_empty();
+            if tx.send(asked).is_ok() && any {
+                ctx.request_repaint();
+            }
+        });
+    }
+    fn take_changed_failures(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let changed = match self.failures_changed.as_ref().map(|rx| rx.try_recv()) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(changed) => changed.unwrap_or_default(),
+        };
+        self.failures_changed = None;
+        for (key, stamp) in changed {
+            if self.failures.get(&key).is_some_and(|f| f.stamp == stamp) {
+                self.failures.remove(&key);
+            }
+        }
     }
     /// Files that changed: what was read of them goes. Not when the change is
     /// NoirView's own (`rewrites`: a mark or keywords written in the file,
-    /// what it was and became): the picture is the same, and one on screen
-    /// would be blurred until it was read again. Returns the others.
+    /// what it was and became; each path with what it is now): the picture is
+    /// the same, and one on screen would be blurred until it was read again.
+    /// Returns the others.
     pub fn files_changed(
         &mut self,
-        mut paths: Vec<PathBuf>,
+        mut paths: Vec<(PathBuf, Option<Stamp>)>,
         rewrites: &HashMap<PathBuf, Vec<(Stamp, Stamp)>>,
     ) -> Vec<PathBuf> {
-        paths.retain(|path| {
+        paths.retain(|(path, now)| {
             let Some(rewrites) = rewrites.get(path) else {
                 return true;
             };
-            let now = file_stamp(path);
             let mut read = (self.textures.iter())
                 .filter(|(key, _)| key.path == *path)
                 .map(|(_, texture)| {
@@ -653,8 +701,9 @@ impl Images {
                     })
                 })
                 .peekable();
-            now.is_none() || read.peek().is_none() || read.any(|stamp| stamp != now)
+            now.is_none() || read.peek().is_none() || read.any(|stamp| stamp != *now)
         });
+        let paths: Vec<_> = paths.into_iter().map(|(path, _)| path).collect();
         self.invalidate_paths(&paths);
         paths
     }
@@ -862,8 +911,9 @@ impl Images {
         self.failures_budget = s.cache_mb;
         if self.failures_checked.elapsed() >= FAILURE_RECHECK {
             self.failures_checked = Instant::now();
-            self.recheck_failures();
+            self.recheck_failures(ctx);
         }
+        self.take_changed_failures();
         let start = Instant::now();
         let mut uploaded = 0usize;
         const UPLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -936,11 +986,12 @@ impl Images {
                             } else {
                                 crate::failures::What::Image
                             };
-                            // A file still being written is not reported
-                            // (`failures::record`): it is read again.
-                            crate::failures::record(what, &key.path, &error);
-                            self.failures
-                                .insert(key.clone(), Failed::new(&key.path, error));
+                            // A file still being written is not reported:
+                            // it is read again.
+                            if error.reported {
+                                crate::failures::note(what, &key.path, &error.error);
+                            }
+                            self.failures.insert(key.clone(), error);
                         }
                     }
                 }
@@ -1769,7 +1820,11 @@ mod tests {
             images.key(gone.clone(), false),
             Failed::new(&gone, "x".into()),
         );
-        images.recheck_failures();
+        images.recheck_failures(&egui::Context::default());
+        while images.failures_changed.is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+            images.take_changed_failures();
+        }
         assert_eq!(images.failure(&images.key(path, false)), None);
         assert!(images.failure(&images.key(gone, false)).is_some());
     }
@@ -2756,6 +2811,7 @@ mod tests {
             textures: HashMap::new(),
             failures: HashMap::new(),
             failures_checked: Instant::now(),
+            failures_changed: None,
             failures_budget: 0,
             revision: 0,
             tick: 0,

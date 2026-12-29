@@ -1225,6 +1225,14 @@ pub struct Handle {
 }
 impl Handle {
     pub fn start(setup: Setup, source: Box<dyn ChangeSource>) -> Result<Self> {
+        Self::start_with(setup, move |_| (source, vec![]))
+    }
+    /// `source` (and its warnings) is made on the engine's thread: watching a
+    /// folder asks its drive, which may be asleep or away.
+    pub fn start_with(
+        setup: Setup,
+        source: impl FnOnce(&Setup) -> (Box<dyn ChangeSource>, Vec<String>) + Send + 'static,
+    ) -> Result<Self> {
         let status = Arc::new(Mutex::new(Status::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let check_now = Arc::new(AtomicBool::new(false));
@@ -1237,9 +1245,9 @@ impl Handle {
             .proxies
             .is_some()
             .then(|| setup.settings.first_view_scope_key());
-        let engine = Engine::new(
+        let mut engine = Engine::new(
             setup,
-            source,
+            Box::new(source::DirectorySource::new(&[])),
             status.clone(),
             stop.clone(),
             check_now.clone(),
@@ -1251,6 +1259,11 @@ impl Handle {
                     crate::sysinfo::enter_background_mode();
                 }
                 crate::disk::set_background_reader();
+                let (source, warnings) = source(&engine.setup);
+                engine.source = source;
+                let mut status = engine.status.lock().unwrap_or_else(|e| e.into_inner());
+                status.warnings.extend(warnings);
+                drop(status);
                 engine.run()
             })?;
         Ok(Self {

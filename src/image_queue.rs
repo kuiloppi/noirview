@@ -26,6 +26,7 @@ pub struct Request {
     /// the image the view stops on); a decode past its read still finishes.
     pub unwanted: AtomicBool,
 }
+use crate::imaging::Failed;
 pub struct Prepared {
     /// When a worker began this image (page preparation time).
     pub started: std::time::Instant,
@@ -37,7 +38,7 @@ pub struct Prepared {
 }
 pub struct Loaded {
     pub request: Arc<Request>,
-    pub prepared: Result<Prepared, String>,
+    pub prepared: Result<Prepared, Failed>,
 }
 impl Loaded {
     pub fn bytes(&self) -> usize {
@@ -428,7 +429,7 @@ impl WorkQueue {
     pub fn complete(
         &self,
         request: Arc<Request>,
-        prepared: Result<Prepared, String>,
+        prepared: Result<Prepared, Failed>,
         background: bool,
     ) {
         let mut s = self.state.lock().unwrap();
@@ -670,7 +671,7 @@ mod tests {
             assert!(!queue.busy());
         }
     }
-    fn prepared(bytes: usize) -> Result<Prepared, String> {
+    fn prepared(bytes: usize) -> Result<Prepared, Failed> {
         Ok(Prepared {
             started: std::time::Instant::now(),
             color: egui::ColorImage::new([bytes / 4, 1], egui::Color32::WHITE),

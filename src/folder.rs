@@ -55,6 +55,12 @@ pub struct Progress {
     pub unopened: usize,
     pub elapsed: Duration,
 }
+impl Progress {
+    /// Told at the end of a pass: "Stop indexing" left images unread.
+    pub fn stopped(&self) -> bool {
+        self.done < self.total
+    }
+}
 #[derive(Debug)]
 pub struct FileSnapshot {
     /// The folder's images, each path once, indexed on this worker.
@@ -1338,6 +1344,8 @@ fn index_one<F: Into<metadata::Found>>(
         resend,
         shared,
     } = check;
+    #[cfg(test)]
+    std::thread::sleep(crate::identity::CAPTURE_TIME.get());
     let (revision, generation) = revisions.snapshot(path);
     let key = keyword_index::key(path);
     // Unchanged: its known keywords again when asked (else nothing).
@@ -2308,7 +2316,7 @@ mod tests {
         loop {
             match next_update(&loader, Duration::from_secs(8)) {
                 Update::Progress(_) => told += 1,
-                Update::Complete(p) => break assert_eq!(p.read, 30),
+                Update::Complete(p) => break assert!(p.read == 30 && !p.stopped()),
                 _ => {}
             }
         }
@@ -2336,10 +2344,11 @@ mod tests {
         ack.recv_timeout(Duration::from_secs(8)).unwrap();
         loader.stop_reading();
         release.send(()).unwrap();
-        while !matches!(
-            next_update(&loader, Duration::from_secs(8)),
-            Update::Complete(_)
-        ) {}
+        loop {
+            if let Update::Complete(p) = next_update(&loader, Duration::from_secs(8)) {
+                break assert!(p.stopped() && p.total == 20, "{p:?}");
+            }
+        }
         let next = || loop {
             if let Update::Files(list) = next_update(&loader, Duration::from_secs(8)) {
                 return list.files;

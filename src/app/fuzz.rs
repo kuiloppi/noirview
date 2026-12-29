@@ -277,7 +277,15 @@ impl World {
         crate::model::view_build::TEST_FILTER_STEP.set(if slow { 4 } else { 256 });
         crate::model::view_build::TEST_FRAME_STEPS.set(slow.then_some(5));
         let photos = dir.path().join("photos");
-        let v = Viewer::bootstrap(ctx.clone(), "test GPU".into(), Some(photos), startup);
+        let mut v = Viewer::bootstrap(ctx.clone(), "test GPU".into(), Some(photos), startup);
+        // One seed of five: the images are read slowly, as over a network.
+        if seed.is_multiple_of(5) {
+            let ctx = ctx.clone();
+            v.folders = crate::folder::FolderLoader::new(move || {
+                crate::identity::CAPTURE_TIME.set(Duration::from_millis(25));
+                ctx.request_repaint();
+            });
+        }
         // The system's file dialogs stay shut.
         v.picking.store(true, Ordering::SeqCst);
         let mut w = Self {
@@ -726,7 +734,20 @@ impl World {
         let shown = (self.v.slideshow, self.v.current.clone());
         eframe::App::raw_input_hook(&mut self.v, &self.ctx, &mut raw);
         let (v, frame) = (&mut self.v, &mut self.frame);
+        let (began, at) = (Instant::now(), SystemTime::now());
         let out = self.ctx.run(raw, |ctx| eframe::App::update(v, ctx, frame));
+        // With a drive made slow from outside: the window must not wait for it.
+        static LONGEST: std::sync::LazyLock<Option<u128>> =
+            std::sync::LazyLock::new(|| std::env::var("NOIRVIEW_FUZZ_FRAME").ok()?.parse().ok());
+        let took = began.elapsed().as_millis();
+        if LONGEST.is_some_and(|longest| took > longest) {
+            let at = at.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+            let step = self.log.back();
+            println!(
+                "frame of {took} ms at {:.3} after {step:?}",
+                at.as_secs_f64()
+            );
+        }
         if shown.0 && self.v.slideshow && shown.1 != self.v.current {
             *self.said.entry("(slide changed)".into()).or_default() += 1;
         }
@@ -1518,17 +1539,20 @@ impl World {
                 && v.pending_open.is_none()
                 && v.index_progress.is_none()
                 // (A folder whose path was damaged is not there.)
-                && (v.last_index.is_some() || v.folder.as_ref().is_some_and(|f| !f.exists()))
+                && (v.last_index.is_some_and(|p| !p.stopped())
+                    || v.folder.as_ref().is_some_and(|f| !f.exists()))
                 && !v.view_pending
                 // (Not looked at while the library cannot be saved.)
                 && !(v.identity_pending && v.persist_allowed)
                 && !v.loading
                 && !v.busy;
             quiet = if still { quiet + 1 } else { 0 };
-            if quiet == 0 && v.last_index.is_none() && v.index_progress.is_none() && !v.loading {
+            let unread = v.last_index.is_none_or(|p| p.stopped());
+            if quiet == 0 && unread && v.index_progress.is_none() && !v.loading {
                 // "Stop indexing" was clicked.
                 stopped += 1;
                 if stopped == 100 {
+                    *self.said.entry("(reading was stopped)".into()).or_default() += 1;
                     self.v.relist();
                 }
             }
@@ -1841,6 +1865,9 @@ fn use_at_random(settings: bool, damage: bool) {
     while Instant::now() < end {
         let seed = first.wrapping_add(round);
         round += 1;
+        // Files are told of at once, or (every second seed) in a later frame.
+        let quick = Duration::from_millis(if seed % 2 == 0 { 30 } else { 0 });
+        crate::later::QUICK.set(quick);
         let mut w = World::new(seed, settings);
         w.damage = damage;
         let mut steps = 0;

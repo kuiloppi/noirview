@@ -2256,13 +2256,23 @@ public static class Store {
             (0, "", "0|"),
         ] {
             ask(&format!("Give '{}' {percent} @({given})", path.display()));
-            same("Windows shows its own", shown(&path), expected);
+            // (With the stars taken off, it writes none and shows none.)
+            let shows = expected.trim_start_matches('0');
+            same("Windows shows its own", shown(&path), shows);
             same(
                 "Windows' changes read here",
                 read(&read_all(&path).unwrap()),
                 expected,
             );
             places(&path);
+            // The stars are now in all the places where Explorer keeps them.
+            if percent == 99 {
+                write_mark(&path, Some(crate::ratings::Mark::Favorite)).unwrap();
+                same("marked after Explorer", shown(&path), "4|sky");
+                write_mark(&path, None).unwrap();
+                same("unmarked after Explorer", shown(&path), "0|sky");
+                places(&path);
+            }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
     }

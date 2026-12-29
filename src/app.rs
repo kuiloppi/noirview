@@ -4,6 +4,7 @@ use crate::{
     folder::{self, FolderLoader, Progress, Update},
     imaging::Images,
     input::{Dwell, WheelNavigation},
+    later::Later,
     magnifier::{self, Magnifier},
     metadata::{self, Wrote},
     model::*,
@@ -715,14 +716,22 @@ impl TagControl {
         let marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
         marks.held.contains(path)
     }
-    /// False: the image is held, or gone from its place.
-    fn begin_mark(&self, path: &Path) -> bool {
-        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
-        if marks.held.contains(path) || !path.is_file() {
-            return false;
+    /// False: the image is held, or gone from its place (`there`).
+    fn begin_mark(&self, path: &Path, there: impl Fn(&Path) -> bool) -> bool {
+        {
+            let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+            if marks.held.contains(path) {
+                return false;
+            }
+            marks.writing = Some(path.to_path_buf());
         }
-        marks.writing = Some(path.to_path_buf());
-        true
+        // Asked without the lock, which the window takes too: a drive that is
+        // asleep answers after seconds.
+        let there = there(path);
+        if !there {
+            self.end_mark();
+        }
+        there
     }
     fn end_mark(&self) {
         let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
@@ -751,6 +760,9 @@ struct Written {
     wrote: Wrote,
     /// The image file written, as `identity::capture` knows it.
     file: Option<String>,
+    /// And what was there before keywords were written (a mark is of
+    /// whatever has the name).
+    was: Option<String>,
 }
 impl Written {
     fn new(found: impl Into<metadata::Found>, wrote: Wrote) -> Self {
@@ -758,6 +770,7 @@ impl Written {
             found: found.into(),
             wrote,
             file: None,
+            was: None,
         }
     }
 }
@@ -806,6 +819,10 @@ enum Panel {
     Filter,
 }
 enum Event {
+    /// The marked images' move goes on: no name is taken.
+    MoveBegun,
+    /// Images that NoirView wrote a moment ago, each with what its file is now.
+    Rewritten(Vec<(PathBuf, Option<crate::imaging::Stamp>)>),
     /// Copy image: the decoded pixels, ready for the clipboard.
     CopyImage(Result<Option<egui::ColorImage>, String>),
     Open(PathBuf),
@@ -1124,7 +1141,7 @@ fn move_noted(
 /// (made again when the destination or the naming changes).
 #[derive(Clone)]
 struct MovePlan {
-    sources: Vec<PathBuf>,
+    sources: Arc<Vec<PathBuf>>,
     keep_names: bool,
     /// Chosen images (Move selected) rather than the whole folder.
     selected: bool,
@@ -1136,7 +1153,10 @@ struct MovePlan {
     /// with it.
     one: bool,
     marked: bool,
-    items: Result<Vec<MoveItem>, String>,
+    items: Result<Arc<Vec<MoveItem>>, String>,
+    /// The names already at the destination are being read (on a thread: its
+    /// drive may be asleep).
+    reading: Option<crossbeam_channel::Receiver<Result<Vec<MoveItem>, String>>>,
 }
 impl MovePlan {
     fn new(
@@ -1145,29 +1165,49 @@ impl MovePlan {
         selected: bool,
         dest: &Path,
         (digits, fill_gaps): (usize, bool),
+        ctx: &egui::Context,
     ) -> Self {
         let mut plan = Self {
-            sources,
+            sources: Arc::new(sources),
             keep_names,
             selected,
             digits,
             fill_gaps,
             one: false,
             marked: false,
-            items: Ok(vec![]),
+            items: Ok(Default::default()),
+            reading: None,
         };
-        plan.replan(dest);
+        plan.replan(dest, ctx);
         plan
     }
-    fn replan(&mut self, dest: &Path) {
-        self.items = operations::plan_names(
-            &self.sources,
-            dest,
-            self.keep_names,
-            self.digits,
-            self.fill_gaps,
-        )
-        .map_err(|e| format!("{e:#}"));
+    fn replan(&mut self, dest: &Path, ctx: &egui::Context) {
+        self.items = Ok(Default::default());
+        let (sources, dest) = (self.sources.clone(), dest.to_path_buf());
+        let (keep_names, digits, fill_gaps) = (self.keep_names, self.digits, self.fill_gaps);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let items = operations::plan_names(&sources, &dest, keep_names, digits, fill_gaps);
+            let _ = tx.send(items.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+        self.reading = Some(rx);
+        self.read(crate::later::quick());
+    }
+    /// True: the plan is ready now, and was not before.
+    fn read(&mut self, wait: Duration) -> bool {
+        use crossbeam_channel::RecvTimeoutError;
+        let Some(reading) = &self.reading else {
+            return false;
+        };
+        self.items = match reading.recv_timeout(wait) {
+            Ok(items) => items.map(Arc::new),
+            Err(RecvTimeoutError::Timeout) => return false,
+            Err(RecvTimeoutError::Disconnected) => Err("The names could not be planned".into()),
+        };
+        self.reading = None;
+        true
     }
 }
 /// Where a hover-activated control is; each area has its own setting.
@@ -3366,7 +3406,46 @@ fn tag_picker_ui(
     }
     actions
 }
-/// What is told of the open folder as it goes away (not said once it is back).
+/// What was found at a path to be opened.
+#[derive(Clone, Default)]
+struct Opening {
+    /// The whole path as it was given.
+    given: PathBuf,
+    /// As Windows writes it: the same image has one path, however the folder
+    /// was typed (letter case, a short 8.3 name).
+    path: PathBuf,
+    /// An image, not a folder.
+    file: bool,
+    /// The image to show, if it is there.
+    image: Option<PathBuf>,
+}
+impl Opening {
+    fn of(path: &Path, image: Option<PathBuf>, folder: bool) -> Self {
+        let there = |image: &PathBuf| image.is_file();
+        if !folder {
+            // The watched folders: their images' paths are right.
+            return Self {
+                image: image.filter(there),
+                ..Default::default()
+            };
+        }
+        let given = std::env::current_dir().map_or(path.to_path_buf(), |root| root.join(path));
+        let path = crate::model::real_path(&given);
+        Self {
+            file: path.is_file(),
+            image: image.map(|i| crate::model::real_path(&i)).filter(there),
+            given,
+            path,
+        }
+    }
+}
+/// How a path came from outside NoirView: at its start (an image opened in
+/// Explorer), or dropped on the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    AtStart,
+    Dropped,
+}
 /// What a start opens: the library's record of the place last open.
 #[derive(Clone, Debug, PartialEq)]
 struct NextStart {
@@ -3450,6 +3529,10 @@ pub struct Viewer {
     /// Folder or image to open, a full rebuild, and an image to show in a
     /// folder (it may be in a subfolder).
     pending_open: Option<(PathBuf, bool, Option<PathBuf>)>,
+    /// What is at its path (a disk that sleeps takes seconds to tell).
+    opening: Option<Later<Opening>>,
+    /// It was given to NoirView from outside.
+    opening_given: Option<Given>,
     /// The open request is the watched folders as one list (these roots,
     /// each with its subfolders or not).
     pending_library: Option<Vec<(PathBuf, bool)>>,
@@ -3607,7 +3690,9 @@ pub struct Viewer {
     /// The optional USN service, as last checked (Settings → Folders & tags).
     usn: UsnView,
     /// Generation parameters of the image whose menu was last opened.
-    generation: Option<(PathBuf, Option<crate::comfy::Generation>)>,
+    generation: Option<Later<Option<crate::comfy::Generation>>>,
+    /// The size and date of the image in the information window.
+    info_file: Option<Later<Option<crate::imaging::Stamp>>>,
     tag_locked: bool,
     selected_tags: BTreeSet<String>,
     tag_picker: crate::tags::TagPicker,
@@ -3968,6 +4053,8 @@ impl Viewer {
             startup: Some(startup),
             retire,
             pending_open: None,
+            opening: None,
+            opening_given: None,
             pending_library: None,
             library: None,
             view_build: None,
@@ -4060,6 +4147,7 @@ impl Viewer {
             display_written: None,
             usn: UsnView::default(),
             generation: None,
+            info_file: None,
             tag_locked: false,
             selected_tags: BTreeSet::new(),
             tag_picker: crate::tags::TagPicker::default(),
@@ -4303,13 +4391,7 @@ impl Viewer {
         self.resume_tag_queue();
         self.find_interrupted_moves(ctx);
         if let Some(path) = self.initial_cli.take() {
-            // An image opened from Explorer is shown itself, not a grid page
-            // of its folder.
-            if path.is_file() {
-                self.grid = false;
-            }
-            self.tell_other_kind(&path);
-            self.open(path);
+            self.open_given(path, Given::AtStart);
         } else {
             self.reopen_last();
         }
@@ -4328,9 +4410,7 @@ impl Viewer {
         // The last folder, at its last image: that image may be in a
         // subfolder, which opening the image alone would open instead.
         let last = match (&self.lib.last_folder, &self.lib.last_image) {
-            (Some(folder), Some(image))
-                if folder.is_dir() && crate::model::path_under(image, folder) =>
-            {
+            (Some(folder), Some(image)) if crate::model::path_under(image, folder) => {
                 Some((folder.clone(), image.clone()))
             }
             _ => None,
@@ -4523,27 +4603,31 @@ impl Viewer {
     fn open(&mut self, path: PathBuf) {
         self.open_request(path, false, None);
     }
-    /// An image dropped on the window is shown itself, as one opened from
-    /// Explorer; a folder opens in the view in use.
-    fn open_dropped(&mut self, path: PathBuf) {
-        let image = crate::model::supported(&path) && path.is_file();
-        // (The Move grid closes when anything opens.)
-        if self.grid && self.move_grid.is_none() && !self.busy && image {
-            self.toggle_grid();
-        }
+    /// An image dropped on the window or opened from Explorer is shown itself,
+    /// not a grid page of its folder; a folder opens in the view in use.
+    fn open_given(&mut self, path: PathBuf, given: Given) {
         if !self.busy {
-            self.tell_other_kind(&path);
+            self.open(path);
+            self.opening_given = Some(given);
         }
-        self.open(path);
     }
-    /// A file that is not an image NoirView reads opens its folder: said, so
-    /// that another image is not taken for it.
-    fn tell_other_kind(&mut self, path: &Path) {
-        if path.is_file() && !crate::model::supported(path) {
+    /// The file at `path` that was given (`open_given`) is there and opens.
+    fn show_given(&mut self, path: &Path, given: Given) {
+        if !crate::model::supported(path) {
+            // Said, so that another image is not taken for it.
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             self.notify(format!(
                 "{name} is not an image NoirView can open: its folder was opened"
             ));
+        }
+        match given {
+            Given::AtStart => self.grid = false,
+            // (The Move grid closes when anything opens.)
+            Given::Dropped => {
+                if self.grid && self.move_grid.is_none() && crate::model::supported(path) {
+                    self.toggle_grid();
+                }
+            }
         }
     }
     /// The keywords of the whole open list are read again; it stays open, at
@@ -4573,6 +4657,8 @@ impl Viewer {
         self.back_restore = None;
         self.reopen_page = None;
         self.pending_open = Some((path, force, image));
+        self.opening = None;
+        self.opening_given = None;
         self.view_pending = true;
         self.wheel.reset();
         self.tx.ctx.request_repaint();
@@ -4673,10 +4759,25 @@ impl Viewer {
         Some(format!("Watched: {}", names.join(", ")))
     }
     fn begin_open(&mut self) {
-        if self.pending_open.is_none() || !self.retire.available() {
+        let Some((path, _, image)) = &self.pending_open else {
+            return;
+        };
+        // The next start opens what is open now: it has been saved already.
+        if self.closing {
             return;
         }
-        let (path, force, image) = self.pending_open.take().unwrap();
+        let (image, folder) = (image.clone(), self.pending_library.is_none());
+        let ask = move |path: &Path| Opening::of(path, image, folder);
+        let there = Later::of(&mut self.opening, path, None, &self.tx.ctx, ask);
+        if there.is_none() || !self.retire.available() {
+            return;
+        }
+        let there = there.cloned().unwrap_or_default();
+        self.opening = None;
+        let (_, force, _) = self.pending_open.take().unwrap();
+        if let Some(given) = self.opening_given.take().filter(|_| there.file) {
+            self.show_given(&there.path, given);
+        }
         let library = self.pending_library.take();
         let back = self.back_restore.take();
         self.drop_sort();
@@ -4690,7 +4791,7 @@ impl Viewer {
         self.view_reset = false;
         self.view_fallback = None;
         if let Some(roots) = library {
-            let preferred = image.filter(|i| crate::folder::in_roots(&roots, i) && i.is_file());
+            let preferred = (there.image).filter(|i| crate::folder::in_roots(&roots, i));
             self.loading = true;
             // The Shuffle round of these watched folders goes on (once): it
             // is kept with no folder of its own.
@@ -4729,43 +4830,24 @@ impl Viewer {
                 .start_library(roots, database, force);
             return;
         }
-        let path = if path.is_relative() {
-            std::env::current_dir()
-                .map(|root| root.join(&path))
-                .unwrap_or(path)
-        } else {
-            path
-        };
-        // As Windows writes it: the same image has one path, however the
-        // folder was typed (letter case, a short 8.3 name).
-        let given = path;
-        let path = crate::model::real_path(&given);
+        let Opening { given, path, .. } = there;
         if path.as_os_str() != given.as_os_str() {
             self.respell_favorite(&given, &path);
         }
-        let image = image.map(|image| crate::model::real_path(&image));
+        let image = (there.image).filter(|image| crate::model::path_under(image, &path));
         let roots = [(path.clone(), self.lib.settings.recursive)];
-        let (path, image) = match image {
+        let (folder, preferred) = match image {
+            _ if there.file => {
+                let folder = path.parent().map(Path::to_path_buf);
+                (folder.unwrap_or(path.clone()), Some(path))
+            }
             // In a subfolder, and the folder opens without them: the
             // image is what was asked for, so its own folder opens.
-            Some(image)
-                if crate::model::path_under(&image, &path)
-                    && !crate::folder::in_roots(&roots, &image)
-                    && image.is_file() =>
-            {
-                (image, None)
+            Some(image) if !crate::folder::in_roots(&roots, &image) => {
+                let folder = image.parent().map(Path::to_path_buf);
+                (folder.unwrap_or(path), Some(image))
             }
             image => (path, image),
-        };
-        let preferred = if path.is_file() {
-            Some(path.clone())
-        } else {
-            image.filter(|image| crate::model::path_under(image, &path) && image.is_file())
-        };
-        let folder = if path.is_file() {
-            path.parent().map(Path::to_path_buf).unwrap_or(path)
-        } else {
-            path
         };
         self.loading = true;
         // The round of the folder open at the last close goes on (once).
@@ -5272,13 +5354,22 @@ impl Viewer {
                 }
                 Update::ImagesChanged(paths) => {
                     let rewrites = self.tag_control.rewrites();
-                    let paths = self.images.files_changed(paths, &rewrites.of);
+                    let (own, others): (Vec<_>, Vec<_>) =
+                        (paths.into_iter()).partition(|p| rewrites.of.contains_key(p));
                     drop(rewrites);
-                    self.animation_player.changed(Some(&paths));
-                    // Its prompt too: made again under the same name.
-                    self.generation.take_if(|(p, _)| paths.contains(p));
-                    if self.current.as_ref().is_some_and(|p| paths.contains(p)) {
-                        self.magnifier.reset();
+                    self.images.invalidate_paths(&others);
+                    self.images_changed(&others);
+                    // Written by NoirView itself a moment ago: whether they are
+                    // still as it left them is asked on a thread.
+                    if !own.is_empty() {
+                        let tx = self.tx.clone();
+                        std::thread::spawn(move || {
+                            let now = |p: PathBuf| {
+                                let stamp = crate::imaging::file_stamp(&p);
+                                (p, stamp)
+                            };
+                            let _ = tx.send(Event::Rewritten(own.into_iter().map(now).collect()));
+                        });
                     }
                 }
                 Update::Files(paths) => self.files_arrived(paths.files),
@@ -5357,6 +5448,15 @@ impl Viewer {
                 self.refresh_index_filter();
             }
             self.changed();
+        }
+    }
+    /// The files of `paths` are not as they were read.
+    fn images_changed(&mut self, paths: &[PathBuf]) {
+        self.animation_player.changed(Some(paths));
+        // Its prompt too: made again under the same name.
+        (self.generation).take_if(|g| paths.iter().any(|p| p == g.path()));
+        if self.current.as_ref().is_some_and(|p| paths.contains(p)) {
+            self.magnifier.reset();
         }
     }
     /// A new list of the folder's images from the folder worker.
@@ -5945,6 +6045,12 @@ impl Viewer {
                     Err(error) => self.notify(format!("Cannot delete the first views: {error}")),
                 },
                 Event::Open(p) => self.open(p),
+                Event::Rewritten(paths) => {
+                    let rewrites = self.tag_control.rewrites();
+                    let paths = self.images.files_changed(paths, &rewrites.of);
+                    drop(rewrites);
+                    self.images_changed(&paths);
+                }
                 Event::MoveExpected(p) => {
                     self.lib.settings.move_expected = p;
                     self.changed();
@@ -5952,7 +6058,7 @@ impl Viewer {
                 Event::Destination(p) => {
                     self.lib.settings.destination = p;
                     if let Some(Dialog::Move(plan)) = &mut self.dialog {
-                        plan.replan(&self.lib.settings.destination);
+                        plan.replan(&self.lib.settings.destination, ctx);
                     }
                     self.changed();
                 }
@@ -6111,13 +6217,20 @@ impl Viewer {
                     for (p, r) in results {
                         self.release_tag_path(&p, change);
                         match r {
-                            Ok(Written { found, wrote, file }) => {
+                            Ok(Written {
+                                found,
+                                wrote,
+                                file,
+                                was,
+                            }) => {
                                 self.lib.learn_tags(&found.tags);
                                 match wrote {
                                     Wrote::Nothing => self.tag_report.untouched += 1,
                                     Wrote::Beside => self.tag_report.written += 1,
                                     Wrote::Image => {
-                                        self.lib.rebind_file(&p, file);
+                                        if !self.lib.another_file(&p, was.as_ref()) {
+                                            self.lib.rebind_file(&p, file);
+                                        }
                                         self.tag_report.written += 1;
                                     }
                                 }
@@ -6168,7 +6281,8 @@ impl Viewer {
                 }
                 Event::Deleted(done, errors) => {
                     self.busy = false;
-                    self.release_marks(&HashMap::new());
+                    let gone = done.iter().map(|p| (crate::model::plain_path(p), None));
+                    self.release_marks(&gone.collect());
                     if !done.is_empty() {
                         // Restore deleted brings these back, with their marks.
                         self.lib.last_deletion = Some(crate::model::Deletion {
@@ -6210,6 +6324,11 @@ impl Viewer {
                     self.busy = false;
                     self.restored(done, errors);
                 }
+                Event::MoveBegun => {
+                    if !self.trash_grid() {
+                        self.exit_move_grid();
+                    }
+                }
                 Event::Moved(report) => {
                     self.busy = false;
                     self.move_control = None;
@@ -6217,12 +6336,14 @@ impl Viewer {
                     crate::fuzz::trace(format!("moved {:?}", report.moved));
                     let paths = self.marks_follow(&report.moved);
                     let to = |p: &Path| crate::model::plain_path(p);
-                    let moved = report.moved.iter().map(|(a, b)| (to(a), to(b)));
+                    let moved = report.moved.iter().map(|(a, b)| (to(a), Some(to(b))));
                     self.release_marks(&moved.collect());
                     // What was moved has left the marks or the selection it
                     // was chosen in; what stayed is still there (stopped,
                     // skipped, an error).
-                    self.remove_from_view(&paths);
+                    if !paths.is_empty() {
+                        self.remove_from_view(&paths);
+                    }
                     let of = self.move_of;
                     if report.conflict.is_empty() {
                         self.move_of = MoveOf::Other;
@@ -6268,10 +6389,19 @@ impl Viewer {
                         String::new()
                     };
                     let back = if report.undo { " back" } else { "" };
-                    self.notify(format!(
-                        "Moved {} image(s){back}{to}{skipped}{missing}{stopped}",
-                        paths.len(),
-                    ));
+                    let nothing = report.undo
+                        && report.missing > 0
+                        && report.moved.is_empty()
+                        && report.stopped == 0
+                        && report.error.is_none();
+                    if nothing {
+                        self.notify("Nothing to move back: the images are no longer where the move took them");
+                    } else if report.conflict.is_empty() || !paths.is_empty() {
+                        self.notify(format!(
+                            "Moved {} image(s){back}{to}{skipped}{missing}{stopped}",
+                            paths.len(),
+                        ));
+                    }
                     if self.move_history.is_some() {
                         self.open_move_history();
                         // Every move undone: nothing left to show.
@@ -6733,7 +6863,7 @@ impl Viewer {
                             anyhow::Ok(written)
                         };
                         let r = if let TagChange::Mark(mark) = change {
-                            if control.begin_mark(&p) {
+                            if control.begin_mark(&p, Path::is_file) {
                                 let found = std::cell::RefCell::default();
                                 let written = metadata::again(|| {
                                     rewrite(&|| {
@@ -6758,8 +6888,12 @@ impl Viewer {
                                         return Ok(Written::new(tags, Wrote::Nothing));
                                     }
                                 };
+                                let was = crate::identity::capture(&p);
                                 let wrote = rewrite(&|| metadata::write(&p, &tags))?;
-                                Ok(Written::new(tags, wrote))
+                                Ok(Written {
+                                    was,
+                                    ..Written::new(tags, wrote)
+                                })
                             };
                             // (The editor's list would undo what the other
                             // program just did: that is for the user to see.)
@@ -6891,14 +7025,14 @@ impl Viewer {
             .collect();
         self.tag_control.hold_marks(paths.into_iter());
     }
-    /// Moved (`moved`: from, to) or deleted, or left where they were: the
-    /// marks that waited are written now.
-    fn release_marks(&mut self, moved: &HashMap<PathBuf, PathBuf>) {
+    /// Moved (`moved`: from, to) or deleted (to nowhere), or left where they
+    /// were: the marks that waited are written now. (The writer looks whether
+    /// the image is there: its drive may be asleep.)
+    fn release_marks(&mut self, moved: &HashMap<PathBuf, Option<PathBuf>>) {
         self.tag_control.release_marks();
         let held: Vec<PathBuf> = std::mem::take(&mut self.marks_held)
             .into_iter()
-            .map(|p| moved.get(&p).cloned().unwrap_or(p))
-            .filter(|p| p.is_file())
+            .filter_map(|p| moved.get(&p).cloned().unwrap_or(Some(p)))
             .collect();
         self.save_marks(&held);
     }
@@ -10923,20 +11057,20 @@ impl Viewer {
     /// Menu items shared by the image view and the grid: generation data,
     /// the recently viewed images and Exit.
     fn shared_menu_items(&mut self, ui: &mut egui::Ui, path: &Path) {
-        if self.generation.as_ref().is_none_or(|(p, _)| p != path) {
-            self.generation = Some((path.to_path_buf(), crate::comfy::read(path)));
-        }
         // Only what the image really has: an empty prompt or seed is greyed
         // out (some files carry a generation block without them).
-        let generation = self
-            .generation
-            .as_ref()
-            .and_then(|(_, g)| g.clone())
-            .filter(|g| {
-                !g.positive.is_empty()
-                    || !g.negative.is_empty()
-                    || g.seed.as_ref().is_some_and(|s| !s.is_empty())
-            });
+        let read = Later::of(
+            &mut self.generation,
+            path,
+            None,
+            ui.ctx(),
+            crate::comfy::read,
+        );
+        let generation = read.cloned().flatten().filter(|g| {
+            !g.positive.is_empty()
+                || !g.negative.is_empty()
+                || g.seed.as_ref().is_some_and(|s| !s.is_empty())
+        });
         ui.separator();
         let copy = self.hover.button(
             ui,
@@ -12529,6 +12663,7 @@ impl Viewer {
             false,
             &s.destination,
             (s.move_digits, s.move_fill_gaps),
+            &self.tx.ctx,
         );
         self.dialog = Some(Dialog::Move(plan));
     }
@@ -12558,6 +12693,7 @@ impl Viewer {
                 true,
                 &s.destination,
                 (s.move_digits, s.move_fill_gaps),
+                &self.tx.ctx,
             );
             plan.marked = self.move_grid.is_some();
             self.dialog = Some(Dialog::Move(plan));
@@ -12910,10 +13046,8 @@ impl Viewer {
         } else {
             path
         };
-        if self.generation.as_ref().is_none_or(|(p, _)| *p != path) {
-            self.generation = Some((path.clone(), crate::comfy::read(&path)));
-        }
-        let generation = self.generation.as_ref().and_then(|(_, g)| g.clone());
+        let read = Later::of(&mut self.generation, &path, None, ctx, crate::comfy::read);
+        let (reading, generation) = (read.is_none(), read.cloned().flatten());
         let mut open = true;
         let mut close = false;
         let mut copied = None;
@@ -12927,7 +13061,11 @@ impl Viewer {
                         .color(MUTED),
                 );
                 let Some(g) = generation else {
-                    ui.label("No prompt or seed found in this image.");
+                    ui.label(if reading {
+                        "Reading the image…"
+                    } else {
+                        "No prompt or seed found in this image."
+                    });
                     ui.horizontal(|ui| {
                         if self.hover.button(ui, "Copy metadata", false, true, false) {
                             if let Some(raw) = crate::comfy::raw_metadata(&path) {
@@ -14071,6 +14209,7 @@ impl Viewer {
             true,
             &s.destination,
             (s.move_digits, s.move_fill_gaps),
+            &self.tx.ctx,
         );
         plan.one = true;
         self.dialog = Some(Dialog::Move(plan));
@@ -14190,6 +14329,7 @@ impl Viewer {
             true,
             &s.destination,
             (s.move_digits, s.move_fill_gaps),
+            &self.tx.ctx,
         );
         plan.marked = true;
         self.dialog = Some(Dialog::Move(plan));
@@ -16927,16 +17067,23 @@ impl Viewer {
                         }
                     }
                     if let Some(progress) = self.last_index {
+                        let checked = if progress.stopped() {
+                            format!("stopped, {} of {}", progress.done, progress.total)
+                        } else {
+                            progress.total.to_string()
+                        };
                         h.note(
                             ui,
                             format!(
-                                "Last index: {} checked · {} cached · {} read · {:.2}s",
-                                progress.total,
+                                "Last index: {checked} checked · {} cached · {} read · {:.2}s",
                                 progress.cached,
                                 progress.read,
                                 progress.elapsed.as_secs_f32()
                             ),
                         );
+                        if progress.stopped() {
+                            h.note(ui, "The keywords of the rest are read when the folder is opened again.");
+                        }
                     }
                     if h.button(ui, "Rebuild keyword index…", false, !self.busy, false) {
                         actions.push("reindex");
@@ -18776,10 +18923,16 @@ if self.hover.button(ui,"OK",false,true,false){close=true;}},
                 self.hover.check(ui, &mut keep, "Keep the original file names");
                 if keep != plan.keep_names {
                     plan.keep_names = keep;
-                    plan.replan(&self.lib.settings.destination);
+                    plan.replan(&self.lib.settings.destination, ctx);
+                    self.dialog = Some(Dialog::Move(plan.clone()));
+                }
+                if plan.read(Duration::ZERO) {
                     self.dialog = Some(Dialog::Move(plan.clone()));
                 }
                 match &plan.items {
+                    _ if plan.reading.is_some() => {
+                        ui.label("Reading the destination folder…");
+                    }
                     Ok(items) => {
                         ui.label(format!("{} image(s)", items.len()));
                         if let (Some(first), Some(last)) = (items.first(), items.last()) {
@@ -19188,12 +19341,12 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             |a: &Path, b: &Path| crate::model::path_under(a, b) && crate::model::path_under(b, a);
         !s.move_expected.as_os_str().is_empty() && !same(&s.destination, &s.move_expected)
     }
-    /// The Move dialog's Move: starts the move (or asks about name
-    /// conflicts). The images leave the marks or the selection they were
-    /// chosen in once they have been moved (`Event::Moved`). True: the
-    /// dialog closes.
+    /// The Move dialog's Move: starts the move. The images leave the marks or
+    /// the selection they were chosen in once they have been moved
+    /// (`Event::Moved`, which asks about name conflicts too). True: the dialog
+    /// closes.
     fn run_move_plan(&mut self, plan: &MovePlan) -> bool {
-        let Ok(items) = plan.items.clone() else {
+        let Ok(items) = plan.items.clone().map(Arc::unwrap_or_clone) else {
             return false;
         };
         self.move_of = if plan.marked {
@@ -19203,10 +19356,7 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         } else {
             MoveOf::Other
         };
-        if operations::conflicts(&items) {
-            self.dialog = Some(Dialog::Conflict(items));
-            return false;
-        }
+        // (Names already there: nothing moves, and what to do is asked.)
         self.start_move(items, Conflict::Cancel)
     }
     /// The control of a move: its images' thumbnails and first views go
@@ -19234,7 +19384,21 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         }
         self.busy = true;
         self.busy_what = "Moving…";
-        let control = Arc::new(self.move_control());
+        let mut control = self.move_control();
+        // From the marked images' grid back to the image. After the checks
+        // above: a view being built holds moves back. It stays as it is while
+        // names already at the destination are asked about.
+        if self.move_grid.is_some() && !self.trash_grid() {
+            if matches!(policy, Conflict::Cancel) {
+                let tx = self.tx.clone();
+                control.begun = Some(Box::new(move || {
+                    let _ = tx.send(Event::MoveBegun);
+                }));
+            } else {
+                self.exit_move_grid();
+            }
+        }
+        let control = Arc::new(control);
         control.total.store(items.len(), Ordering::SeqCst);
         self.move_control = Some(control.clone());
         self.hold_marks(items.iter().map(|i| i.source.as_path()));
@@ -19245,11 +19409,6 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             .tag_queue_dir
             .clone()
             .map(|dir| (dir, self.lib.settings.move_history_keep));
-        // From the marked images' grid back to the image. After the checks
-        // above: a view being built holds moves back.
-        if !self.trash_grid() {
-            self.exit_move_grid();
-        }
         std::thread::spawn(move || {
             marks.wait_held();
             let dir = history.as_ref().map(|(dir, _)| dir.as_path());
@@ -19351,39 +19510,19 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         if self.busy || self.view_pending {
             return;
         }
-        let mut missing = 0;
         let mut batches: std::collections::BTreeMap<PathBuf, Vec<MoveItem>> = Default::default();
         for (a, b) in items {
             let Some(folder) = a.parent().map(Path::to_path_buf) else {
                 continue;
             };
-            if !b.is_file() {
-                missing += 1;
-                continue;
-            }
             batches.entry(folder).or_default().push(MoveItem {
                 source: b,
                 target: a,
                 done: false,
             });
         }
-        if batches.is_empty() {
-            self.notify("Nothing to move back: the images are no longer where the move took them");
-            return;
-        }
-        for folder in batches.keys() {
-            if let Err(e) = std::fs::create_dir_all(folder) {
-                self.notify(format!("Cannot make {}: {e}", shown_path(folder)));
-                return;
-            }
-        }
         if self.keywords_pending(batches.values().flatten().map(|i| i.source.as_path())) {
             return;
-        }
-        if missing > 0 {
-            self.notify(format!(
-                "{missing} image(s) are no longer where the move took them: left out"
-            ));
         }
         self.busy = true;
         self.busy_what = "Moving back…";
@@ -19403,6 +19542,22 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 undo: true,
                 ..Default::default()
             };
+            // (A drive asleep or away answers late: asked here, not by the window.)
+            for batch in batches.values_mut() {
+                let all = batch.len();
+                batch.retain(|i| i.source.is_file());
+                report.missing += all - batch.len();
+            }
+            batches.retain(|_, batch| !batch.is_empty());
+            control.total.fetch_sub(report.missing, Ordering::SeqCst);
+            let failed = (batches.keys()).find_map(|folder| {
+                let e = std::fs::create_dir_all(folder).err()?;
+                Some(format!("Cannot make {}: {e}", shown_path(folder)))
+            });
+            if failed.is_some() {
+                report.error = failed;
+                batches.clear();
+            }
             for batch in batches.into_values() {
                 let r = move_noted(dir.as_deref(), batch, verify, Conflict::Rename, &control);
                 report.moved.extend(r.moved);
@@ -19689,14 +19844,20 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 all.show(ui, |ui| {
                     let tail = self.lib.settings.path_tail_other;
                     ui.label(path_label(ui, "", &p, true, &tail, None));
-                    if let Ok(m) = std::fs::metadata(&p) {
+                    let ask = |p: &Path| {
+                        let m = std::fs::metadata(p).ok()?;
+                        Some((m.len(), m.modified().ok()))
+                    };
+                    let again = Some(Duration::from_secs(1));
+                    let file = Later::of(&mut self.info_file, &p, again, ctx, ask);
+                    if let Some((len, modified)) = file.copied().flatten() {
                         // (0.00 MiB says nothing of a small file.)
-                        ui.label(if m.len() < 1 << 20 {
-                            format!("Size: {}", byte_size(m.len()))
+                        ui.label(if len < 1 << 20 {
+                            format!("Size: {}", byte_size(len))
                         } else {
-                            format!("Size: {:.2} MiB", m.len() as f64 / 1048576.)
+                            format!("Size: {:.2} MiB", len as f64 / 1048576.)
                         });
-                        if let Ok(modified) = m.modified() {
+                        if let Some(modified) = modified {
                             let date: chrono::DateTime<chrono::Local> = modified.into();
                             ui.label(format!("Modified: {}", date.format("%Y-%m-%d %H:%M:%S")));
                         }
@@ -20039,10 +20200,9 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
                 gate: self.images.background_gate(),
                 stop_requested: std::sync::Arc::new(|| false),
             };
-            let (source, warnings) = crate::watch::source_for(&config.folders, &config.settings);
-            match Handle::start(setup, source) {
+            let source = |setup: &Setup| crate::watch::source_for(&setup.folders, &setup.settings);
+            match Handle::start_with(setup, source) {
                 Ok(handle) => {
-                    handle.status.lock().unwrap().warnings.extend(warnings);
                     self.watch.handle = Some(handle);
                     self.watch.retry_at = None;
                     self.watch.cache = Some(cache);
@@ -21053,7 +21213,7 @@ impl eframe::App for Viewer {
         self.keyboard(ctx);
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
         if let Some(p) = dropped {
-            self.open_dropped(p);
+            self.open_given(p, Given::Dropped);
         }
         self.music.configure(
             &self.lib.settings.music,
@@ -21840,7 +22000,7 @@ mod tests {
             v.poll_folder(&ctx);
             v.poll_view(&ctx);
             if v.pending_open.is_none() && v.last_index.is_some() && !made_again {
-                v.generation = Some((a.clone(), None));
+                v.generation = Some(Later::known(a.clone(), None));
                 save(9);
                 made_again = true;
             }
@@ -23089,7 +23249,7 @@ mod tests {
         let mut v = viewer(&ctx);
         let (_dir, images) = tagged_images(2);
         for p in &images {
-            v.lib.photos.entry(p.clone()).or_default().identity = Some("old".into());
+            v.lib.photos.entry(p.clone()).or_default().identity = crate::identity::capture(p);
             v.lib.photos.entry(p.clone()).or_default().favorite = true;
         }
         let word = BTreeSet::from(["sky".to_string()]);
@@ -23145,8 +23305,10 @@ mod tests {
         for (name, own) in [("a.bmp", false), ("a.png", true)] {
             let p = dir.path().join(name);
             image::RgbImage::new(4, 4).save(&p).unwrap();
+            let marked = Some("the marked one".to_string());
+            let marked = (own.then(|| crate::identity::capture(&p)).flatten()).or(marked);
             let m = v.lib.photos.entry(p.clone()).or_default();
-            m.identity = Some("the marked one".into());
+            m.identity = marked.clone();
             m.favorite = true;
             let word = BTreeSet::from(["sky".to_string()]);
             v.queue_tag_job(vec![(p.clone(), word)], TagChange::Add, false);
@@ -23155,7 +23317,7 @@ mod tests {
             assert_eq!(toast, Some("Keywords saved to 1 image(s)"));
             let m = &v.lib.photos[&p];
             assert_eq!(m.rebound_from.is_some(), own, "{name}");
-            assert_eq!(m.identity.as_deref() == Some("the marked one"), !own);
+            assert_eq!(m.identity == marked, !own);
         }
     }
     #[test]
@@ -23589,6 +23751,15 @@ mod tests {
         assert!(v.toast.as_ref().is_some_and(|(t, _)| t.contains("back")));
         let records = v.move_history.clone().unwrap();
         assert_eq!(records[0].items.len(), 1);
+        // One no longer where the move took it: told of, nothing is moved.
+        v.view_pending = false;
+        v.undo_moves(records[0].at, vec![(a0.clone(), b0.clone())]);
+        while v.busy {
+            v.poll(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let told = |v: &Viewer| v.toast.as_ref().unwrap().0.to_string();
+        assert!(told(&v).starts_with("Nothing to move back"), "{}", told(&v));
         // The rest: the move is gone from the history (and its window).
         let rest = records[0].items.clone();
         v.view_pending = false;
@@ -23605,6 +23776,47 @@ mod tests {
             .toast
             .as_ref()
             .is_some_and(|(t, _)| t.contains("No moves")));
+    }
+    /// The window goes on while a drive that was asleep is asked for an image
+    /// to be marked, and a move of that image waits.
+    #[test]
+    fn a_slow_drive_does_not_hold_up_the_next_mark() {
+        let control = TagControl::default();
+        let (image, other) = (Path::new("a.jpg"), Path::new("b.jpg"));
+        let (asked, awake) = (AtomicBool::new(false), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                control.begin_mark(image, |_| {
+                    asked.store(true, Ordering::SeqCst);
+                    while !awake.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    true
+                })
+            });
+            while !asked.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let window = scope.spawn(|| {
+                assert!(!control.holds_mark(other));
+                control.hold_marks(std::iter::once(image.to_path_buf()));
+                Instant::now()
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            let woke = Instant::now();
+            awake.store(true, Ordering::SeqCst);
+            assert!(window.join().unwrap() < woke);
+            // Begun before the move: written to its end, then the move goes on.
+            assert!(writer.join().unwrap());
+            let mover = scope.spawn(|| control.wait_held());
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!mover.is_finished());
+            control.end_mark();
+        });
+        assert!(!control.begin_mark(image, |_| true));
+        control.release_marks();
+        assert!(!control.begin_mark(image, |_| false));
+        assert!(control.marks.lock().unwrap().writing.is_none());
     }
     #[test]
     fn images_stay_marked_until_they_have_moved() {
@@ -23635,9 +23847,10 @@ mod tests {
         // One name is taken at the destination: asked, nothing moved yet.
         let taken = dest.join(images[1].file_name().unwrap());
         std::fs::write(&taken, b"other").unwrap();
-        let mut plan = MovePlan::new(images.clone(), true, true, &dest, (4, false));
+        let mut plan = MovePlan::new(images.clone(), true, true, &dest, (4, false), &ctx);
         plan.marked = true;
-        assert!(!v.run_move_plan(&plan));
+        assert!(v.run_move_plan(&plan));
+        wait(&mut v);
         let Some(Dialog::Conflict(items)) = v.dialog.take() else {
             panic!("not asked about the name");
         };
@@ -23654,7 +23867,7 @@ mod tests {
         assert!(images[1].exists() && !images[0].exists());
         // All moved: marking ends.
         std::fs::remove_file(&taken).unwrap();
-        let mut plan = MovePlan::new(images[1..2].to_vec(), true, true, &dest, (4, false));
+        let mut plan = MovePlan::new(images[1..2].to_vec(), true, true, &dest, (4, false), &ctx);
         plan.marked = true;
         assert!(v.run_move_plan(&plan));
         wait(&mut v);
@@ -23922,6 +24135,7 @@ mod tests {
             true,
             &v.lib.settings.destination.clone(),
             (3, false),
+            &ctx,
         );
         v.dialog = Some(Dialog::MoveElsewhere(plan));
         assert!(matches!(&v.dialog, Some(Dialog::MoveElsewhere(p)) if p.sources.len() == 2));
@@ -26017,7 +26231,7 @@ mod tests {
         match &v.dialog {
             Some(Dialog::Move(plan)) => {
                 assert!(plan.one && !plan.marked);
-                assert_eq!(plan.sources, vec![files[0].clone()]);
+                assert_eq!(*plan.sources, vec![files[0].clone()]);
             }
             _ => panic!("no Move dialog"),
         }
@@ -26413,7 +26627,7 @@ mod tests {
         match &v.dialog {
             Some(Dialog::Move(plan)) => {
                 assert!(plan.marked);
-                assert_eq!(plan.sources, vec![files[0].clone(), files[3].clone()]);
+                assert_eq!(*plan.sources, vec![files[0].clone(), files[3].clone()]);
             }
             _ => panic!("no Move dialog"),
         }
@@ -26435,7 +26649,7 @@ mod tests {
             panic!("no Move dialog");
         };
         assert!(plan.marked);
-        assert_eq!(plan.sources, vec![files[3].clone()]);
+        assert_eq!(*plan.sources, vec![files[3].clone()]);
         v.dialog = None;
         v.toggle_move_mode();
         // All on one page: the page goes on, a page or a row at a time.
@@ -27834,7 +28048,7 @@ mod tests {
         match &v.dialog {
             Some(Dialog::Move(plan)) => {
                 assert!(plan.selected && plan.keep_names);
-                assert_eq!(plan.sources, vec![paths[1].clone(), paths[3].clone()]);
+                assert_eq!(*plan.sources, vec![paths[1].clone(), paths[3].clone()]);
                 let items = plan.items.as_ref().unwrap();
                 // The plan uses the canonical destination (\\?\ on Windows).
                 assert_eq!(
@@ -28109,7 +28323,7 @@ mod tests {
             seed: Some("7".into()),
             ..Default::default()
         };
-        v.generation = Some((paths[0].clone(), Some(prompts)));
+        v.generation = Some(Later::known(paths[0].clone(), Some(prompts)));
         v.prompt_window = Some(paths[0].clone());
         fits(&mut v, "Prompt", "Prompt and seed");
         v.prompt_window = None;
@@ -28999,6 +29213,7 @@ mod tests {
                 },
                 &ctx,
             );
+            v.begin_open();
             assert_eq!(v.grid, grid);
             assert!(v.toast.is_none());
         }
@@ -29025,7 +29240,8 @@ mod tests {
             // The larger image in the grid.
             v.grid_viewer = Some(images[2].clone());
             v.tag_mode = true;
-            v.open_dropped(path.clone());
+            v.open_given(path.clone(), Given::Dropped);
+            v.begin_open();
             // Another kind of file is not taken for the image then shown.
             let told = v.toast.as_ref().is_some_and(|t| t.0.contains("note.txt"));
             assert_eq!(told, path.ends_with("note.txt"));
@@ -29036,7 +29252,7 @@ mod tests {
                 assert_eq!(v.current, Some(path));
                 assert!(v.grid_viewer.is_none() && !v.tag_mode);
                 // The next one goes on in the single view.
-                v.open_dropped(images[0].clone());
+                v.open_given(images[0].clone(), Given::Dropped);
                 settle(&mut v, &ctx);
                 assert!(!v.grid && v.current.as_ref() == Some(&images[0]));
             }
@@ -29172,6 +29388,31 @@ mod tests {
         assert_eq!(v.folder.as_ref(), Some(&folder));
         assert_eq!((v.files.len(), v.current.as_ref()), (3, Some(&inside)));
         assert_eq!(v.last_index.unwrap().read, 3);
+    }
+    /// Closed while a drive that was asleep is asked for the folder to open:
+    /// the one on screen stays the one that the next start opens.
+    #[test]
+    fn a_folder_is_not_opened_any_more_while_the_program_closes() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let (first, _a) = tagged_images(1);
+        let (second, _b) = tagged_images(2);
+        let real = |dir: &tempfile::TempDir| crate::model::real_path(dir.path());
+        v.open(real(&first));
+        settle(&mut v, &ctx);
+        v.open(real(&second));
+        v.closing = true;
+        for _ in 0..3 {
+            v.begin_open();
+        }
+        assert_eq!((v.folder.as_ref(), v.files.len()), (Some(&real(&first)), 1));
+        // The close did not succeed (a full disk): the folder opens.
+        v.closing = false;
+        settle(&mut v, &ctx);
+        assert_eq!(
+            (v.folder.as_ref(), v.files.len()),
+            (Some(&real(&second)), 2)
+        );
     }
     /// What is not there (an old shortcut, a drive not connected) does not
     /// take the place of what was open last.

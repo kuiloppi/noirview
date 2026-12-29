@@ -515,3 +515,37 @@ fn an_image_put_in_place_of_one_just_marked_does_not_take_its_mark() {
         assert_eq!(db.marks_aside([&a].into_iter()).len(), usize::from(told));
     }
 }
+/// Another program puts its image under the name of a marked one, and NoirView
+/// writes keywords in it before it has seen that.
+#[test]
+fn keywords_written_in_an_image_just_put_in_place_do_not_bring_it_the_mark() {
+    for (put, by_path) in [(true, false), (true, true), (false, false)] {
+        let (dir, store, a, mut lib, mut w, rx) = setup();
+        let known = lib.photos[&a].identity.clone();
+        assert!(known.is_some());
+        if by_path {
+            lib.keep_marks_by_path(&a);
+        }
+        if put {
+            let new = dir.path().join("new.jpg");
+            fs::write(&new, include_bytes!("../tests/fixtures/iptc-keywords.jpg")).unwrap();
+            fs::rename(&new, &a).unwrap();
+        }
+        let was = identity::capture(&a);
+        assert_eq!(was != known, put);
+        crate::metadata::write(&a, &std::collections::BTreeSet::from(["sky".into()])).unwrap();
+        let another = lib.another_file(&a, was.as_ref());
+        assert_eq!(another, put && !by_path);
+        if !another {
+            lib.rebind_file(&a, identity::capture(&a));
+        }
+        flush(&mut w, &mut lib, &rx);
+        w.shutdown();
+        let mut db = store.load().unwrap();
+        let plan = identity::plan(&db, snapshot(&[&a]));
+        assert_eq!(plan.replaced, usize::from(another));
+        plan.apply(&mut db).unwrap();
+        assert_eq!(db.photos[&a].elite, !another);
+        assert_eq!(db.marks_aside([&a].into_iter()).len(), usize::from(another));
+    }
+}

@@ -381,20 +381,14 @@ impl DirectorySource {
                 event
             };
             let (lock, wake) = &*shared;
-            let mut inbox = lock.lock().unwrap();
             let event = match event {
-                Ok(event) => event,
-                Err(_) => {
-                    inbox.rescan.insert(i);
+                Ok(event) if !event.need_rescan() => event,
+                _ => {
+                    lock.lock().unwrap().rescan.insert(i);
                     wake.notify_all();
                     return;
                 }
             };
-            if event.need_rescan() {
-                inbox.rescan.insert(i);
-                wake.notify_all();
-                return;
-            }
             if event.kind.is_access()
                 || matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
             {
@@ -405,19 +399,17 @@ impl DirectorySource {
                 EventKind::Remove(_)
                     | EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::From))
             );
+            // The drive is asked before the lock is taken: it may be asleep.
+            let mut files = vec![];
+            let mut folders = vec![];
             for path in &event.paths {
                 let path = sidecar_image(path).unwrap_or_else(|| path.clone());
+                let Some(r) = root_of(&all, &path) else {
+                    continue;
+                };
                 if model::supported(&path) {
-                    if root_of(&all, &path).is_none() {
-                        continue;
-                    }
-                    if removed && !path.exists() {
-                        inbox.files.remove(&path);
-                        inbox.removed.insert(path);
-                    } else {
-                        inbox.removed.remove(&path);
-                        inbox.files.insert(path, Instant::now());
-                    }
+                    let gone = removed && !path.exists();
+                    files.push((path, gone));
                 } else if path.is_dir()
                     || matches!(
                         event.kind,
@@ -427,11 +419,21 @@ impl DirectorySource {
                 {
                     // A folder appeared, left or was renamed: its images
                     // are found by catching up on the root.
-                    if let Some(r) = root_of(&all, &path) {
-                        inbox.rescan.insert(r);
-                    }
+                    folders.push(r);
                 }
             }
+            let mut inbox = lock.lock().unwrap();
+            for (path, gone) in files {
+                if gone {
+                    inbox.files.remove(&path);
+                    inbox.removed.insert(path);
+                } else {
+                    inbox.removed.remove(&path);
+                    inbox.files.insert(path, Instant::now());
+                }
+            }
+            inbox.rescan.extend(folders);
+            drop(inbox);
             wake.notify_all();
         });
         let mode = if root.subfolders {

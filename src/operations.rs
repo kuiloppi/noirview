@@ -13,6 +13,8 @@ use std::{
 /// how far it is.
 #[derive(Default)]
 pub struct MoveControl {
+    /// Told as the move begins: the names are free, or what to do is known.
+    pub begun: Option<Box<dyn Fn() + Send + Sync>>,
     /// Told of each image once it is at its destination and before it leaves
     /// its folder (both files are there and the same).
     #[allow(clippy::type_complexity)]
@@ -387,6 +389,9 @@ pub fn move_batch_with(
             bail!(
                 "Name conflict: no files were moved. Choose Skip or Rename in the conflict dialog"
             );
+        }
+        if let Some(begun) = &control.begun {
+            begun();
         }
         let mut journal = None;
         if verify {

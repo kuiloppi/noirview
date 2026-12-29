@@ -61,9 +61,17 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 pub fn record(what: What, path: &Path, reason: impl std::fmt::Display) {
     let reason = reason.to_string();
-    if gone(path, &reason) || still_written(path) {
-        return;
+    if reported(path, &reason) {
+        note(what, path, &reason);
     }
+}
+/// Whether an image that cannot be read is told of: not one that is gone, nor
+/// one still being written. Asks the drive (not for the window's thread).
+pub fn reported(path: &Path, reason: &str) -> bool {
+    !gone(path, reason) && !still_written(path)
+}
+/// Puts an image that is to be told of (`reported`) on the list.
+pub fn note(what: What, path: &Path, reason: &str) {
     let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
     if log
         .seen
@@ -77,7 +85,7 @@ pub fn record(what: What, path: &Path, reason: impl std::fmt::Display) {
     log.recent.push_front(Failure {
         what,
         path: path.to_path_buf(),
-        reason: clean_reason(&reason),
+        reason: clean_reason(reason),
     });
     log.recent.truncate(RECENT);
     SERIAL.fetch_add(1, Ordering::Relaxed);

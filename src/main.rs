@@ -30,6 +30,7 @@ mod iptc;
 mod jpeg_preview;
 mod jpeg_scaled;
 mod keyword_index;
+mod later;
 mod magnifier;
 mod memory;
 mod metadata;

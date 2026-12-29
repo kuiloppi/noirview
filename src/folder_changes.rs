@@ -92,6 +92,14 @@ impl ChangeInbox {
         if self.stopped.load(Ordering::Relaxed) || event.as_ref().is_ok_and(|e| !relevant(e)) {
             return;
         }
+        // Asked before the locks, which the window takes too: a drive that is
+        // asleep or away answers late.
+        let folders: Vec<bool> = match &event {
+            Ok(event) => (event.paths.iter())
+                .map(|path| model::supported(path) && path.is_dir())
+                .collect(),
+            Err(_) => vec![],
+        };
         let mut pending = self.pending.lock().unwrap();
         let mut pixels = self.pixels.lock().unwrap();
         let was_empty = !pixels.all && pixels.paths.is_empty();
@@ -119,11 +127,11 @@ impl ChangeInbox {
                     event.kind,
                     EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
                 );
-                for path in event.paths {
+                for (path, folder) in event.paths.into_iter().zip(folders) {
                     if pending.refresh_all {
                         break;
                     }
-                    let image = if model::supported(&path) && !path.is_dir() {
+                    let image = if model::supported(&path) && !folder {
                         if !pixels.all {
                             pixels.paths.insert(path.clone());
                         }
