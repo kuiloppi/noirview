@@ -77,6 +77,10 @@ jobs:
           cargo test --locked not_deleted_for_good -- --nocapture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked --bin noirview -- names_in_other_languages long_path --nocapture
+      - name: Stars and keywords as Windows itself shows them
+        shell: pwsh
+        continue-on-error: true
+        run: cargo test --locked --bin noirview windows_shows -- --ignored --nocapture
       - name: Thumbnail benchmark (decode and resize)
         run: cargo test --release --locked bench_thumbnails -- --ignored --nocapture
       - name: PNG and full-view benchmark (0.1.30 steps against current)

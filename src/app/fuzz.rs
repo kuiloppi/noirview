@@ -768,6 +768,15 @@ impl World {
                 self.restored = true;
                 for (path, mark) in self.keeps.take().into_iter().flatten() {
                     let now = self.v.lib.mark(&path);
+                    if now != Some(mark) {
+                        let name = path.file_name().unwrap().to_string_lossy();
+                        let last = self.log.len().saturating_sub(60);
+                        for (n, line) in self.log.iter().enumerate() {
+                            if n >= last || line.contains(&*name) {
+                                println!("  {n} {line}");
+                            }
+                        }
+                    }
                     assert_eq!(now, Some(mark), "{path:?} after a restored backup");
                 }
             }
@@ -1133,14 +1142,26 @@ impl World {
                     let keep = self.rng.gen();
                     self.v.lib.settings.restore_keeps_marks = keep;
                     let name = path.file_name().unwrap();
-                    self.note(format!("restore {name:?}, marks kept {keep}"));
+                    let readable = self.v.persist_allowed;
+                    self.note(format!(
+                        "restore {name:?}, marks kept {keep}, library readable {readable}"
+                    ));
                     let marks = self.v.lib.photos.iter();
                     let marks =
                         marks.filter_map(|(p, m)| Some((p.clone(), crate::ratings::Mark::of(m)?)));
-                    self.keeps = keep.then(|| marks.collect());
+                    // (None of a library that could not be read: the images
+                    // tell theirs again.)
+                    let known = self.v.persist_allowed;
+                    self.keeps = (keep && known).then(|| marks.collect());
                     self.v.restore_backup(path);
                     if !self.v.busy {
                         self.keeps = None;
+                    }
+                    if !known {
+                        *(self
+                            .said
+                            .entry("(restored over an unreadable library)".into()))
+                        .or_default() += 1;
                     }
                 }
                 self.run(vec![]);

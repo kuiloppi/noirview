@@ -3463,6 +3463,86 @@ mod tests {
         }
         ways
     }
+    /// The ways to the image at `path` that do not show `whole`, its picture.
+    fn differences(
+        path: &std::path::Path,
+        settings: &Settings,
+        whole: &RgbaImage,
+        what: &str,
+    ) -> Vec<String> {
+        let size = [whole.width(), whole.height()];
+        let mut wrong = vec![];
+        for (way, found) in every_way(path, settings) {
+            let seen = found.image.into_rgba8();
+            let fits = crate::resize::fit(size, seen.width().max(seen.height()));
+            if found.dimensions != size || [seen.width(), seen.height()] != fits {
+                let seen = seen.dimensions();
+                wrong.push(format!(
+                    "{what}: {way}: {size:?} told as {:?}, seen as {seen:?}",
+                    found.dimensions
+                ));
+                continue;
+            }
+            if fits[0].min(fits[1]) < 8 {
+                // (A few pixels: each way rounds its own way.)
+                continue;
+            }
+            let expected = match fits == size {
+                true => DynamicImage::ImageRgba8(whole.clone()),
+                false => crate::resize::lanczos(whole.clone().into(), fits).unwrap(),
+            }
+            .into_rgba8();
+            let off = (seen.pixels().zip(expected.pixels()))
+                .flat_map(|(a, b)| {
+                    let shown = |p: &image::Rgba<u8>, c: usize| p[c] as i32 * p[3] as i32 / 255;
+                    [0, 1, 2].map(|c| (shown(a, c) - shown(b, c)).unsigned_abs() as f64)
+                })
+                .sum::<f64>()
+                / (seen.pixels().len() as f64 * 3.);
+            if off > 3. {
+                wrong.push(format!("{what}: {way}: off by {off:.1}"));
+            }
+        }
+        wrong
+    }
+    /// By hand: every image of the folder NOIRVIEW_LOOK, whole, for another
+    /// program to compare: `<name>.rgba` (its size and pixels) in
+    /// NOIRVIEW_SEEN, or `<name>.txt` with the reason it cannot be read.
+    #[test]
+    #[ignore = "by hand: a comparison with another program"]
+    fn images_for_a_comparison() {
+        let from = PathBuf::from(std::env::var("NOIRVIEW_LOOK").unwrap());
+        let to = PathBuf::from(std::env::var("NOIRVIEW_SEEN").unwrap());
+        let settings = Settings {
+            loading_mode: crate::model::LoadingMode::Aggressive,
+            first_views_for_all: true,
+            first_views_everywhere: true,
+            // (The other program shows the colours as they are.)
+            colour_manage: false,
+            ..Settings::default()
+        };
+        let mut paths = (std::fs::read_dir(from).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| crate::model::supported(p))
+            .collect::<Vec<_>>();
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let out = |ext: &str| to.join(format!("{name}.{ext}"));
+            match at_full_size(&path, &settings) {
+                Err(e) => std::fs::write(out("txt"), format!("{e:#}")).unwrap(),
+                Ok(whole) => {
+                    let mut data = whole.width().to_le_bytes().to_vec();
+                    data.extend(whole.height().to_le_bytes());
+                    data.extend(whole.as_raw());
+                    std::fs::write(out("rgba"), data).unwrap();
+                    for wrong in differences(&path, &settings, &whole, &name) {
+                        println!("{wrong}");
+                    }
+                }
+            }
+        }
+    }
     /// Images of every kind, size and way up look the same whichever way they
     /// are read, and are told to be of the same size.
     #[test]
@@ -3556,37 +3636,7 @@ mod tests {
                 let (long, short) = if turned >= 5 { (h, w) } else { (w, h) };
                 assert_eq!(size, [long, short], "{what}");
             }
-            for (way, found) in every_way(&path, &settings) {
-                let seen = found.image.into_rgba8();
-                let fits = crate::resize::fit(size, seen.width().max(seen.height()));
-                if found.dimensions != size || [seen.width(), seen.height()] != fits {
-                    let seen = seen.dimensions();
-                    wrong.push(format!(
-                        "{what}: {way}: {size:?} told as {:?}, seen as {seen:?}",
-                        found.dimensions
-                    ));
-                    continue;
-                }
-                if fits[0].min(fits[1]) < 8 {
-                    // (A few pixels: each way rounds its own way.)
-                    continue;
-                }
-                let expected = match fits == size {
-                    true => DynamicImage::ImageRgba8(whole.clone()),
-                    false => crate::resize::lanczos(whole.clone().into(), fits).unwrap(),
-                }
-                .into_rgba8();
-                let off = (seen.pixels().zip(expected.pixels()))
-                    .flat_map(|(a, b)| {
-                        let shown = |p: &image::Rgba<u8>, c: usize| p[c] as i32 * p[3] as i32 / 255;
-                        [0, 1, 2].map(|c| (shown(a, c) - shown(b, c)).unsigned_abs() as f64)
-                    })
-                    .sum::<f64>()
-                    / (seen.pixels().len() as f64 * 3.);
-                if off > 3. {
-                    wrong.push(format!("{what}: {way}: off by {off:.1}"));
-                }
-            }
+            wrong.extend(differences(&path, &settings, &whole, &what));
         }
         assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
     }

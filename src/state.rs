@@ -65,6 +65,7 @@ fn open_with_seed(store: &Store, seed: Option<&Library>) -> Result<Connection> {
                 keyword_id INTEGER NOT NULL REFERENCES keywords(id), PRIMARY KEY(image_id,keyword_id)) WITHOUT ROWID;
             CREATE INDEX image_keywords_by_keyword ON image_keywords(keyword_id,image_id);
             CREATE TABLE image_identity(image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE, identity TEXT NOT NULL);
+            CREATE INDEX images_by_identity ON image_identity(identity);
             CREATE TABLE file_marks(identity TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE image_ratings(path TEXT PRIMARY KEY, rating INTEGER NOT NULL) WITHOUT ROWID;
             PRAGMA user_version=1;")?;
@@ -85,6 +86,7 @@ fn open_with_seed(store: &Store, seed: Option<&Library>) -> Result<Connection> {
             connection.query_row("SELECT header FROM app_state WHERE id=1", [], |r| r.get(0))?;
         let tx = connection.transaction()?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS image_identity(image_id INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE, identity TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS images_by_identity ON image_identity(identity);
             CREATE TABLE IF NOT EXISTS file_marks(identity TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS image_ratings(path TEXT PRIMARY KEY, rating INTEGER NOT NULL) WITHOUT ROWID;")?;
         tx.commit()?;
@@ -540,6 +542,10 @@ fn clean_up(store: &Store, connection: &mut Connection) -> Result<Option<Cleanup
         keywords,
     }))
 }
+thread_local! {
+    /// The files whose own records `write_mark` removed (for `Patch::apply`).
+    static LET_GO: std::cell::RefCell<std::collections::BTreeSet<String>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
 fn write_mark(connection: &Connection, id: &str, record: Option<&MarkRecord>) -> Result<()> {
     if record.is_some_and(|r| !crate::model::savable(&r.path)) {
         return Ok(());
@@ -548,6 +554,7 @@ fn write_mark(connection: &Connection, id: &str, record: Option<&MarkRecord>) ->
         connection.execute("INSERT INTO file_marks(identity,record) VALUES(?1,?2) ON CONFLICT(identity) DO UPDATE SET record=excluded.record",params![id,serde_json::to_string(record)?])?;
     } else {
         connection.execute("DELETE FROM file_marks WHERE identity=?1", [id])?;
+        LET_GO.with_borrow_mut(|gone| gone.insert(id.to_owned()));
     }
     Ok(())
 }
@@ -789,6 +796,7 @@ impl Patch {
         }
     }
     fn apply(&self, connection: &mut Connection) -> Result<()> {
+        LET_GO.take();
         let tx = connection.transaction()?;
         if let Some(header) = &self.header {
             write_header(&tx, header)?;
@@ -817,6 +825,28 @@ impl Patch {
                 write_mark(&tx, id, record.as_ref())?;
             }
         }
+        // A file's record let go for one place of it is written again for
+        // another that is marked (renamed twice before anything was saved).
+        let mut lost = tx.prepare(
+            "SELECT i.path,i.favorite,i.elite FROM image_identity fi JOIN images i ON i.id=fi.image_id
+            WHERE fi.identity=?1 AND (i.favorite=1 OR i.elite=1)
+            AND NOT EXISTS(SELECT 1 FROM file_marks m WHERE m.identity=?1) LIMIT 1",
+        )?;
+        for id in LET_GO.take() {
+            let place = lost.query_row([&id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+            });
+            if let Some((path, favorite, elite)) = place.optional()? {
+                let record = MarkRecord {
+                    path: serde_json::from_str(&path)?,
+                    favorite,
+                    elite,
+                    by_path: false,
+                };
+                write_mark(&tx, &id, Some(&record))?;
+            }
+        }
+        drop(lost);
         for (path, mark) in &self.ratings {
             write_rating(&tx, path, *mark)?;
         }
@@ -1436,7 +1466,11 @@ mod tests {
                 assert_eq!(marks(&read), marks(&lib), "seed {seed}\n{}", log.join("\n"));
                 let seen = look(&mut rng, true);
                 let known = read_identity_library(&connection, &seen).unwrap();
-                identity::plan(&known, seen).apply(&mut lib).unwrap();
+                let taken = identity::plan(&known, seen).apply(&mut lib).is_ok();
+                log.push(format!("what is there is taken: {taken}"));
+                // (Refused once when the library differs from what is here:
+                // that is saved again for the next look.)
+                assert!(taken || round == 0, "seed {seed}\n{}", log.join("\n"));
             }
         }
     }

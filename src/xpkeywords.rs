@@ -39,8 +39,9 @@ impl<'a> Ifd<'a> {
         })
     }
     fn parse(body: &'a [u8]) -> Result<Self> {
-        ensure!(body.starts_with(EXIF), "Invalid EXIF signature");
-        let bytes = &body[EXIF.len()..];
+        Self::tiff((body.strip_prefix(EXIF)).context("Invalid EXIF signature")?)
+    }
+    fn tiff(bytes: &'a [u8]) -> Result<Self> {
         ensure!(bytes.len() >= 8, "Truncated EXIF header");
         ensure!(
             &bytes[..2] == b"II" || &bytes[..2] == b"MM",
@@ -144,6 +145,41 @@ fn put32(out: &mut [u8], at: usize, value: u32, little: bool) {
     } else {
         value.to_be_bytes()
     });
+}
+/// Windows' percentage of a rating in stars.
+pub fn percent(stars: i8) -> u16 {
+    match stars {
+        5.. => 99,
+        4 => 75,
+        3 => 50,
+        2 => 25,
+        1 => 1,
+        _ => 0,
+    }
+}
+/// `body` with the stars given in Windows Explorer (0x4746, and 0x4749 as a
+/// percentage) changed to `stars`: Explorer reads them before the XMP. A block
+/// without them, or one that cannot be read, stays as it is. (Only a JPEG has
+/// the signature before it always.)
+pub fn rated(body: &[u8], stars: i8) -> Vec<u8> {
+    let mut out = body.to_vec();
+    let tiff = body.strip_prefix(EXIF).unwrap_or(body);
+    let Ok(ifd) = Ifd::tiff(tiff) else {
+        return out;
+    };
+    let before = body.len() - tiff.len();
+    for entry in (0..ifd.count).map(|n| ifd.start + 2 + n * 12) {
+        let value = match ifd.u16(entry) {
+            Ok(0x4746) => stars.max(0) as u16,
+            Ok(0x4749) => percent(stars),
+            _ => continue,
+        };
+        // One SHORT, kept in the entry itself.
+        if matches!((ifd.u16(entry + 2), ifd.u32(entry + 4)), (Ok(3), Ok(1))) {
+            put16(&mut out, before + entry + 8, value, ifd.little);
+        }
+    }
+    out
 }
 pub fn write(old: Option<&[u8]>, tags: &BTreeSet<String>) -> Result<Vec<u8>> {
     ensure!(
@@ -346,6 +382,48 @@ mod tests {
         for text in ["one;two", "NUL\0here", " trailing "] {
             assert!(write(None, &BTreeSet::from([text.into()])).is_err());
         }
+    }
+    #[test]
+    fn stars_given_in_explorer_follow_the_mark() {
+        for little in [true, false] {
+            let u16s = |n: u16| {
+                if little {
+                    n.to_le_bytes()
+                } else {
+                    n.to_be_bytes()
+                }
+            };
+            let u32s = |n: u32| {
+                if little {
+                    n.to_le_bytes()
+                } else {
+                    n.to_be_bytes()
+                }
+            };
+            let block = |stars: u16, percent: u16| {
+                let mut body = EXIF.to_vec();
+                body.extend(if little { b"II*\0" } else { b"MM\0*" });
+                body.extend(u32s(8));
+                body.extend(u16s(3));
+                for (tag, value) in [(0x0112, 6), (0x4746, stars), (0x4749, percent)] {
+                    body.extend(u16s(tag));
+                    body.extend(u16s(3));
+                    body.extend(u32s(1));
+                    body.extend(u16s(value));
+                    body.extend([0; 2]);
+                }
+                body.extend(u32s(0));
+                body
+            };
+            for (stars, percent) in [(5, 99), (4, 75), (0, 0)] {
+                let expected = block(stars as u16, percent);
+                assert_eq!(rated(&block(2, 25), stars), expected);
+                assert_eq!(rated(&block(2, 25)[6..], stars), expected[6..]);
+            }
+        }
+        let none = write(None, &BTreeSet::from(["a".into()])).unwrap();
+        assert_eq!(rated(&none, 5), none);
+        assert_eq!(rated(b"Exif\0\0II", 5), b"Exif\0\0II");
     }
     #[test]
     fn a_block_with_no_room_stays_as_it_is() {

@@ -61,6 +61,8 @@ impl<'a> Edit<'a> {
     }
 }
 const XMP_NS: &[u8] = b"http://ns.adobe.com/xap/1.0/";
+/// (And a version.) Its Rating is a percentage, written by Windows Explorer.
+const MICROSOFT_NS: &[u8] = b"http://ns.microsoft.com/photo/";
 /// The packet's `xmp:Rating`, an attribute or an element of its own (other
 /// ratings, such as Microsoft's percentage, are something else).
 fn rating_of(xmp: &[u8]) -> Option<i8> {
@@ -157,6 +159,8 @@ fn merge_xmp(old: Option<&[u8]>, edit: Edit) -> Result<Vec<u8>> {
     loop {
         let (ns, event) = reader.read_resolved_event()?;
         let xmp = matches!(&ns,ResolveResult::Bound(n) if n.as_ref()==XMP_NS);
+        let microsoft =
+            matches!(&ns,ResolveResult::Bound(n) if n.as_ref().starts_with(MICROSOFT_NS));
         let dc = matches!(&ns,ResolveResult::Bound(n) if n.as_ref()==b"http://purl.org/dc/elements/1.1/");
         let rdf = matches!(&ns,ResolveResult::Bound(n) if n.as_ref()==b"http://www.w3.org/1999/02/22-rdf-syntax-ns#");
         if skip > 0 {
@@ -171,17 +175,26 @@ fn merge_xmp(old: Option<&[u8]>, edit: Edit) -> Result<Vec<u8>> {
         // Written anew at the first Description: a rating given as an
         // attribute (as most programs do) goes.
         let unrated = |e: BytesStart<'static>| -> Result<BytesStart<'static>> {
-            let rated = |key| {
+            let rating_in = |key, own: fn(&[u8]) -> bool| {
                 let (ns, name) = reader.resolver().resolve_attribute(key);
-                matches!(ns, ResolveResult::Bound(n) if n.as_ref() == XMP_NS)
+                matches!(ns, ResolveResult::Bound(n) if own(n.as_ref()))
                     && name.as_ref() == b"Rating"
             };
-            if edit.rating.is_none() || !e.attributes().flatten().any(|a| rated(a.key)) {
+            let rated = |key| rating_in(key, |ns| ns == XMP_NS);
+            let percent = |key| rating_in(key, |ns| ns.starts_with(MICROSOFT_NS));
+            let Some(rating) = edit
+                .rating
+                .filter(|_| (e.attributes().flatten()).any(|a| rated(a.key) || percent(a.key)))
+            else {
                 return Ok(e);
-            }
+            };
             let mut kept = BytesStart::new(std::str::from_utf8(e.name().as_ref())?.to_owned());
             for attribute in e.attributes() {
-                let attribute = attribute?;
+                let mut attribute = attribute?;
+                if percent(attribute.key) {
+                    let value = crate::xpkeywords::percent(rating).to_string();
+                    attribute.value = value.into_bytes().into();
+                }
                 if !rated(attribute.key) {
                     kept.push_attribute(attribute);
                 }
@@ -194,6 +207,15 @@ fn merge_xmp(old: Option<&[u8]>, edit: Edit) -> Result<Vec<u8>> {
         };
         match event {
             Event::Start(e) if replaced(e.local_name().as_ref()) => skip = 1,
+            // The same rating for Windows Explorer, which wrote one here.
+            Event::Start(e) if rating && microsoft && e.local_name().as_ref() == b"Rating" => {
+                let value = crate::xpkeywords::percent(edit.rating.unwrap_or(0)).to_string();
+                let end = e.to_end().into_owned();
+                writer.write_event(Event::Start(e.borrow()))?;
+                writer.write_event(Event::Text(BytesText::new(&value)))?;
+                writer.write_event(Event::End(end))?;
+                skip = 1;
+            }
             Event::Empty(e) if replaced(e.local_name().as_ref()) => {}
             Event::Start(e) if !inserted && rdf && e.local_name().as_ref() == b"Description" => {
                 let e = unrated(e.into_owned())?;
@@ -848,13 +870,17 @@ pub fn write_mark(path: &Path, mark: Option<crate::ratings::Mark>) -> Result<(Fo
     let rating = Some(rating);
     Ok((Found { rating, ..now }, wrote))
 }
-/// The parts of an image file that are not XMP.
-fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
+/// The parts of an image file that a mark leaves as they are.
+fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
     Ok(match ext {
         "png" => png_parts(data)?
             .into_iter()
             .filter(|(kind, body)| *kind != b"iTXt" || !body.starts_with(XMP_KEY.as_bytes()))
-            .flat_map(|(kind, body)| [kind, body])
+            .flat_map(|(kind, body)| match kind {
+                // (But for the stars in it.)
+                b"eXIf" => [kind.into(), crate::xpkeywords::rated(body, 0).into()],
+                _ => [kind.into(), body.into()],
+            })
             .collect(),
         "jpg" => {
             let (parts, scan) = jpeg_parts(data)?;
@@ -862,8 +888,11 @@ fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
                 .iter()
                 .filter(|p| p.marker != 0xe1 || !p.body.starts_with(JPEG_XMP))
                 .filter(|p| p.marker != 0xe2 || !p.body.starts_with(MPF))
-                .map(|p| p.raw)
-                .chain([scan])
+                .map(|p| match p.body.starts_with(crate::xpkeywords::EXIF) {
+                    true => crate::xpkeywords::rated(p.body, 0).into(),
+                    false => p.raw.into(),
+                })
+                .chain([scan.into()])
                 .collect()
         }
         _ => {
@@ -874,8 +903,10 @@ fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
                 let end = i + 8 + len + len % 2;
                 let chunk = data.get(i..end).context("Invalid WebP chunk")?;
                 // The header (VP8X) says that there is XMP now.
-                if !matches!(&chunk[..4], b"XMP " | b"VP8X") {
-                    chunks.push(chunk);
+                match &chunk[..4] {
+                    b"XMP " | b"VP8X" => {}
+                    b"EXIF" => chunks.push(crate::xpkeywords::rated(&chunk[8..], 0).into()),
+                    _ => chunks.push(chunk.into()),
                 }
                 i = end;
             }
@@ -923,7 +954,10 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
                 {
                     continue;
                 }
-                chunk(&mut out, kind.try_into()?, data);
+                match edit.rating.filter(|_| kind == b"eXIf") {
+                    Some(stars) => chunk(&mut out, b"eXIf", &crate::xpkeywords::rated(data, stars)),
+                    None => chunk(&mut out, kind.try_into()?, data),
+                }
             }
             Some(out)
         }
@@ -955,6 +989,12 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
                 jpeg_digest = written.digest;
                 xmp = sync_iptc_digest(&xmp, jpeg_digest.as_deref())?;
                 iptc = Some(written.bodies);
+            }
+            if let (Some(rating), Some(old)) = (edit.rating, old_exif) {
+                exif = Some(crate::xpkeywords::rated(
+                    exif.as_deref().unwrap_or(old),
+                    rating,
+                ));
             }
             let mut photoshop_out = iptc.iter().flatten();
             let mut xmp_body = JPEG_XMP.to_vec();
@@ -1038,6 +1078,10 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
                     payload.extend_from_slice(&original[i..i + 8 + len + (len % 2)]);
                     if kind == b"VP8X" && len >= 10 {
                         payload[start + 8] |= 0x04;
+                    }
+                    if let Some(stars) = edit.rating.filter(|_| kind == b"EXIF") {
+                        let exif = crate::xpkeywords::rated(&payload[start + 8..], stars);
+                        payload[start + 8..].copy_from_slice(&exif);
                     }
                 }
                 i += 8 + len + (len % 2);
@@ -1832,6 +1876,232 @@ mod tests {
             assert_eq!(kept[..150_012], data[..150_012]);
             assert!(kept.windows(8).any(|w| w == b"\x1c\x02\x78\0\x03old"));
         }
+    }
+    #[test]
+    fn a_mark_changes_the_stars_given_in_windows_explorer() {
+        let packet = |attribute: &str, element: &str| {
+            format!("<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmlns:MP='http://ns.microsoft.com/photo/1.0/' xmlns:o='urn:other' o:Rating='3' MP:LastRating='3'{attribute}>{element}</rdf:Description></rdf:RDF></x:xmpmeta>")
+        };
+        for (attribute, element) in [
+            (" xmp:Rating='3' MP:Rating='50'", ""),
+            ("", "<xmp:Rating>3</xmp:Rating><MP:Rating>50</MP:Rating>"),
+        ] {
+            let old = packet(attribute, element);
+            for (rating, percent) in [(5, "99"), (4, "75"), (0, "0")] {
+                let edit = Edit {
+                    tags: None,
+                    rating: Some(rating),
+                };
+                let new =
+                    String::from_utf8(merge_xmp(Some(old.as_bytes()), edit).unwrap()).unwrap();
+                assert_eq!(rating_of(new.as_bytes()), Some(rating));
+                let told = [
+                    format!("MP:Rating=\"{percent}\""),
+                    format!("MP:Rating>{percent}</MP:Rating>"),
+                ];
+                assert!(told.iter().any(|t| new.contains(t)), "{new}");
+                assert!(!new.contains("50"), "{new}");
+                assert!(
+                    new.contains("o:Rating='3'") || new.contains("o:Rating=\"3\""),
+                    "{new}"
+                );
+            }
+            // Keywords alone leave them.
+            let tags = BTreeSet::from(["sky".to_string()]);
+            let new = merge_xmp(Some(old.as_bytes()), Edit::tags(&tags)).unwrap();
+            assert!(String::from_utf8(new).unwrap().contains("50"));
+        }
+        // And in the EXIF of a JPEG, where nothing else changes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        jpeg(&path);
+        let main = fs::read(&path).unwrap();
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x02\0".to_vec();
+        exif.extend(
+            b"\x46\x47\x03\0\x01\0\0\0\x03\0\0\0\x49\x47\x03\0\x01\0\0\0\x32\0\0\0\0\0\0\0",
+        );
+        let mut image = main[..2].to_vec();
+        jpeg_app1(&mut image, &exif).unwrap();
+        image.extend_from_slice(&main[2..]);
+        fs::write(&path, image).unwrap();
+        for (mark, stars, percent) in [
+            (Some(crate::ratings::Mark::Elite), 5, 99),
+            (Some(crate::ratings::Mark::Favorite), 4, 75),
+            (None, 0, 0),
+        ] {
+            write_mark(&path, mark).unwrap();
+            let image = fs::read(&path).unwrap();
+            let (parts, _) = jpeg_parts(&image).unwrap();
+            let now = parts
+                .iter()
+                .find(|p| p.body.starts_with(crate::xpkeywords::EXIF));
+            let mut expected = exif.clone();
+            (expected[24], expected[36]) = (stars, percent);
+            assert_eq!(now.unwrap().body, expected);
+        }
+        // And in a PNG and a WebP, where the EXIF has no signature before it.
+        for ext in ["png", "webp"] {
+            let path = dir.path().join("a").with_extension(ext);
+            image::RgbImage::new(3, 2).save(&path).unwrap();
+            write_mark(&path, Some(crate::ratings::Mark::Favorite)).unwrap();
+            let mut image = fs::read(&path).unwrap();
+            if ext == "png" {
+                let end = image.len() - 12;
+                let mut part = vec![];
+                chunk(&mut part, b"eXIf", &exif[6..]);
+                image.splice(end..end, part);
+            } else {
+                image.extend(b"EXIF");
+                image.extend((exif.len() as u32 - 6).to_le_bytes());
+                image.extend(&exif[6..]);
+                let size = image.len() as u32 - 8;
+                image[4..8].copy_from_slice(&size.to_le_bytes());
+            }
+            fs::write(&path, image).unwrap();
+            for (mark, stars, percent) in [(Some(crate::ratings::Mark::Elite), 5, 99), (None, 0, 0)]
+            {
+                write_mark(&path, mark).unwrap();
+                assert_eq!(read_all(&path).unwrap().rating, Some(stars as i8));
+                let image = fs::read(&path).unwrap();
+                let mut expected = exif[6..].to_vec();
+                (expected[18], expected[30]) = (stars, percent);
+                let found = image
+                    .windows(expected.len())
+                    .filter(|w| **w == expected[..]);
+                assert_eq!(found.count(), 1, "{ext}");
+                image::open(&path).unwrap();
+            }
+        }
+    }
+    /// By hand and in the Windows build: what Windows itself shows of an image
+    /// after its stars and keywords were changed here, and the other way round.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs Windows' own image libraries"]
+    fn windows_shows_the_marks_and_keywords_written_here() {
+        const TOOLS: &str = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName PresentationCore, WindowsBase
+function Make($from, $to) {
+    $file = [IO.File]::OpenRead($from)
+    $image = [Windows.Media.Imaging.BitmapDecoder]::Create($file, 'PreservePixelFormat', 'OnLoad')
+    $file.Close()
+    $data = New-Object Windows.Media.Imaging.BitmapMetadata 'jpg'
+    $data.Rating = 3
+    $words = [string[]]('sky', ('j' + [char]0xE4 + 'rvi'))
+    $data.Keywords = [Collections.ObjectModel.ReadOnlyCollection[string]]::new($words)
+    $made = New-Object Windows.Media.Imaging.JpegBitmapEncoder
+    $made.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($image.Frames[0], $null, $data, $null))
+    $file = [IO.File]::Create($to)
+    $made.Save($file)
+    $file.Close()
+}
+function Show($path) {
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $item = (New-Object -ComObject Shell.Application).NameSpace((Split-Path $path)).ParseName((Split-Path $path -Leaf))
+    $stars = $item.ExtendedProperty('System.SimpleRating')
+    $words = $item.ExtendedProperty('System.Keywords') -join ';'
+    "$stars|$words"
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::model::real_path(dir.path());
+        let script = folder.join("ask.ps1");
+        let ask = |what: &str| {
+            fs::write(&script, format!("{TOOLS}\n{what}\n")).unwrap();
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&script)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert!(
+                out.status.success() && !text.is_empty(),
+                "{what}: {text} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text
+        };
+        let shown = |path: &Path| ask(&format!("Show '{}'", path.display()));
+        let words = |tags: &[&str]| tags.iter().map(|t| t.to_string()).collect::<BTreeSet<_>>();
+        let mut wrong = vec![];
+        let mut same = |what: &str, is: String, expected: &str| {
+            println!("{what}: {is:?}, expected {expected:?}");
+            // (Windows gives the keywords in an order of its own.)
+            let sorted = |text: &str| {
+                let (stars, tags) = text.split_once('|').unwrap_or((text, ""));
+                let tags = tags.split(';').map(str::to_owned).collect::<BTreeSet<_>>();
+                (stars.to_owned(), tags)
+            };
+            if sorted(&is) != sorted(expected) {
+                wrong.push(what.to_owned());
+            }
+        };
+        let plain = folder.join("plain.jpg");
+        jpeg(&plain);
+        // Made by Windows, then changed here.
+        let made = folder.join("made.jpg");
+        let make = format!("Make '{}' '{}'; 'made'", plain.display(), made.display());
+        ask(&make);
+        same("made by Windows", shown(&made), "3|sky;järvi");
+        let found = read_all(&made).unwrap();
+        println!("read here: {found:?}");
+        let (bytes, stamp) = (fs::read(&made).unwrap(), "3|järvi;sky");
+        let read = |f: &Found| {
+            let tags = f.tags.iter().cloned().collect::<Vec<_>>().join(";");
+            format!("{}|{tags}", f.rating.unwrap_or(0))
+        };
+        same("Windows' image read here", read(&found), stamp);
+        for (mark, stars) in [
+            (Some(crate::ratings::Mark::Elite), "5"),
+            (Some(crate::ratings::Mark::Favorite), "4"),
+            (None, ""),
+        ] {
+            write_mark(&made, mark).unwrap();
+            same(
+                &format!("{mark:?}"),
+                shown(&made),
+                &format!("{stars}|sky;järvi"),
+            );
+        }
+        fs::write(&made, &bytes).unwrap();
+        write(&made, &words(&["lake", "järvi"])).unwrap();
+        same("other keywords", shown(&made), "3|lake;järvi");
+        write(&made, &words(&[])).unwrap();
+        same("no keywords", shown(&made), "3|");
+        // The XMP alone changed, as before 0.1.187.
+        let mut old = vec![0xff, 0xd8];
+        for part in jpeg_parts(&bytes).unwrap().0 {
+            match part.body.strip_prefix(JPEG_XMP) {
+                Some(xmp) => {
+                    let edit = Edit {
+                        tags: None,
+                        rating: Some(5),
+                    };
+                    let xmp = merge_xmp(Some(xmp), edit).unwrap();
+                    jpeg_app1(&mut old, &[JPEG_XMP, &xmp].concat()).unwrap();
+                }
+                None => old.extend_from_slice(part.raw),
+            }
+        }
+        old.extend_from_slice(jpeg_parts(&bytes).unwrap().1);
+        fs::write(&made, old).unwrap();
+        println!("5 in the XMP, 3 in the EXIF: {:?}", shown(&made));
+        // Made here alone.
+        for ext in ["jpg", "png", "webp", "tif"] {
+            let path = folder.join("own").with_extension(ext);
+            match ext {
+                "jpg" => jpeg(&path),
+                _ => image::RgbImage::new(3, 2).save(&path).unwrap(),
+            }
+            write(&path, &words(&["sky", "järvi"])).unwrap();
+            write_mark(&path, Some(crate::ratings::Mark::Favorite)).unwrap();
+            match ext {
+                "jpg" => same("a JPEG marked here", shown(&path), "4|sky;järvi"),
+                _ => println!("a {ext} marked here: {:?}", shown(&path)),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
     #[test]
     fn a_packet_that_describes_nothing_takes_keywords_and_a_mark() {
