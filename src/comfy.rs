@@ -5,7 +5,8 @@
 //! prompt texts the user typed are returned, not the graph itself.
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -244,14 +245,21 @@ fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Latin-1 by the PNG standard, and so Pillow writes it (Automatic1111 and
+/// its kin) when the letters allow; others write UTF-8 there anyway.
+fn letters(text: &[u8]) -> String {
+    match std::str::from_utf8(text) {
+        Ok(text) => text.into(),
+        Err(_) => text.iter().map(|b| char::from(*b)).collect(),
+    }
+}
 fn text_chunk(kind: &[u8], body: &[u8]) -> Option<(String, String)> {
     let z = body.iter().position(|b| *b == 0)?;
     let key = String::from_utf8_lossy(&body[..z]).into_owned();
     let rest = &body[z + 1..];
     let value = match kind {
-        // Latin-1 by the standard; ComfyUI writes UTF-8 there anyway.
-        b"tEXt" => String::from_utf8_lossy(rest).into_owned(),
-        b"zTXt" => String::from_utf8_lossy(&inflate(rest.get(1..)?)?).into_owned(),
+        b"tEXt" => letters(rest),
+        b"zTXt" => letters(&inflate(rest.get(1..)?)?),
         _ => {
             let compressed = *rest.first()? == 1;
             let rest = rest.get(2..)?;
@@ -468,7 +476,27 @@ fn embedded_texts(data: &[u8]) -> BTreeMap<String, String> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
+}
+
+/// Settings kept as JSON (Fooocus; SwarmUI one level deeper).
+fn from_settings(settings: &Value) -> Option<Generation> {
+    let fields = settings.as_object()?;
+    let fields = (fields.get("sui_image_params").and_then(Value::as_object)).unwrap_or(fields);
+    let text = |keys: &[&str]| {
+        keys.iter().find_map(|k| match fields.get(*k)? {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+    };
+    let found = Generation {
+        positive: text(&["prompt", "positive_prompt"])?,
+        negative: text(&["negative_prompt", "negativeprompt"]).unwrap_or_default(),
+        seed: text(&["seed"]).filter(|s| !s.is_empty()),
+        ..Default::default()
+    };
+    (!found.is_empty()).then_some(found)
 }
 
 /// `positive\nNegative prompt: negative\nSteps: …, Seed: 123, …`
@@ -476,6 +504,11 @@ pub fn from_parameters(text: &str) -> Option<Generation> {
     let text = text.trim();
     if text.is_empty() {
         return None;
+    }
+    if text.starts_with('{') {
+        if let Some(found) = lenient_json(text).as_ref().and_then(from_settings) {
+            return Some(found);
+        }
     }
     let settings_at = text
         .rfind("\nSteps:")
@@ -501,7 +534,34 @@ pub fn from_parameters(text: &str) -> Option<Generation> {
     })
 }
 
-type Graph = Map<String, Value>;
+/// The nodes by their ids. Real graphs are gone through in thousands of
+/// looks; one whose nodes lead to each other in many ways (or in a circle)
+/// would never end, so the looks are counted.
+struct Graph<'a> {
+    nodes: &'a Map<String, Value>,
+    looks: Cell<u32>,
+}
+const MAX_LOOKS: u32 = 300_000;
+impl<'a> Graph<'a> {
+    fn new(nodes: &'a Map<String, Value>) -> Self {
+        Self {
+            nodes,
+            looks: Cell::new(MAX_LOOKS),
+        }
+    }
+    /// One more node may be looked at.
+    fn look(&self) -> bool {
+        let left = self.looks.get();
+        self.looks.set(left.saturating_sub(1));
+        left > 0
+    }
+}
+impl std::ops::Deref for Graph<'_> {
+    type Target = Map<String, Value>;
+    fn deref(&self) -> &Self::Target {
+        self.nodes
+    }
+}
 
 /// Which prompt a link leads to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -619,8 +679,11 @@ struct Node<'a> {
     inputs: &'a Map<String, Value>,
     output: u64,
 }
-fn node<'a>(graph: &'a Graph, link: &Value) -> Option<Node<'a>> {
+fn node<'a>(graph: &'a Graph<'_>, link: &Value) -> Option<Node<'a>> {
     let pair = link.as_array().filter(|a| a.len() == 2)?;
+    if !graph.look() {
+        return None;
+    }
     let id = match &pair[0] {
         Value::String(s) => s.clone(),
         Value::Number(n) => n.to_string(),
@@ -983,6 +1046,7 @@ fn prefer_user(fields: Vec<Field>) -> Vec<String> {
 /// Every node a link leads back to, nearest first.
 fn upstream(graph: &Graph, link: Option<&Value>) -> Vec<String> {
     let mut seen: Vec<String> = vec![];
+    let mut known = HashSet::new();
     let mut queue = std::collections::VecDeque::new();
     if let Some(id) = link.filter(|l| is_link(l)).and_then(|l| l.get(0)) {
         queue.push_back(match id {
@@ -991,8 +1055,11 @@ fn upstream(graph: &Graph, link: Option<&Value>) -> Vec<String> {
         });
     }
     while let Some(id) = queue.pop_front() {
-        if seen.contains(&id) || seen.len() >= 5000 {
+        if !known.insert(id.clone()) {
             continue;
+        }
+        if !graph.look() {
+            break;
         }
         let Some(inputs) = graph
             .get(&id)
@@ -1121,7 +1188,7 @@ fn is_sampler(graph: &Graph, id: &str) -> bool {
 /// With several save branches: the one named like the file, else each
 /// branch's data (one, when they all agree).
 pub fn from_graph_named(graph: &Value, name: Option<&str>) -> Option<Generation> {
-    let graph_map = graph.as_object()?;
+    let graph_map = &Graph::new(graph.as_object()?);
     let saves = save_nodes(graph_map);
     if !saves.is_empty() {
         let named: Vec<_> = name
@@ -1812,6 +1879,124 @@ mod tests {
             found += usize::from(!texts.is_empty());
         }
         assert!(found > 1000, "{found}");
+    }
+
+    /// Pillow keeps a PNG text in Latin-1 when its letters allow it.
+    #[test]
+    fn a_text_in_latin_1_keeps_its_letters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        let text = "a café in Nîmes, 5°\nNegative prompt: naïve\nSteps: 20, Seed: 7";
+        let latin: Vec<u8> = text.chars().map(|c| u32::from(c) as u8).collect();
+        let packed = |text: &[u8]| {
+            use std::io::Write;
+            let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::default());
+            z.write_all(text).unwrap();
+            [b"parameters\0\0".to_vec(), z.finish().unwrap()].concat()
+        };
+        for (kind, body) in [
+            (b"tEXt", [b"parameters\0", &latin[..]].concat()),
+            (b"tEXt", [b"parameters\0", text.as_bytes()].concat()),
+            (b"zTXt", packed(&latin)),
+            (b"zTXt", packed(text.as_bytes())),
+        ] {
+            std::fs::write(&path, png_with(&[(kind, body)])).unwrap();
+            let found = read(&path).unwrap();
+            assert_eq!(found.positive, "a café in Nîmes, 5°");
+            assert_eq!(found.negative, "naïve");
+            assert_eq!(found.seed.as_deref(), Some("7"));
+        }
+    }
+    #[test]
+    fn parameters_kept_as_json_give_their_prompts() {
+        let of = |text: &str| from_texts(&BTreeMap::from([("parameters".into(), text.into())]));
+        let fooocus =
+            r#"{"base_model": "x", "negative_prompt": "blurry", "prompt": "a fox", "seed": "123"}"#;
+        let swarm = r#"{"sui_image_params": {"prompt": "a fox", "negativeprompt": "blurry", "seed": 123, "steps": 20}, "sui_extra_data": {}}"#;
+        for text in [fooocus, swarm] {
+            let found = of(text).unwrap();
+            assert_eq!((&*found.positive, &*found.negative), ("a fox", "blurry"));
+            assert_eq!(found.seed.as_deref(), Some("123"));
+        }
+        // A prompt that begins with a choice is no JSON.
+        let found = of("{red|blue} fox\nNegative prompt: {a}\nSteps: 2, Seed: 5").unwrap();
+        assert_eq!(
+            (&*found.positive, &*found.negative),
+            ("{red|blue} fox", "{a}")
+        );
+    }
+    /// Nodes that lead to each other in many ways are gone through once in a
+    /// while, not for ever.
+    #[test]
+    fn tangled_nodes_do_not_take_long() {
+        let time = |graph: Value| {
+            let start = std::time::Instant::now();
+            let found = from_graph(&graph);
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            found
+        };
+        let mut nodes = Map::new();
+        let node = |class: &str, inputs: Value| json!({"class_type": class, "inputs": inputs});
+        nodes.insert(
+            "s".into(),
+            node(
+                "KSampler",
+                json!({"seed": 3, "positive": ["c40", 0], "negative": ["l1", 0]}),
+            ),
+        );
+        nodes.insert(
+            "c0".into(),
+            node("CLIPTextEncode", json!({"text": ["t12", 0]})),
+        );
+        for n in 1..=40 {
+            let from = json!([format!("c{}", n - 1), 0]);
+            let inputs =
+                json!({"conditioning_1": from, "conditioning_2": from, "conditioning_3": from});
+            nodes.insert(format!("c{n}"), node("ConditioningCombine", inputs));
+        }
+        nodes.insert("t0".into(), node("String", json!({"string": "a fox"})));
+        for n in 1..=12 {
+            let from = json!([format!("t{}", n - 1), 0]);
+            let mut inputs = Map::new();
+            for key in ["text_a", "text_b", "text_c", "text_d", "text_e", "text_f"] {
+                inputs.insert(key.into(), from.clone());
+            }
+            nodes.insert(format!("t{n}"), node("Join", inputs.into()));
+        }
+        // Round and round.
+        for (a, b) in [("l1", "l2"), ("l2", "l1")] {
+            let mut inputs = Map::new();
+            for key in TEXT_KEYS.iter().chain(&PROMPT_FIELDS) {
+                inputs.insert((*key).into(), json!([b, 0]));
+            }
+            nodes.insert(a.into(), node("Encode", inputs.into()));
+        }
+        time(nodes.clone().into());
+        // One sampler after another.
+        let mut nodes = Map::new();
+        for n in 0..3000 {
+            let inputs = json!({"seed": n, "positive": [format!("{}", n + 1), 0], "latent_image": [format!("{}", n + 1), 0]});
+            nodes.insert(n.to_string(), node("KSampler", inputs));
+        }
+        let save = json!({"filename_prefix": "x", "images": ["0", 0]});
+        nodes.insert("save".into(), node("SaveImage", save));
+        time(nodes.into());
+    }
+    /// A photo without a prompt is looked through quickly (its menu opens
+    /// after that).
+    #[test]
+    fn a_photo_without_a_prompt_is_looked_through_quickly() {
+        use rand::{RngCore, SeedableRng};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        let mut data = vec![0u8; 8 << 20];
+        rand::rngs::StdRng::seed_from_u64(1).fill_bytes(&mut data);
+        data[..4].copy_from_slice(&[0xff, 0xd8, 0xff, 0xda]);
+        std::fs::write(&path, data).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(read(&path), None);
+        println!("looked through in {:?}", start.elapsed());
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
     }
 
     #[test]

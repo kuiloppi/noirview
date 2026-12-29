@@ -154,16 +154,46 @@ fn utf8_declared(items: &[Dataset<'_>]) -> Result<bool> {
     Ok(charset.unwrap_or(false))
 }
 
+/// The letters of Windows-1252 at 0x80..0xa0; the rest are as in Unicode.
+const WESTERN: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+/// Text of no declared character set: UTF-8 if it is that (other text hardly
+/// ever is by chance), else the Windows-1252 of older programs.
+fn undeclared(data: &[u8]) -> String {
+    match std::str::from_utf8(data) {
+        Ok(text) => text.into(),
+        Err(_) => (data.iter())
+            .map(|b| match b {
+                0x80..0xa0 => WESTERN[usize::from(b - 0x80)],
+                b => char::from(*b),
+            })
+            .collect(),
+    }
+}
+/// `text` as `undeclared` reads it from Windows-1252, if it can be that.
+fn western(text: &str) -> Option<Vec<u8>> {
+    let bytes = (text.chars())
+        .map(|c| match u8::try_from(c) {
+            Ok(b) if !(0x80..0xa0).contains(&b) => Some(b),
+            _ => (WESTERN.iter().position(|w| *w == c)).map(|n| 0x80 + n as u8),
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    (undeclared(&bytes) == text).then_some(bytes)
+}
+
 fn keywords(items: &[Dataset<'_>]) -> Result<BTreeSet<String>> {
     let utf8 = utf8_declared(items)?;
     let mut tags = BTreeSet::new();
     for item in items.iter().filter(|d| (d.record, d.number) == (2, 25)) {
-        ensure!(
-            utf8 || item.data.is_ascii(),
-            "IPTC keywords have ambiguous character encoding; original preserved"
-        );
-        let word = std::str::from_utf8(item.data)
-            .context("Invalid UTF-8 IPTC keyword; original preserved")?;
+        let word = if utf8 {
+            std::str::from_utf8(item.data)
+                .context("Invalid UTF-8 IPTC keyword; original preserved")?
+                .to_owned()
+        } else {
+            undeclared(item.data)
+        };
         ensure!(
             !word.contains('\0'),
             "NUL in IPTC keyword; original preserved"
@@ -180,14 +210,30 @@ fn keywords(items: &[Dataset<'_>]) -> Result<BTreeSet<String>> {
     Ok(tags)
 }
 
-pub fn read(body: &[u8]) -> Result<Option<BTreeSet<String>>> {
-    let resources = resources(body)?;
+/// Resources over 64 KiB go on in the next segment (as Photoshop writes them):
+/// `None` when each of the segments is whole by itself.
+fn joined(bodies: &[&[u8]]) -> Option<Vec<u8>> {
+    if bodies.len() < 2 || bodies.iter().all(|body| resources(body).is_ok()) {
+        return None;
+    }
+    let mut whole = PHOTOSHOP.to_vec();
+    for body in bodies {
+        whole.extend_from_slice(body.strip_prefix(PHOTOSHOP)?);
+    }
+    resources(&whole).is_ok().then_some(whole)
+}
+/// The keywords in an image's Photoshop segments.
+pub fn read(bodies: &[&[u8]]) -> Result<Option<BTreeSet<String>>> {
+    if let Some(whole) = joined(bodies) {
+        return read(&[&whole]);
+    }
+    let mut parsed = vec![];
+    for body in bodies {
+        parsed.extend(resources(body)?);
+    }
     let mut tags = None;
-    for resource in resources.iter().filter(|r| r.id == IPTC) {
-        ensure!(
-            tags.is_none(),
-            "Duplicate Photoshop IPTC resources; original preserved"
-        );
+    for resource in parsed.iter().filter(|r| r.id == IPTC) {
+        ensure!(tags.is_none(), "{}", crate::metadata::twice("IPTC"));
         tags = Some(keywords(&datasets_with(resource.data, true)?)?);
     }
     Ok(tags)
@@ -203,7 +249,7 @@ fn dataset(out: &mut Vec<u8>, record: u8, number: u8, data: &[u8]) -> Result<()>
 
 fn edit_iim(old: &[u8], tags: &BTreeSet<String>) -> Result<Vec<u8>> {
     let items = datasets(old)?;
-    // Even replacement must not silently discard words whose encoding is unknown.
+    // Even replacement must not silently discard words that cannot be read.
     keywords(&items)?;
     let utf8 = utf8_declared(&items)?;
     ensure!(
@@ -211,16 +257,28 @@ fn edit_iim(old: &[u8], tags: &BTreeSet<String>) -> Result<Vec<u8>> {
             .all(|s| s.len() <= crate::metadata::JPEG_TAG_BYTES),
         "IPTC keywords must fit 64 UTF-8 bytes each; original preserved"
     );
-    let needs_utf8 = tags.iter().any(|s| !s.is_ascii());
-    if !utf8 && needs_utf8 {
-        // A declaration applies globally. Never reinterpret opaque legacy text.
+    // A declaration applies to every text of the block: those that stay (a
+    // caption, a name) must not become something else by it.
+    let mut declare = !utf8 && tags.iter().any(|s| !s.is_ascii());
+    let mut words: Vec<Vec<u8>> = tags.iter().map(|t| t.as_bytes().to_vec()).collect();
+    if declare {
+        let mut others = items.iter().filter(|d| (d.record, d.number) != (2, 25));
         ensure!(
-            items.iter().all(|d| d.data.is_ascii() && !d.data.iter().any(|b| matches!(b, 0x1b | 0x0e | 0x0f))),
-            "Cannot add UTF-8 IPTC keywords beside unmarked non-ASCII or escaped metadata; original preserved"
+            others
+                .clone()
+                .all(|d| !d.data.iter().any(|b| matches!(b, 0x1b | 0x0e | 0x0f))),
+            "Cannot add UTF-8 IPTC keywords beside escaped metadata; original preserved"
         );
+        if others.any(|d| std::str::from_utf8(d.data).is_err()) {
+            // The new words are written as the old texts are.
+            words = (tags.iter().map(|t| western(t)).collect::<Option<_>>()).context(
+                "This image has old IPTC texts (such as a caption) of which it does not say the character set, and these keywords cannot be written beside them; original preserved",
+            )?;
+            declare = false;
+        }
     }
     let mut out = Vec::new();
-    if !utf8 && needs_utf8 {
+    if declare {
         dataset(&mut out, 1, 90, UTF8)?;
     }
     if old.is_empty() {
@@ -230,8 +288,8 @@ fn edit_iim(old: &[u8], tags: &BTreeSet<String>) -> Result<Vec<u8>> {
     let mut inserted = false;
     for item in &items {
         if !inserted && item.record >= 2 && (item.record > 2 || item.number >= 25) {
-            for tag in tags {
-                dataset(&mut out, 2, 25, tag.as_bytes())?;
+            for word in &words {
+                dataset(&mut out, 2, 25, word)?;
             }
             inserted = true;
         }
@@ -240,8 +298,8 @@ fn edit_iim(old: &[u8], tags: &BTreeSet<String>) -> Result<Vec<u8>> {
         }
     }
     if !inserted {
-        for tag in tags {
-            dataset(&mut out, 2, 25, tag.as_bytes())?;
+        for word in &words {
+            dataset(&mut out, 2, 25, word)?;
         }
     }
     Ok(out)
@@ -264,6 +322,24 @@ pub struct Edited {
 }
 
 pub fn write(bodies: &[&[u8]], tags: &BTreeSet<String>) -> Result<Edited> {
+    let Some(whole) = joined(bodies) else {
+        let edited = edit(bodies, tags)?;
+        ensure!(
+            edited.bodies.iter().all(|body| body.len() <= SEGMENT),
+            "IPTC exceeds JPEG APP13 capacity; original preserved"
+        );
+        return Ok(edited);
+    };
+    let edited = edit(&[&whole], tags)?;
+    let bodies = edited.bodies[0][PHOTOSHOP.len()..]
+        .chunks(SEGMENT - PHOTOSHOP.len())
+        .map(|part| [PHOTOSHOP, part].concat())
+        .collect();
+    Ok(Edited { bodies, ..edited })
+}
+/// The most a JPEG segment takes.
+const SEGMENT: usize = 65533;
+fn edit(bodies: &[&[u8]], tags: &BTreeSet<String>) -> Result<Edited> {
     let parsed = bodies
         .iter()
         .map(|body| resources(body))
@@ -312,19 +388,11 @@ pub fn write(bodies: &[&[u8]], tags: &BTreeSet<String>) -> Result<Edited> {
                 resource(&mut out, r.prefix, new_data);
             }
         }
-        ensure!(
-            out.len() <= 65533,
-            "IPTC exceeds JPEG APP13 capacity; original preserved"
-        );
         rewritten.push(out);
     }
     if old.is_none() {
         let mut out = PHOTOSHOP.to_vec();
         resource(&mut out, b"8BIM\x04\x04\0\0", &iim);
-        ensure!(
-            out.len() <= 65533,
-            "IPTC exceeds JPEG APP13 capacity; original preserved"
-        );
         rewritten.push(out);
     }
     Ok(Edited {
@@ -336,6 +404,9 @@ pub fn write(bodies: &[&[u8]], tags: &BTreeSet<String>) -> Result<Edited> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn read(body: &[u8]) -> Result<Option<BTreeSet<String>>> {
+        super::read(&[body])
+    }
     fn words(values: &[&str]) -> BTreeSet<String> {
         values.iter().map(|s| s.to_string()).collect()
     }
@@ -356,6 +427,35 @@ mod tests {
         let cleared = write(&[&second.bodies[0]], &BTreeSet::new()).unwrap();
         assert_eq!(read(&cleared.bodies[0]).unwrap(), Some(BTreeSet::new()));
         assert!(write(&[], &BTreeSet::new()).unwrap().bodies.is_empty());
+    }
+    #[test]
+    fn resources_that_go_on_in_the_next_segment_are_read_and_written() {
+        let mut whole = PHOTOSHOP.to_vec();
+        let picture: Vec<u8> = (0..150_000u32).map(|n| (n % 251) as u8).collect();
+        resource(&mut whole, b"8BIM\x04\x0c\0\0", &picture);
+        let mut iim = Vec::new();
+        dataset(&mut iim, 2, 25, b"sky").unwrap();
+        resource(&mut whole, b"8BIM\x04\x04\0\0", &iim);
+        let split = |whole: &[u8]| -> Vec<Vec<u8>> {
+            let parts = whole[PHOTOSHOP.len()..].chunks(65_000);
+            parts.map(|part| [PHOTOSHOP, part].concat()).collect()
+        };
+        let parts = split(&whole);
+        let mut bodies: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(super::read(&bodies).unwrap(), Some(words(&["sky"])));
+        for tags in [words(&["järvi", "sky"]), words(&[])] {
+            let edit = write(&bodies, &tags).unwrap();
+            assert!(edit.bodies.iter().all(|b| b.len() <= SEGMENT));
+            let new: Vec<&[u8]> = edit.bodies.iter().map(Vec::as_slice).collect();
+            assert_eq!(super::read(&new).unwrap(), Some(tags));
+            let whole = joined(&new).unwrap();
+            assert_eq!(resources(&whole).unwrap()[0].data, picture);
+        }
+        // One is missing: nothing is guessed.
+        bodies.remove(1);
+        assert!(super::read(&bodies).is_err());
+        assert!(write(&bodies, &words(&["a"])).is_err());
     }
     #[test]
     fn preserve_named_odd_resources_extended_datasets_and_update_existing_digest() {
@@ -389,34 +489,58 @@ mod tests {
         );
     }
     #[test]
-    fn unmarked_ascii_is_readable_but_unknown_non_ascii_is_never_guessed() {
+    fn words_of_no_declared_character_set_are_read_and_replaced() {
         let mut iim = Vec::new();
         dataset(&mut iim, 2, 25, b"ASCII").unwrap();
         let ascii = body(&iim);
         assert_eq!(read(&ascii).unwrap(), Some(words(&["ASCII"])));
         let edit = write(&[&ascii], &words(&["järvi"])).unwrap();
         assert_eq!(read(&edit.bodies[0]).unwrap(), Some(words(&["järvi"])));
-        for raw in [b"j\xe4rvi".as_slice(), "järvi".as_bytes()] {
+        for raw in [b"j\xe4rvi \x96 5 \x80".as_slice(), "järvi – 5 €".as_bytes()] {
             let mut iim = Vec::new();
             dataset(&mut iim, 2, 25, raw).unwrap();
-            let ambiguous = body(&iim);
-            assert!(read(&ambiguous)
-                .unwrap_err()
-                .to_string()
-                .contains("ambiguous"));
-            assert!(write(&[&ambiguous], &BTreeSet::new()).is_err());
+            let old = body(&iim);
+            assert_eq!(read(&old).unwrap(), Some(words(&["järvi – 5 €"])));
+            for tags in [words(&[]), words(&["järvi – 5 €", "日本"]), words(&["a"])] {
+                let edit = write(&[&old], &tags).unwrap();
+                assert_eq!(read(&edit.bodies[0]).unwrap(), Some(tags));
+            }
         }
+        for text in ["järvi", "Šakki „1“ – 5 €", "a", "ÿ\u{a0}"] {
+            assert_eq!(undeclared(&western(text).unwrap()), text);
+        }
+        // Not of that set, and what would be read as something else.
+        assert_eq!(western("日本"), None);
+        assert_eq!(western("Ã¤"), None);
     }
     #[test]
     fn legacy_caption_is_not_reinterpreted_by_a_new_charset() {
         // ISO-2022 escape/shift sequences can be entirely 7-bit: ASCII byte
         // admission alone must not reinterpret them as ordinary UTF-8 text.
-        for caption in [b"ol\xe9".as_slice(), b"\x1b$B;3\x1b(B", b"\x0eAB\x0f"] {
+        let captions = [
+            b"ol\xe9".as_slice(),
+            "olé".as_bytes(),
+            b"\x1b$B;3\x1b(B",
+            b"\x0eAB\x0f",
+        ];
+        for (n, caption) in captions.into_iter().enumerate() {
             let mut iim = Vec::new();
             dataset(&mut iim, 2, 25, b"old").unwrap();
             dataset(&mut iim, 2, 120, caption).unwrap();
             let original = body(&iim);
-            assert!(write(&[&original], &words(&["ää"])).is_err());
+            // As the caption is; or said to be UTF-8, if the caption is.
+            let more = write(&[&original], &words(&["ää"]));
+            assert_eq!(more.is_ok(), n < 2);
+            if let Ok(more) = more {
+                assert_eq!(read(&more.bodies[0]).unwrap(), Some(words(&["ää"])));
+                let parsed = resources(&more.bodies[0]).unwrap();
+                let fields = datasets(parsed[0].data).unwrap();
+                assert_eq!(utf8_declared(&fields).unwrap(), n == 1);
+                let kept = fields.iter().find(|d| d.number == 120).unwrap();
+                assert_eq!(kept.data, caption);
+            }
+            let japanese = write(&[&original], &words(&["日本"]));
+            assert_eq!(japanese.is_ok(), n == 1);
             let ascii = write(&[&original], &words(&["new"])).unwrap();
             let parsed = resources(&ascii.bodies[0]).unwrap();
             let fields = datasets(parsed[0].data).unwrap();

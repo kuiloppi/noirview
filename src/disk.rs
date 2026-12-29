@@ -282,10 +282,17 @@ mod tests {
         });
         assert_eq!(read.join().unwrap(), 1000);
         drop(held);
-        set_grid_demand(3);
-        let t = Instant::now();
-        yield_to_grid(Duration::from_millis(30));
-        assert!(t.elapsed() >= Duration::from_millis(30));
+        // (Tests that draw whole frames at the same time set the demand too.)
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            set_grid_demand(3);
+            let t = Instant::now();
+            yield_to_grid(Duration::from_millis(30));
+            if t.elapsed() >= Duration::from_millis(30) {
+                break;
+            }
+            assert!(Instant::now() < end, "never waited");
+        }
         set_grid_demand(0);
         let t = Instant::now();
         yield_to_grid(Duration::from_secs(5));

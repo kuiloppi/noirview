@@ -366,6 +366,10 @@ impl World {
     /// by it the mark is found after a rename.
     fn saved_marks_are_whole(&self) -> Result<(), String> {
         let library = self.dir.path().join("data/library.sqlite3");
+        if !library.exists() {
+            // Closed before it was read for the first time.
+            return Ok(());
+        }
         let lacking = (|| -> rusqlite::Result<Vec<String>> {
             let c = rusqlite::Connection::open(library)?;
             let mut q = c.prepare(
@@ -454,6 +458,8 @@ impl World {
         if self.damage {
             // (A list of folders is known by the library alone.)
             folder = folder.or(last.1.iter().flatten().next().map(|(f, _)| f.clone()));
+            // (Closed before the first one was open.)
+            folder = folder.or(Some(self.dir.path().join("photos")));
             self.damage_own_files();
         } else {
             self.saved_marks_are_whole()?;
@@ -578,6 +584,7 @@ impl World {
         }
     }
     fn note(&mut self, text: String) {
+        crate::fuzz::doing(Some(&text));
         self.log.push_back(text);
     }
     fn make(&mut self, folder: &str) {
@@ -685,6 +692,7 @@ impl World {
         self.outside = outside;
     }
     fn run(&mut self, events: Vec<egui::Event>) {
+        crate::fuzz::doing(None);
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
             time: Some(self.began.elapsed().as_secs_f64()),
@@ -1629,9 +1637,14 @@ impl World {
             let mark = now.rating.and_then(Mark::from_rating);
             if v.lib.mark(path) != mark && v.lib.settings.marks_in_images {
                 return Err(format!(
-                    "mark of {path:?}: {:?}, in the file {:?}",
+                    "mark of {path:?}: {:?}, in the file {:?} (known there {:?}, waiting {:?}, image {:?}, in another's place {:?}, restored {})",
                     v.lib.mark(path),
-                    now.rating
+                    now.rating,
+                    v.lib.ratings.get(path),
+                    v.mark_pending.get(path),
+                    self.id(path),
+                    self.replacing,
+                    self.restored,
                 ));
             }
             if meta.elite && !meta.favorite {
@@ -1733,7 +1746,7 @@ impl World {
             let v = &self.v;
             // What Select all (view) takes is what the tiles show.
             let drawn = |p: &PathBuf| v.grid_tiles.iter().any(|(_, t)| t == p);
-            if v.grid_viewer.is_none() && !v.move_grid_all() && !shown.iter().all(drawn) {
+            if v.grid_viewer.is_none() && !shown.iter().all(drawn) {
                 return Err(format!("the page's {shown:?} on screen {:?}", v.grid_tiles));
             }
             let once: BTreeSet<_> = page.iter().collect();

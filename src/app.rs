@@ -653,6 +653,30 @@ struct TagControl {
     /// Images written or skipped, ever.
     processed: AtomicU64,
     marks: Mutex<MarkWrites>,
+    rewrites: Mutex<Rewrites>,
+}
+/// Images NoirView itself wrote a moment ago (keywords or a mark: the picture
+/// is the same), each with what the file was and became.
+#[derive(Default)]
+struct Rewrites {
+    of: HashMap<PathBuf, Vec<(crate::imaging::Stamp, crate::imaging::Stamp)>>,
+    order: std::collections::VecDeque<(Instant, PathBuf)>,
+}
+impl Rewrites {
+    fn add(&mut self, path: &Path, was: crate::imaging::Stamp, is: crate::imaging::Stamp) {
+        // The folder's notice of them comes within a second or so.
+        while (self.order.front()).is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(30)) {
+            let (_, old) = self.order.pop_front().unwrap();
+            if let Some(of) = self.of.get_mut(&old) {
+                of.remove(0);
+                if of.is_empty() {
+                    self.of.remove(&old);
+                }
+            }
+        }
+        self.of.entry(path.into()).or_default().push((was, is));
+        self.order.push_back((Instant::now(), path.into()));
+    }
 }
 /// Marks being written to images that may be moved or deleted at any time.
 #[derive(Default)]
@@ -663,6 +687,9 @@ struct MarkWrites {
     writing: Option<PathBuf>,
 }
 impl TagControl {
+    fn rewrites(&self) -> std::sync::MutexGuard<'_, Rewrites> {
+        self.rewrites.lock().unwrap_or_else(|e| e.into_inner())
+    }
     /// No mark is written to `paths` until `release_marks`.
     fn hold_marks(&self, paths: impl Iterator<Item = PathBuf>) {
         let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
@@ -5239,11 +5266,15 @@ impl Viewer {
                 }
                 Update::ImagesChangedAll => {
                     self.images.invalidate();
+                    self.animation_player.changed(None);
                     self.generation = None;
                     self.magnifier.reset();
                 }
                 Update::ImagesChanged(paths) => {
-                    self.images.invalidate_paths(&paths);
+                    let rewrites = self.tag_control.rewrites();
+                    let paths = self.images.files_changed(paths, &rewrites.of);
+                    drop(rewrites);
+                    self.animation_player.changed(Some(&paths));
                     // Its prompt too: made again under the same name.
                     self.generation.take_if(|(p, _)| paths.contains(p));
                     if self.current.as_ref().is_some_and(|p| paths.contains(p)) {
@@ -6680,12 +6711,16 @@ impl Viewer {
                         let rewrite = |write: &dyn Fn() -> anyhow::Result<Wrote>| {
                             let kept: Vec<_> =
                                 job.caches.iter().map(|c| c.before_rewrite(&p)).collect();
+                            let was = crate::imaging::file_stamp(&p);
                             let written = write()?;
                             // Only the metadata changed: the thumbnails and
                             // first views made of it stay. (Written beside
                             // the image: they are current, or the image is
                             // another program's new one.)
                             if written == Wrote::Image {
+                                if let Some((was, is)) = was.zip(crate::imaging::file_stamp(&p)) {
+                                    control.rewrites().add(&p, was, is);
+                                }
                                 for (cache, before) in job.caches.iter().zip(kept) {
                                     cache.after_rewrite(before);
                                 }
@@ -28840,6 +28875,57 @@ mod tests {
         let marks: Vec<_> = images.iter().map(|p| v.lib.mark(p)).collect();
         assert_eq!(marks, [Some(Mark::Elite), Some(Mark::Elite), None, None]);
         assert!(v.lib.marks_not_in_images().is_empty());
+    }
+    /// The image on screen is not read again (seen blurred meanwhile) because
+    /// NoirView wrote its mark in the file.
+    #[test]
+    fn an_image_stays_sharp_while_its_mark_is_saved() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::model::real_path(dir.path()).join("photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("large.jpg");
+        let (w, h) = (6000u32, 4000u32);
+        let pixels: Vec<u8> = (0..w * h * 3)
+            .map(|i| ((i / 3 % w) / 24 + (i / 3 / w) / 16 + i % 3 * 20) as u8)
+            .collect();
+        jpeg_encoder::Encoder::new_file(&path, 90)
+            .unwrap()
+            .encode(&pixels, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let mut v = started(&ctx, &data_store(dir.path()));
+        v.open_request(folder.clone(), false, None);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |v: &mut Viewer| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 820.))),
+                max_texture_side: Some(8192),
+                focused: true,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| eframe::App::update(v, ctx, &mut frame));
+            std::thread::sleep(Duration::from_millis(4));
+            v.images
+                .display_texture(&path, true)
+                .map(|(_, _, full)| full)
+        };
+        let end = Instant::now() + Duration::from_secs(30);
+        while run(&mut v) != Some(true) || v.index_progress.is_some() {
+            assert!(Instant::now() < end, "never shown");
+        }
+        v.mark_paths(std::slice::from_ref(&path), false, true);
+        let start = Instant::now();
+        let mut seen: Vec<(Duration, Option<bool>)> = vec![];
+        while start.elapsed() < Duration::from_secs(2) {
+            let now = run(&mut v);
+            if seen.last().is_none_or(|(_, last)| *last != now) {
+                seen.push((start.elapsed(), now));
+            }
+        }
+        println!("{seen:?}");
+        assert_eq!(stars(&path), Some(4));
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].1, Some(true));
     }
     /// An image that cannot be written keeps its mark in the library.
     #[test]

@@ -32,6 +32,8 @@ pub struct Prepared {
     pub color: egui::ColorImage,
     pub dimensions: [u32; 2],
     pub warning: Option<String>,
+    /// The file it was read from.
+    pub stamp: Option<crate::imaging::Stamp>,
 }
 pub struct Loaded {
     pub request: Arc<Request>,
@@ -674,6 +676,7 @@ mod tests {
             color: egui::ColorImage::new([bytes / 4, 1], egui::Color32::WHITE),
             dimensions: [bytes as u32 / 4, 1],
             warning: None,
+            stamp: None,
         })
     }
     #[test]

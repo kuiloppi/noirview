@@ -21,6 +21,34 @@ pub fn trace(what: String) {
 pub fn traced() -> Vec<String> {
     TRACE.take()
 }
+/// What was done last and when, for the case that it never ends.
+static DOING: std::sync::Mutex<Option<(Instant, std::collections::VecDeque<String>)>> =
+    std::sync::Mutex::new(None);
+/// Something is done (`what`), or goes on (`None`).
+pub fn doing(what: Option<&str>) {
+    let mut doing = DOING.lock().unwrap();
+    let Some((at, last)) = doing.as_mut() else {
+        *doing = Some((Instant::now(), Default::default()));
+        drop(doing);
+        // Tells what it was when nothing more has happened for a while.
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Some((at, last)) = &*DOING.lock().unwrap() {
+                if at.elapsed() > Duration::from_secs(40) {
+                    println!("nothing for {:?} after {last:#?}", at.elapsed());
+                }
+            }
+        });
+        return;
+    };
+    *at = Instant::now();
+    if let Some(what) = what {
+        last.push_back(what.into());
+        if last.len() > 12 {
+            last.pop_front();
+        }
+    }
+}
 pub fn seconds() -> Duration {
     let set = std::env::var("NOIRVIEW_FUZZ_SECONDS").ok();
     Duration::from_secs(set.and_then(|s| s.parse().ok()).unwrap_or(20))

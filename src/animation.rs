@@ -218,6 +218,8 @@ enum Message {
 
 struct Playback {
     path: PathBuf,
+    /// The budget, colour and filter it was made with.
+    made: (usize, bool, egui::TextureOptions),
     frames: Vec<(egui::TextureHandle, Duration)>,
     rx: mpsc::Receiver<Message>,
     cancel: Arc<AtomicBool>,
@@ -317,8 +319,9 @@ impl Player {
             self.playing = None;
             return (None, None);
         }
-        if self.playing.as_ref().is_none_or(|p| p.path != path) {
-            self.playing = Some(start(ctx, path, budget_mb << 20, colour, filter));
+        let made = (budget_mb << 20, colour, filter);
+        if (self.playing.as_ref()).is_none_or(|p| p.path != path || p.made != made) {
+            self.playing = Some(start(ctx, path, made));
         }
         let playback = self.playing.as_mut().unwrap();
         let note = playback.receive();
@@ -326,6 +329,12 @@ impl Player {
             ctx.request_repaint_after(wait);
         }
         (playback.texture(), note)
+    }
+    /// `paths` are other images now (`None`: any can be): one that plays is
+    /// read again, also when it was too short or damaged before.
+    pub fn changed(&mut self, paths: Option<&[PathBuf]>) {
+        self.playing
+            .take_if(|p| paths.is_none_or(|paths| paths.contains(&p.path)));
     }
     /// Frees the frames when no big image asked for them this frame.
     pub fn end_frame(&mut self) {
@@ -335,13 +344,8 @@ impl Player {
     }
 }
 
-fn start(
-    ctx: &egui::Context,
-    path: &Path,
-    budget: usize,
-    colour: bool,
-    filter: egui::TextureOptions,
-) -> Playback {
+fn start(ctx: &egui::Context, path: &Path, made: (usize, bool, egui::TextureOptions)) -> Playback {
+    let (budget, colour, filter) = made;
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let (thread_ctx, thread_path, thread_cancel) = (ctx.clone(), path.to_owned(), cancel.clone());
@@ -373,6 +377,7 @@ fn start(
         });
     Playback {
         path: path.to_owned(),
+        made,
         frames: Vec::new(),
         rx,
         cancel,
@@ -656,6 +661,7 @@ mod tests {
             .collect();
         Playback {
             path: "a.gif".into(),
+            made: (0, true, egui::TextureOptions::LINEAR),
             frames,
             rx,
             cancel: Arc::default(),
@@ -718,6 +724,45 @@ mod tests {
         assert!(twice.texture().is_some());
     }
 
+    /// A file still being written, then whole, then another one under the name.
+    #[test]
+    fn a_changed_file_plays_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.gif");
+        write_gif(&path, &[(10, 50), (200, 50)], 8);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        let ctx = egui::Context::default();
+        let mut player = Player::default();
+        let filter = egui::TextureOptions::LINEAR;
+        let mut plays = |changed: Option<&Path>, colour: bool| {
+            if let Some(path) = changed {
+                player.changed(Some(&[path.to_path_buf()]));
+            }
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let now = Instant::now();
+                let (frame, note) = player.frame(&ctx, &path, 64, colour, filter, now);
+                let playing = player.playing.as_ref().unwrap();
+                if note.is_some() || playing.stopped || playing.complete {
+                    return (frame.is_some(), playing.frames.len());
+                }
+                assert!(now < end);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert!(!plays(None, true).0);
+        std::fs::write(&path, &whole).unwrap();
+        // (Another image changed: nothing to do with this one.)
+        assert!(!plays(Some(Path::new("b.gif")), true).0);
+        assert_eq!(plays(Some(&path), true), (true, 2));
+        write_gif(&path, &[(10, 50), (200, 50), (90, 50)], 8);
+        assert_eq!(plays(None, true), (true, 2));
+        assert_eq!(plays(Some(&path), true), (true, 3));
+        // The settings it was made with changed.
+        write_gif(&path, &[(10, 50), (200, 50)], 8);
+        assert_eq!(plays(None, false), (true, 2));
+    }
     #[test]
     fn player_plays_a_real_gif_and_frees_it_when_not_shown() {
         let dir = tempfile::tempdir().unwrap();

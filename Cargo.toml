@@ -1,6 +1,6 @@
 [package]
 name = "noirview"
-version = "0.1.185"
+version = "0.1.186"
 edition = "2021"
 rust-version = "1.89"
 description = "A quiet, GPU-rendered image viewer for Windows"
@@ -44,6 +44,7 @@ jpeg-decoder = { version = "0.3.2", default-features = false }
 md5 = "0.8"
 fast_image_resize = "6.1.0"
 flate2 = "1"
+memchr = "2"
 # Embedded colour profiles (ICC) to sRGB (`src/colour.rs`).
 qcms = "0.3"
 # The fonts of Windows for characters the program's own do not have

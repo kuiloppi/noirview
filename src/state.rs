@@ -809,9 +809,11 @@ impl Patch {
             written.extend(write_photo(&tx, path, meta.as_ref())?);
         }
         for (id, record) in &self.marks {
-            // (Let go when the file was saved, and found to be the same.)
-            let same = record.is_none() && written.contains(id);
-            if !rebound.contains(id) && !same {
+            // Let go when the file was saved: that is done above, or the
+            // file was found to be the same. One that has a place is there,
+            // also when the file has been renamed since it was saved.
+            let done = rebound.contains(id) || written.contains(id);
+            if record.is_some() || !done {
                 write_mark(&tx, id, record.as_ref())?;
             }
         }

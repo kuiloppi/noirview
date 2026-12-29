@@ -143,6 +143,11 @@ impl TrackedMarks {
             self.records.remove(&id);
         }
     }
+    /// What is known of `id` here is saved again (the library has something
+    /// else).
+    pub fn save_again(&mut self, id: &str) {
+        self.changed.insert(id.into());
+    }
     pub fn clear_changes(&mut self) {
         self.changed.clear();
     }
@@ -639,7 +644,11 @@ impl Plan {
             .map(|(old, new)| (old.path.clone(), new.path.clone()))
             .collect()
     }
+    /// Err: something changed here after the plan was asked for, or the
+    /// library had something else to begin with. What differs is saved again,
+    /// so that the next plan is made of what is known here.
     pub fn apply(self, lib: &mut Library) -> Result<usize, ()> {
+        let mut differs = false;
         for (path, expected) in &self.guard {
             let actual = lib.photos.get(path);
             let matches = match (actual, expected.as_ref()) {
@@ -658,14 +667,19 @@ impl Plan {
                 }
             };
             if !matches {
-                return Err(());
+                lib.photos.save_again(path);
+                differs = true;
             }
         }
         for (id, (expected, _)) in &self.marks {
             if lib.tracked_marks.get(id).is_some() && lib.tracked_marks.get(id) != expected.as_ref()
             {
-                return Err(());
+                lib.tracked_marks.save_again(id);
+                differs = true;
             }
+        }
+        if differs {
+            return Err(());
         }
         for (path, (_, value)) in self.photos {
             if let Some(mut meta) = value {

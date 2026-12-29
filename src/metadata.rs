@@ -106,7 +106,8 @@ fn merge_xmp(old: Option<&[u8]>, edit: Edit) -> Result<Vec<u8>> {
         name::ResolveResult,
         NsReader, Writer,
     };
-    let base=b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'/></rdf:RDF></x:xmpmeta>";
+    // In its wrapper, by which some programs look for it.
+    let base = "<?xpacket begin='\u{feff}' id='W5M0MpCehiHzreSzNTczkc9d'?><x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:dc='http://purl.org/dc/elements/1.1/'/></rdf:RDF></x:xmpmeta><?xpacket end='w'?>".as_bytes();
     // An empty keyword file has nothing to keep.
     let input = old.filter(|o| !o.trim_ascii().is_empty()).unwrap_or(base);
     Element::parse(input).context("Existing XMP is malformed; no changes were made")?;
@@ -130,7 +131,8 @@ fn merge_xmp(old: Option<&[u8]>, edit: Edit) -> Result<Vec<u8>> {
         Ok(())
     }
     fn added(writer: &mut Writer<Vec<u8>>, edit: Edit) -> Result<()> {
-        if let Some(tags) = edit.tags {
+        // (An empty list is not what other programs expect.)
+        if let Some(tags) = edit.tags.filter(|tags| !tags.is_empty()) {
             subject(writer, tags)?;
         }
         if let Some(rating) = edit.rating {
@@ -140,6 +142,16 @@ fn merge_xmp(old: Option<&[u8]>, edit: Edit) -> Result<Vec<u8>> {
             writer.write_event(Event::Text(BytesText::new(&rating.to_string())))?;
             writer.write_event(Event::End(BytesEnd::new("xmp:Rating")))?;
         }
+        Ok(())
+    }
+    // For a packet that describes nothing yet.
+    fn description(writer: &mut Writer<Vec<u8>>, edit: Edit) -> Result<()> {
+        let mut start = BytesStart::new("rdf:Description");
+        start.push_attribute(("xmlns:rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"));
+        start.push_attribute(("rdf:about", ""));
+        writer.write_event(Event::Start(start))?;
+        added(writer, edit)?;
+        writer.write_event(Event::End(BytesEnd::new("rdf:Description")))?;
         Ok(())
     }
     loop {
@@ -200,6 +212,18 @@ fn merge_xmp(old: Option<&[u8]>, edit: Edit) -> Result<Vec<u8>> {
             Event::Start(e) => {
                 let e = unrated(e.into_owned())?;
                 writer.write_event(Event::Start(e))?;
+            }
+            Event::Empty(e) if !inserted && rdf && e.local_name().as_ref() == b"RDF" => {
+                let end = e.to_end().into_owned();
+                writer.write_event(Event::Start(e.borrow()))?;
+                description(&mut writer, edit)?;
+                writer.write_event(Event::End(end))?;
+                inserted = true;
+            }
+            Event::End(e) if !inserted && rdf && e.local_name().as_ref() == b"RDF" => {
+                description(&mut writer, edit)?;
+                writer.write_event(Event::End(e))?;
+                inserted = true;
             }
             Event::Empty(e) => {
                 let e = unrated(e.into_owned())?;
@@ -395,6 +419,90 @@ fn jpeg_parts(data: &[u8]) -> Result<(Vec<JpegSegment<'_>>, &[u8])> {
         i += len;
     }
 }
+const MPF: &[u8] = b"MPF\0";
+/// Phones and cameras keep other pictures after the main one (the light of an
+/// HDR photo, a preview) and tell in an MPF segment how far from it they are.
+/// `new` is `old` with other metadata before the picture: they are told anew.
+/// Those told wrong in `old` (as versions before 0.1.186 left them) are found.
+fn tell_other_pictures(old: &[u8], new: &mut [u8]) -> Result<()> {
+    let places = |data: &[u8]| -> Result<Vec<std::ops::Range<usize>>> {
+        let (parts, _) = jpeg_parts(data)?;
+        let parts = parts.iter();
+        Ok(parts
+            .filter(|p| p.marker == 0xe2 && p.body.starts_with(MPF))
+            .map(|p| {
+                let start = p.body.as_ptr() as usize - data.as_ptr() as usize;
+                start + MPF.len()..start + p.body.len()
+            })
+            .collect())
+    };
+    for (was, is) in places(old)?.into_iter().zip(places(new)?) {
+        let Some((little, entries)) = mpf_entries(&old[was.clone()]) else {
+            continue;
+        };
+        let number = |at: usize| {
+            let bytes = old[was.start + at..][..4].try_into().unwrap();
+            if little {
+                u32::from_le_bytes(bytes)
+            } else {
+                u32::from_be_bytes(bytes)
+            }
+        };
+        // The main picture is at 0.
+        let others: Vec<usize> = (entries.iter())
+            .map(|e| number(e + 8) as usize)
+            .filter(|o| *o != 0)
+            .collect();
+        let Some(last) = others.iter().max() else {
+            continue;
+        };
+        let late = (0..old.len().saturating_sub(was.start + last))
+            .find(|late| {
+                (others.iter()).all(|o| old[was.start + o + late..].starts_with(b"\xff\xd8\xff"))
+            })
+            .unwrap_or(0);
+        // What follows the metadata is as far from the end as it was.
+        let grown = late as i64 + new.len() as i64 - old.len() as i64;
+        let nearer = is.start as i64 - was.start as i64;
+        for e in entries {
+            let (at, by) = match number(e + 8) {
+                0 => (e + 4, grown),
+                _ => (e + 8, grown - nearer),
+            };
+            let value = u32::try_from(i64::from(number(at)) + by)?;
+            let bytes = if little {
+                value.to_le_bytes()
+            } else {
+                value.to_be_bytes()
+            };
+            new[is.start + at..][..4].copy_from_slice(&bytes);
+        }
+    }
+    Ok(())
+}
+/// Where the entries (of 16 bytes) of an MPF segment's pictures begin, and
+/// whether its numbers are little-endian.
+fn mpf_entries(tiff: &[u8]) -> Option<(bool, Vec<usize>)> {
+    let little = tiff.starts_with(b"II*\0");
+    if !little && !tiff.starts_with(b"MM\0*") {
+        return None;
+    }
+    let number = |at: usize, length: usize| {
+        let bytes = tiff.get(at..at.checked_add(length)?)?;
+        let add = |sum: usize, b: &u8| sum << 8 | usize::from(*b);
+        Some(if little {
+            bytes.iter().rev().fold(0, add)
+        } else {
+            bytes.iter().fold(0, add)
+        })
+    };
+    let start = number(4, 4)?;
+    let mut fields = (0..number(start, 2)?).map(|n| start + 2 + n * 12);
+    let field = fields.find(|at| number(*at, 2) == Some(0xb002))?;
+    let (length, first) = (number(field + 4, 4)?, number(field + 8, 4)?);
+    tiff.get(first..first.checked_add(length)?)?;
+    Some((little, (0..length / 16).map(|n| first + n * 16).collect()))
+}
 fn jpeg_app1(out: &mut Vec<u8>, body: &[u8]) -> Result<()> {
     jpeg_app(out, 0xe1, body)
 }
@@ -496,7 +604,7 @@ fn png_stream(reader: &mut (impl std::io::Read + std::io::Seek)) -> Result<Optio
     }
 }
 /// Why a JPEG with two blocks of `kind` has no readable keywords, and what helps.
-fn twice(kind: &str) -> String {
+pub fn twice(kind: &str) -> String {
     format!("This JPEG has two {kind} blocks, so its keywords are left alone: which ones are right is not known. Saving it again in an image editor usually fixes that")
 }
 fn jpeg_stream(
@@ -510,7 +618,7 @@ fn jpeg_stream(
     let mut xmp = None;
     let mut tags = BTreeSet::new();
     let mut exif_seen = false;
-    let mut iptc_seen = false;
+    let mut photoshop = vec![];
     let mut metadata_bytes = 0;
     loop {
         let mut marker = [0; 2];
@@ -520,6 +628,8 @@ fn jpeg_stream(
             reader.read_exact(&mut marker[1..])?;
         }
         if marker[1] == 0xda || marker[1] == 0xd9 {
+            let photoshop: Vec<&[u8]> = photoshop.iter().map(Vec::as_slice).collect();
+            tags.extend(crate::iptc::read(&photoshop)?.into_iter().flatten());
             return Ok((xmp, tags));
         }
         if marker[1] == 0x01 || (0xd0..=0xd7).contains(&marker[1]) {
@@ -541,11 +651,7 @@ fn jpeg_stream(
             let body = bounded_xmp(reader, length - 2)?;
             if marker[1] == 0xed {
                 if body.starts_with(crate::iptc::PHOTOSHOP) {
-                    if let Some(words) = crate::iptc::read(&body)? {
-                        ensure!(!iptc_seen, "{}", twice("IPTC"));
-                        iptc_seen = true;
-                        tags.extend(words);
-                    }
+                    photoshop.push(body);
                 }
             } else if body.starts_with(JPEG_XMP) {
                 ensure!(xmp.is_none(), "{}", twice("XMP"));
@@ -755,6 +861,7 @@ fn payload<'a>(ext: &str, data: &'a [u8]) -> Result<Vec<&'a [u8]>> {
             parts
                 .iter()
                 .filter(|p| p.marker != 0xe1 || !p.body.starts_with(JPEG_XMP))
+                .filter(|p| p.marker != 0xe2 || !p.body.starts_with(MPF))
                 .map(|p| p.raw)
                 .chain([scan])
                 .collect()
@@ -803,9 +910,12 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
             let mut body = XMP_KEY.as_bytes().to_vec();
             body.extend_from_slice(&[0, 0, 0, 0, 0]);
             body.extend_from_slice(&xmp);
+            // Before the picture: some programs look no further.
+            let mut written = false;
             for (kind, data) in parts {
-                if kind == b"IEND" {
+                if !written && (kind == b"IDAT" || kind == b"IEND") {
                     chunk(&mut out, b"iTXt", &body);
+                    written = true;
                 }
                 if kind == b"iTXt"
                     && data.starts_with(XMP_KEY.as_bytes())
@@ -867,13 +977,10 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
                     && p.marker == 0xed
                     && p.body.starts_with(crate::iptc::PHOTOSHOP)
                 {
-                    jpeg_app(
-                        &mut out,
-                        0xed,
-                        photoshop_out
-                            .next()
-                            .context("Missing prepared Photoshop resource")?,
-                    )?;
+                    // (Resources of several segments can fit in fewer.)
+                    if let Some(body) = photoshop_out.next() {
+                        jpeg_app(&mut out, 0xed, body)?;
+                    }
                 } else {
                     out.extend_from_slice(p.raw);
                 }
@@ -888,6 +995,7 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
                 jpeg_app(&mut out, 0xed, body)?;
             }
             out.extend_from_slice(scan);
+            tell_other_pictures(&original, &mut out)?;
             Some(out)
         }
         "webp" => {
@@ -1434,7 +1542,7 @@ mod tests {
                 .iter()
                 .find(|p| p.marker == 0xed && p.body.starts_with(crate::iptc::PHOTOSHOP))
                 .unwrap();
-            assert_eq!(crate::iptc::read(iptc.body).unwrap(), Some(tags.clone()));
+            assert_eq!(crate::iptc::read(&[iptc.body]).unwrap(), Some(tags.clone()));
             assert!(iptc
                 .body
                 .windows("Säilytä kuvateksti".len())
@@ -1499,22 +1607,18 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), data);
     }
     #[test]
-    fn ambiguous_malformed_duplicate_and_oversized_iptc_preserve_image_and_sidecar() {
+    fn unknown_malformed_duplicate_and_oversized_iptc_preserve_image_and_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("iptc.jpg");
         let original = include_bytes!("../tests/fixtures/iptc-keywords.jpg");
         let (parts, scan) = jpeg_parts(original).unwrap();
         let body = parts.iter().find(|p| p.marker == 0xed).unwrap().body;
-        // Strip the UTF-8 declaration without changing byte lengths: an unknown
-        // dataset retains its bytes but no longer declares a character set.
-        let mut ambiguous = body.to_vec();
-        let charset = ambiguous
-            .windows(3)
-            .position(|w| w == [0x1c, 1, 90])
-            .unwrap();
-        ambiguous[charset + 2] = 89;
+        // A character set that is not known here.
+        let mut unknown = body.to_vec();
+        let charset = unknown.windows(3).position(|w| w == [0x1c, 1, 90]).unwrap();
+        unknown[charset + 7] = b'A';
         for bodies in [
-            vec![ambiguous.as_slice()],
+            vec![unknown.as_slice()],
             vec![&body[..body.len() - 1]],
             vec![body, body],
             vec![body],
@@ -1610,6 +1714,147 @@ mod tests {
                     .position(|e| *e == ext)
                     .unwrap())
             );
+        }
+    }
+    /// The light of an HDR photo is found after a save, also where an earlier
+    /// version left it told wrong.
+    #[test]
+    fn the_other_pictures_of_a_jpeg_are_found_after_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hdr.jpg");
+        jpeg(&path);
+        let main = fs::read(&path).unwrap();
+        for little in [true, false] {
+            let u16s = |n: u16| {
+                if little {
+                    n.to_le_bytes()
+                } else {
+                    n.to_be_bytes()
+                }
+            };
+            let u32s = |n: u32| {
+                if little {
+                    n.to_le_bytes()
+                } else {
+                    n.to_be_bytes()
+                }
+            };
+            // Two others after the main picture, told from the segment.
+            let segment = |main_size: u32, others: [u32; 2]| {
+                let mut body = MPF.to_vec();
+                body.extend(if little { b"II*\0" } else { b"MM\0*" });
+                body.extend(u32s(8));
+                body.extend(u16s(1));
+                body.extend(u16s(0xb002));
+                body.extend(u16s(7));
+                body.extend(u32s(48));
+                body.extend(u32s(26));
+                body.extend(u32s(0));
+                for (size, offset) in [(main_size, 0), (9, others[0]), (9, others[1])] {
+                    body.extend([0; 4]);
+                    body.extend(u32s(size));
+                    body.extend(u32s(offset));
+                    body.extend([0; 4]);
+                }
+                body
+            };
+            let others = [b"\xff\xd8\xffFIRST!".as_slice(), b"\xff\xd8\xffOTHER!"];
+            let size = 4 + segment(0, [0; 2]).len();
+            let end = main.len() + size;
+            // (The segment is the first one: its TIFF part begins at 10.)
+            let make = |wrong: u32| {
+                let at = end as u32 - 10 - wrong;
+                let mut data = main[..2].to_vec();
+                jpeg_app(&mut data, 0xe2, &segment(end as u32 - wrong, [at, at + 9])).unwrap();
+                data.extend_from_slice(&main[2..]);
+                data.extend_from_slice(&others.concat());
+                data
+            };
+            // Where the pictures are, by the file itself.
+            let told = |data: &[u8]| {
+                let place = data.windows(4).position(|w| w == MPF).unwrap() + 4;
+                let (_, entries) = mpf_entries(&data[place..]).unwrap();
+                let number = |at: usize| {
+                    let bytes = data[place + at..][..4].try_into().unwrap();
+                    if little {
+                        u32::from_le_bytes(bytes) as usize
+                    } else {
+                        u32::from_be_bytes(bytes) as usize
+                    }
+                };
+                assert_eq!(data.len(), number(entries[0] + 4) + 18);
+                for (entry, other) in entries[1..].iter().zip(others) {
+                    assert_eq!(&data[place + number(entry + 8)..][..9], other);
+                }
+            };
+            told(&make(0));
+            for wrong in [0, 40] {
+                fs::write(&path, make(wrong)).unwrap();
+                write_mark(&path, Some(crate::ratings::Mark::Elite)).unwrap();
+                told(&fs::read(&path).unwrap());
+                write(&path, &BTreeSet::from(["järvi".into()])).unwrap();
+                told(&fs::read(&path).unwrap());
+                write(&path, &BTreeSet::new()).unwrap();
+                told(&fs::read(&path).unwrap());
+            }
+        }
+    }
+    #[test]
+    fn a_jpeg_with_photoshop_data_in_many_segments_takes_keywords_and_a_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        jpeg(&path);
+        let main = fs::read(&path).unwrap();
+        let name = crate::iptc::PHOTOSHOP;
+        // A path of 150 000 bytes, then the caption "old".
+        let mut data = b"8BIM\x07\xd0\0\0".to_vec();
+        data.extend(150_000u32.to_be_bytes());
+        data.resize(data.len() + 150_000, 5);
+        data.extend(b"8BIM\x04\x04\0\0\0\0\0\x08\x1c\x02\x78\0\x03old");
+        let mut image = main[..2].to_vec();
+        for part in data.chunks(65_519) {
+            jpeg_app(&mut image, 0xed, &[name, part].concat()).unwrap();
+        }
+        image.extend_from_slice(&main[2..]);
+        fs::write(&path, image).unwrap();
+        write_mark(&path, Some(crate::ratings::Mark::Favorite)).unwrap();
+        for tags in [BTreeSet::from(["järvi".to_string()]), BTreeSet::new()] {
+            write(&path, &tags).unwrap();
+            let found = read_all(&path).unwrap();
+            assert_eq!((found.tags, found.rating), (tags, Some(4)));
+            let image = fs::read(&path).unwrap();
+            let (parts, _) = jpeg_parts(&image).unwrap();
+            let kept: Vec<u8> = (parts.iter())
+                .filter_map(|p| p.body.strip_prefix(name))
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(kept[..150_012], data[..150_012]);
+            assert!(kept.windows(8).any(|w| w == b"\x1c\x02\x78\0\x03old"));
+        }
+    }
+    #[test]
+    fn a_packet_that_describes_nothing_takes_keywords_and_a_mark() {
+        const RDF: &str = "xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'";
+        let tags = BTreeSet::from(["sky".to_string()]);
+        for old in [
+            format!("<r:RDF {RDF}/>"),
+            format!("<r:RDF {RDF}></r:RDF>"),
+            format!("<x:xmpmeta xmlns:x='adobe:ns:meta/'><r:RDF {RDF}> </r:RDF></x:xmpmeta>"),
+        ] {
+            let edit = Edit {
+                tags: Some(&tags),
+                rating: Some(4),
+            };
+            let new = merge_xmp(Some(old.as_bytes()), edit).unwrap();
+            let mut found = BTreeSet::new();
+            extract(&Element::parse(&new[..]).unwrap(), &mut found, false);
+            assert_eq!((&found, rating_of(&new)), (&tags, Some(4)));
+            // None left: no list either.
+            let none = merge_xmp(Some(&new), Edit::tags(&BTreeSet::new())).unwrap();
+            let text = String::from_utf8(none).unwrap();
+            assert!(!text.contains("subject"), "{text}");
+            assert_eq!(rating_of(text.as_bytes()), Some(4));
         }
     }
     #[test]
@@ -2006,6 +2251,44 @@ mod tests {
             let other = merge_xmp(Some(old.as_bytes()), Edit::tags(&words)).unwrap();
             assert_eq!(rating_of(&other), rating);
         }
+    }
+    /// The steps of `$NOIRVIEW_META/steps.json` ([file, "read" | "write" |
+    /// "mark", argument]), for a comparison with another program: what each
+    /// gave goes in `results.json`.
+    #[test]
+    #[ignore = "by hand: a comparison with another program"]
+    fn steps_of_a_comparison() {
+        let dir = PathBuf::from(std::env::var_os("NOIRVIEW_META").unwrap());
+        let steps: Vec<(PathBuf, String, serde_json::Value)> =
+            serde_json::from_slice(&fs::read(dir.join("steps.json")).unwrap()).unwrap();
+        let said = |found: Found| serde_json::json!({"tags": found.tags, "rating": found.rating});
+        let results: Vec<_> = steps
+            .into_iter()
+            .map(|(path, what, with)| {
+                let done = match what.as_str() {
+                    "write" => write(&path, &serde_json::from_value(with).unwrap()).map(drop),
+                    "mark" => write_mark(
+                        &path,
+                        match with.as_u64() {
+                            Some(5) => Some(crate::ratings::Mark::Elite),
+                            Some(_) => Some(crate::ratings::Mark::Favorite),
+                            None => None,
+                        },
+                    )
+                    .map(drop),
+                    _ => Ok(()),
+                };
+                match done.and_then(|()| read_all(&path)) {
+                    Ok(found) => said(found),
+                    Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
+                }
+            })
+            .collect();
+        fs::write(
+            dir.join("results.json"),
+            serde_json::to_vec(&results).unwrap(),
+        )
+        .unwrap();
     }
     #[test]
     fn a_mark_leaves_the_keywords_of_a_jpegs_exif_and_iptc_alone() {

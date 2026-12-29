@@ -407,6 +407,88 @@ fn an_image_saved_again_before_the_library_keeps_the_record_of_its_file() {
         assert_eq!(read.tracked_marks.get(&id).unwrap().path, a);
     }
 }
+/// NoirView writes the mark in the image, and the image is renamed before the
+/// library is saved; its mark is read at the new name.
+#[test]
+fn an_image_renamed_right_after_its_mark_was_written_is_at_one_place() {
+    for (between, told) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (dir, store, a, mut lib, w, _rx) = setup();
+        drop(w);
+        let mut patch = Patch::default();
+        lib.rebind_file(&a, identity::capture(&a).filter(|_| told));
+        if between {
+            patch.capture(&mut lib);
+        }
+        let b = dir.path().join("new.jpg");
+        fs::rename(&a, &b).unwrap();
+        lib.photos.entry(b.clone()).or_default().elite = true;
+        let seen = snapshot(&[&b]);
+        lib.sync_marks(Some(&seen));
+        patch.capture(&mut lib);
+        let mut c = open(&store).unwrap();
+        patch.apply(&mut c).unwrap();
+        let id = identity::capture(&b).unwrap();
+        let read = read_identity_library(&c, &seen).unwrap();
+        assert_eq!(read.tracked_marks.get(&id).unwrap().path, b);
+        let done = identity::plan(&read, seen).apply(&mut lib);
+        assert!(done.is_ok(), "{between} {told}");
+        // (Not told what was written, NoirView cannot know that the image at
+        // the new name is it: the mark waits at the old one.)
+        assert_eq!(lib.photos.contains_key(&a), !told, "{between}");
+        assert!(lib.photos[&b].elite);
+    }
+}
+/// Whatever the library has instead of what is known here, the plan after the
+/// refused one is made of what is known here.
+#[test]
+fn a_plan_refused_once_is_not_refused_again() {
+    let other = |path: &Path| MarkRecord {
+        path: path.into(),
+        favorite: true,
+        elite: false,
+        by_path: false,
+    };
+    for wrong in 0..4 {
+        let (dir, store, a, mut lib, w, _rx) = setup();
+        drop(w);
+        let id = identity::capture(&a).unwrap();
+        lib.sync_marks(Some(&snapshot(&[&a])));
+        let mut c = open(&store).unwrap();
+        let save = |lib: &mut Library, c: &mut Connection| {
+            let mut patch = Patch::default();
+            patch.capture(lib);
+            patch.apply(c).unwrap();
+        };
+        save(&mut lib, &mut c);
+        let row = serde_json::to_string(&a).unwrap();
+        match wrong {
+            0 => write_mark(&c, &id, Some(&other(&a))).unwrap(),
+            1 => write_mark(&c, &id, Some(&other(&dir.path().join("away.jpg")))).unwrap(),
+            2 => {
+                (c.execute("UPDATE images SET elite=0 WHERE path=?1", [&row])).unwrap();
+            }
+            _ => {
+                (c.execute("UPDATE image_identity SET identity='x'", [])).unwrap();
+            }
+        }
+        // The image renamed: there is something to plan.
+        let b = dir.path().join("new.jpg");
+        fs::rename(&a, &b).unwrap();
+        let mut went = false;
+        for _ in 0..2 {
+            save(&mut lib, &mut c);
+            let seen = snapshot(&[&b]);
+            let read = read_identity_library(&c, &seen).unwrap();
+            went = identity::plan(&read, seen).apply(&mut lib).is_ok();
+            if went {
+                break;
+            }
+        }
+        assert!(went, "{wrong}");
+        assert!(lib.photos[&b].elite, "{wrong}");
+        assert!(!lib.photos.contains_key(&a), "{wrong}");
+    }
+}
 /// Another program saves its own image under the name just after NoirView
 /// wrote the marked one, before the library is saved.
 #[test]

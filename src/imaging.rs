@@ -23,10 +23,12 @@ use crate::failures::STILL_WRITTEN;
 /// An image that could not be read, and its file as it was then.
 struct Failed {
     error: String,
-    stamp: Option<(u64, Option<std::time::SystemTime>)>,
+    stamp: Option<Stamp>,
     young: bool,
 }
-fn file_stamp(path: &std::path::Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+/// A file's length and time: whether it is the same as before.
+pub type Stamp = (u64, Option<std::time::SystemTime>);
+pub fn file_stamp(path: &std::path::Path) -> Option<Stamp> {
     std::fs::metadata(path)
         .ok()
         .map(|m| (m.len(), m.modified().ok()))
@@ -85,7 +87,8 @@ fn image_workers() -> usize {
 }
 /// Work a decoder leaves for its worker to run on the decoded pixels after
 /// the result has been delivered (saving a thumbnail of a full image).
-type After = Box<dyn FnOnce(&DynamicImage) + Send>;
+/// Given the source's size: the pixels can be fewer.
+type After = Box<dyn FnOnce(&DynamicImage, [u32; 2]) + Send>;
 /// A decoder's result in whatever layout the source produced; the worker
 /// turns it into texture pixels in a single pass.
 pub struct Decoded {
@@ -141,6 +144,8 @@ pub struct Texture {
     /// Why it is not as the settings ask (the AI could not be used): told
     /// when the image is shown, not when it was read ahead.
     warning: Option<String>,
+    /// The file it was read from, or what NoirView made of that file.
+    stamp: Option<Stamp>,
 }
 #[derive(PartialEq, Eq)]
 struct Processing {
@@ -361,6 +366,7 @@ pub fn generate_cached(
                 };
                 let made = store_reduced(
                     &decoded.image,
+                    decoded.dimensions,
                     thumbnail,
                     Some((proxies, proxy_token)),
                     settings.proxy_min_side,
@@ -509,6 +515,7 @@ impl Images {
                         eprintln!("image start: {:?}, thumb={}, preview={}, max_side={}, revision={}, background={background}",request.key.path,request.key.thumb,request.key.preview,request.max_side,request.key.revision);
                     }
                     let small = request.key.thumb || request.key.preview;
+                    let stamp = file_stamp(&request.key.path);
                     let job = small.then(crate::decode_stats::Job::begin);
                     let mut after = None;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -525,9 +532,10 @@ impl Images {
                             color,
                             dimensions: decoded.dimensions,
                             warning: decoded.warning,
+                            stamp,
                         };
                         if let Some(work) = decoded.after {
-                            after = Some((work, decoded.image));
+                            after = Some((work, decoded.image, decoded.dimensions));
                         }
                         Ok(prepared)
                     }));
@@ -568,9 +576,10 @@ impl Images {
                     queue.complete(request, prepared, background);
                     ctx.request_repaint();
                     // The image is already on its way to the screen.
-                    if let Some((work, image)) = after {
-                        let _ =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&image)));
+                    if let Some((work, image, source)) = after {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            work(&image, source)
+                        }));
                     }
                 }
             });
@@ -616,6 +625,38 @@ impl Images {
     fn recheck_failures(&mut self) {
         self.failures
             .retain(|key, failed| !failed.worth_retrying(&key.path));
+    }
+    /// Files that changed: what was read of them goes. Not when the change is
+    /// NoirView's own (`rewrites`: a mark or keywords written in the file,
+    /// what it was and became): the picture is the same, and one on screen
+    /// would be blurred until it was read again. Returns the others.
+    pub fn files_changed(
+        &mut self,
+        mut paths: Vec<PathBuf>,
+        rewrites: &HashMap<PathBuf, Vec<(Stamp, Stamp)>>,
+    ) -> Vec<PathBuf> {
+        paths.retain(|path| {
+            let Some(rewrites) = rewrites.get(path) else {
+                return true;
+            };
+            let now = file_stamp(path);
+            let mut read = (self.textures.iter())
+                .filter(|(key, _)| key.path == *path)
+                .map(|(_, texture)| {
+                    // (Read before the first of them, or in between.)
+                    rewrites.iter().fold(texture.stamp, |stamp, (was, is)| {
+                        if stamp == Some(*was) {
+                            Some(*is)
+                        } else {
+                            stamp
+                        }
+                    })
+                })
+                .peekable();
+            now.is_none() || read.peek().is_none() || read.any(|stamp| stamp != now)
+        });
+        self.invalidate_paths(&paths);
+        paths
     }
     pub fn invalidate_paths(&mut self, paths: &[PathBuf]) {
         let paths: HashSet<_> = paths.iter().cloned().collect();
@@ -879,6 +920,7 @@ impl Images {
                                 bytes,
                                 work: (prepared.started, Instant::now()),
                                 warning: prepared.warning,
+                                stamp: prepared.stamp,
                             },
                         );
                         uploaded += bytes;
@@ -959,6 +1001,7 @@ impl Images {
                 bytes: 64,
                 work: (now, now),
                 warning: None,
+                stamp: None,
             },
         );
         id
@@ -1092,9 +1135,12 @@ fn wants_proxy(dimensions: [u32; 2], min_side: u32, for_all: bool) -> bool {
     }
 }
 /// Store the thumbnail and the first view of a decoded image (each when
-/// given and wanted).
+/// given and wanted). `dimensions`: the source's (a very large image was
+/// already made smaller, `Request::max_side`).
+#[allow(clippy::too_many_arguments)]
 fn store_reduced(
     image: &DynamicImage,
+    dimensions: [u32; 2],
     thumbnail: Option<(Arc<ThumbnailCache>, crate::thumbnail_cache::Token)>,
     proxy: Option<(Arc<ThumbnailCache>, crate::thumbnail_cache::Token)>,
     min_side: u32,
@@ -1102,10 +1148,9 @@ fn store_reduced(
     background: bool,
     thumbnail_side: u32,
 ) -> bool {
-    let dimensions = [image.width(), image.height()];
     let reduce = |cap: u32| {
         let size = crate::resize::fit(dimensions, cap);
-        if size == dimensions {
+        if size == [image.width(), image.height()] {
             Ok(image.clone())
         } else {
             crate::resize::lanczos(image.clone(), size)
@@ -1162,8 +1207,10 @@ fn harvest(
         r.settings.first_views_for(&r.key.path),
         r.settings.thumbnail_side(),
     );
-    Some(Box::new(move |image: &DynamicImage| {
-        store_reduced(image, thumbnail, proxy, min_side, for_all, false, side);
+    Some(Box::new(move |image: &DynamicImage, source| {
+        store_reduced(
+            image, source, thumbnail, proxy, min_side, for_all, false, side,
+        );
     }))
 }
 fn decode_cached(
@@ -2016,6 +2063,7 @@ mod tests {
                     bytes: side * side * 4,
                     work: (Instant::now(), Instant::now()),
                     warning: None,
+                    stamp: None,
                 },
             );
         };
@@ -2317,6 +2365,7 @@ mod tests {
                 bytes: 16,
                 work: (Instant::now(), Instant::now()),
                 warning: None,
+                stamp: None,
             },
         );
     }
@@ -2371,6 +2420,7 @@ mod tests {
             bytes: 16,
             work,
             warning: None,
+            stamp: None,
         };
         // Two workers overlap (0-40 and 30-70), a third tile came later (200-210).
         for (path, work) in paths.iter().zip([(at(0), at(40)), (at(30), at(70))]) {
@@ -2730,6 +2780,7 @@ mod tests {
                 color: egui::ColorImage::new([1536, 1536], egui::Color32::WHITE),
                 dimensions: [1536, 1536],
                 warning: None,
+                stamp: None,
             })
         };
         queue.complete(first, prepared(), false);
@@ -3350,5 +3401,193 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, original);
+    }
+
+    /// The picture at `path` by each way to it: made for the grid, made with
+    /// the first view, kept of the image shown, read again from the caches,
+    /// and the quick view of a JPEG.
+    fn every_way(path: &std::path::Path, settings: &Settings) -> Vec<(&'static str, Decoded)> {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = |name: &str| {
+            let cache = Arc::new(ThumbnailCache::new(Some(dir.path().join(name)), 64));
+            cache.set_colour_managed(settings.colour_manage);
+            cache
+        };
+        let ai = Mutex::new(None);
+        let ask = |thumb, preview, cache: &Arc<ThumbnailCache>, proxies: &Arc<ThumbnailCache>| {
+            let key = [Key {
+                path: path.into(),
+                thumb,
+                preview,
+                revision: 0,
+            }];
+            let queue = WorkQueue::default();
+            queue.plan(&key, &key, &[], settings, 8192);
+            let request = queue.take(false).unwrap();
+            decode_cached(&request, &ai, &queue, cache, proxies)
+        };
+        let mut ways = vec![];
+        let none = Arc::new(ThumbnailCache::new(None, 0));
+        // For the grid alone.
+        let a = cache("a");
+        let settled =
+            |cache: &Arc<ThumbnailCache>| cache.wait_idle(Duration::from_secs(9)).unwrap();
+        ways.push(("grid", ask(true, false, &a, &none).unwrap()));
+        settled(&a);
+        ways.push(("grid, again", ask(true, false, &a, &none).unwrap()));
+        ways.push(("its first view", ask(false, true, &a, &none).unwrap()));
+        // In the background, with the first view.
+        let (b, first) = (cache("b"), cache("b1"));
+        generate_cached(&b, Some(&first), path, settings);
+        settled(&b);
+        settled(&first);
+        ways.push((
+            "made in the background",
+            ask(true, false, &b, &none).unwrap(),
+        ));
+        ways.push(("first view", ask(false, true, &b, &first).unwrap()));
+        // Of the image shown.
+        let (c, first) = (cache("c"), cache("c1"));
+        let mut shown = ask(false, false, &c, &first).unwrap();
+        shown.after.take().unwrap()(&shown.image, shown.dimensions);
+        settled(&c);
+        settled(&first);
+        ways.push(("shown", shown));
+        ways.push((
+            "kept of the one shown",
+            ask(true, false, &c, &none).unwrap(),
+        ));
+        ways.push(("first view kept", ask(false, true, &c, &first).unwrap()));
+        if let Ok(quick) = ask(false, true, &cache("d"), &none) {
+            ways.push(("quick view", quick));
+        }
+        ways
+    }
+    /// Images of every kind, size and way up look the same whichever way they
+    /// are read, and are told to be of the same size.
+    #[test]
+    fn every_way_to_an_image_gives_the_same_picture() {
+        use rand::{Rng, SeedableRng};
+        let dir = tempfile::tempdir().unwrap();
+        let rounds = std::env::var("NOIRVIEW_WAYS_ROUNDS").ok();
+        let rounds = rounds.and_then(|r| r.parse().ok()).unwrap_or(24);
+        let first = std::env::var("NOIRVIEW_WAYS_SEED").ok();
+        let first = first.and_then(|r| r.parse().ok()).unwrap_or(0u64);
+        let mut wrong = vec![];
+        for seed in first..first + rounds {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let kind = ["jpg", "jpg", "png", "webp", "bmp", "tif", "gif"][seed as usize % 7];
+            let (w, h) = match rng.gen_range(0..5) {
+                0 => (rng.gen_range(1..60), rng.gen_range(1..60)),
+                1 => (rng.gen_range(8200..9900), rng.gen_range(2..40)),
+                2 => (rng.gen_range(2..40), rng.gen_range(8200..9900)),
+                _ => (rng.gen_range(60..1800), rng.gen_range(60..1800)),
+            };
+            let corner: [[f32; 4]; 4] = std::array::from_fn(|_| {
+                std::array::from_fn(|c| rng.gen_range(if c == 3 { 60. ..255. } else { 0. ..255. }))
+            });
+            let picture = RgbaImage::from_fn(w, h, |x, y| {
+                let (x, y) = (x as f32 / w as f32, y as f32 / h as f32);
+                image::Rgba(std::array::from_fn(|c| {
+                    let top = corner[0][c] * (1. - x) + corner[1][c] * x;
+                    let low = corner[2][c] * (1. - x) + corner[3][c] * x;
+                    (top * (1. - y) + low * y) as u8
+                }))
+            });
+            let picture = DynamicImage::ImageRgba8(picture);
+            let layout = rng.gen_range(0..8);
+            let picture = match (kind, layout) {
+                ("jpg" | "bmp", 0) => picture.to_luma8().into(),
+                ("jpg" | "bmp" | "gif", _) => picture.to_rgb8().into(),
+                ("webp", 0..=4) => picture.to_rgb8().into(),
+                ("webp", _) => picture,
+                (_, 0) => picture.to_luma8().into(),
+                (_, 1) => DynamicImage::ImageLuma16(picture.to_luma16()),
+                (_, 2) => DynamicImage::ImageRgb16(picture.to_rgb16()),
+                (_, 3) => DynamicImage::ImageRgba16(picture.to_rgba16()),
+                ("png", 4) => picture.to_luma_alpha8().into(),
+                (_, 5) => picture,
+                _ => picture.to_rgb8().into(),
+            };
+            let path = dir.path().join(format!("{seed}.{kind}"));
+            let turned = rng.gen_range(1..=8u8);
+            let mut what = format!("{seed} {kind} {:?} {w}x{h}", picture.color());
+            if kind == "jpg" {
+                let mut data = vec![];
+                let mut encoder = jpeg_encoder::Encoder::new(&mut data, 95);
+                encoder.set_progressive(rng.gen());
+                encoder.set_sampling_factor(if rng.gen() {
+                    jpeg_encoder::SamplingFactor::F_2_2
+                } else {
+                    jpeg_encoder::SamplingFactor::F_1_1
+                });
+                let mut tiff = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+                tiff.extend([turned, 0, 0, 0, 0, 0, 0, 0]);
+                let exif = [b"Exif\0\0".to_vec(), tiff].concat();
+                encoder.add_app_segment(1, exif).unwrap();
+                if rng.gen() {
+                    let icc = crate::colour::tests::profile(1.4, "Another");
+                    encoder.add_icc_profile(&icc).unwrap();
+                    what += " profile";
+                }
+                let colours = match picture {
+                    DynamicImage::ImageLuma8(_) => jpeg_encoder::ColorType::Luma,
+                    _ => jpeg_encoder::ColorType::Rgb,
+                };
+                encoder
+                    .encode(picture.as_bytes(), w as u16, h as u16, colours)
+                    .unwrap();
+                std::fs::write(&path, data).unwrap();
+                what += &format!(" turned {turned}");
+            } else {
+                picture.save(&path).unwrap();
+            }
+            let settings = Settings {
+                colour_manage: rng.gen(),
+                thumbnail_side: crate::model::THUMBNAIL_SIDES[rng.gen_range(0..3)],
+                loading_mode: crate::model::LoadingMode::Aggressive,
+                first_views_for_all: true,
+                first_views_everywhere: true,
+                ..Settings::default()
+            };
+            let whole = at_full_size(&path, &settings).unwrap();
+            let size = [whole.width(), whole.height()];
+            if kind == "jpg" {
+                let (long, short) = if turned >= 5 { (h, w) } else { (w, h) };
+                assert_eq!(size, [long, short], "{what}");
+            }
+            for (way, found) in every_way(&path, &settings) {
+                let seen = found.image.into_rgba8();
+                let fits = crate::resize::fit(size, seen.width().max(seen.height()));
+                if found.dimensions != size || [seen.width(), seen.height()] != fits {
+                    let seen = seen.dimensions();
+                    wrong.push(format!(
+                        "{what}: {way}: {size:?} told as {:?}, seen as {seen:?}",
+                        found.dimensions
+                    ));
+                    continue;
+                }
+                if fits[0].min(fits[1]) < 8 {
+                    // (A few pixels: each way rounds its own way.)
+                    continue;
+                }
+                let expected = match fits == size {
+                    true => DynamicImage::ImageRgba8(whole.clone()),
+                    false => crate::resize::lanczos(whole.clone().into(), fits).unwrap(),
+                }
+                .into_rgba8();
+                let off = (seen.pixels().zip(expected.pixels()))
+                    .flat_map(|(a, b)| {
+                        let shown = |p: &image::Rgba<u8>, c: usize| p[c] as i32 * p[3] as i32 / 255;
+                        [0, 1, 2].map(|c| (shown(a, c) - shown(b, c)).unsigned_abs() as f64)
+                    })
+                    .sum::<f64>()
+                    / (seen.pixels().len() as f64 * 3.);
+                if off > 3. {
+                    wrong.push(format!("{what}: {way}: off by {off:.1}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
     }
 }

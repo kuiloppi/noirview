@@ -231,6 +231,10 @@ pub fn write(old: Option<&[u8]>, tags: &BTreeSet<String>) -> Result<Vec<u8>> {
         out.extend_from_slice(&value);
         put32(&mut out, entry + 8, at as u32, little);
     }
+    // A camera's block can be full: the keywords are in the XMP and IPTC then.
+    if let (Some(old), None, true) = (old, ifd.keyword, out.len() + EXIF.len() > 65533) {
+        return Ok(old.to_vec());
+    }
     ensure!(
         out.len() + EXIF.len() <= 65533,
         "Windows keywords exceed JPEG EXIF capacity; original preserved"
@@ -342,6 +346,16 @@ mod tests {
         for text in ["one;two", "NUL\0here", " trailing "] {
             assert!(write(None, &BTreeSet::from([text.into()])).is_err());
         }
+    }
+    #[test]
+    fn a_block_with_no_room_stays_as_it_is() {
+        let tags = BTreeSet::from(["sky".to_string()]);
+        // Without entries, filled by what a camera keeps there.
+        let mut full = b"Exif\0\0II\x2a\0\x08\0\0\0\0\0\0\0\0\0".to_vec();
+        full.resize(65530, 7);
+        assert_eq!(write(Some(&full), &tags).unwrap(), full);
+        full.truncate(60000);
+        assert_eq!(read(&write(Some(&full), &tags).unwrap()).unwrap(), tags);
     }
     #[test]
     fn repeated_identical_saves_do_not_grow_exif() {

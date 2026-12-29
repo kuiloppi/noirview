@@ -319,6 +319,11 @@ impl Photos {
         });
         before - self.records.len()
     }
+    /// What is known of `path` here is saved again (the library has something
+    /// else).
+    pub fn save_again(&mut self, path: &Path) {
+        self.changed.insert(path.into());
+    }
     pub fn clear_changes(&mut self) {
         self.changed.clear();
         self.marks_dirty.clear();
