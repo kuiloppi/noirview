@@ -227,6 +227,33 @@ impl<'de> Deserialize<'de> for Tags {
             .collect())
     }
 }
+/// The paths whose values are not the `same` in both. (Both are in the same
+/// order and gone through side by side: looking up each path of a long list
+/// takes long.)
+pub fn differences<V>(
+    a: &BTreeMap<PathBuf, V>,
+    b: &BTreeMap<PathBuf, V>,
+    same: impl Fn(Option<&V>, Option<&V>) -> bool,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut note = |path: &PathBuf, a, b| {
+        if !same(a, b) {
+            found.push(path.clone());
+        }
+    };
+    let mut before = a.iter().peekable();
+    for (path, there) in b {
+        while let Some((path, here)) = before.next_if(|(p, _)| *p < path) {
+            note(path, Some(here), None);
+        }
+        let here = before.next_if(|(p, _)| *p == path);
+        note(path, here.map(|(_, here)| here), Some(there));
+    }
+    for (path, here) in before {
+        note(path, Some(here), None);
+    }
+    found
+}
 /// Read access behaves like a map; every mutable access records the affected key.
 /// A save snapshots only these records, never clones the complete collection.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -237,6 +264,9 @@ pub struct Photos {
     changed: BTreeSet<PathBuf>,
     #[serde(skip)]
     pub(crate) marks_dirty: BTreeSet<PathBuf>,
+    /// Images that had a mark, and have it no more (since the last save).
+    #[serde(skip)]
+    pub(crate) taken_off: BTreeSet<PathBuf>,
     #[serde(skip)]
     pub(crate) removed_marks: Vec<(PathBuf, String)>,
 }
@@ -308,6 +338,30 @@ impl Photos {
             }
         }
     }
+    /// As they are `saved` (another window saves them), but for those changed
+    /// here since. Returns whether any mark differs.
+    pub fn follow(&mut self, mut saved: Self) -> bool {
+        let none = PhotoMeta::default();
+        let other = differences(&self.records, &saved.records, |a, b| {
+            let [a, b] = [a, b].map(|meta| meta.unwrap_or(&none));
+            (a.favorite, a.elite, &a.identity) == (b.favorite, b.elite, &b.identity)
+        });
+        let mut differs = false;
+        for path in other {
+            if self.changed.contains(&path) {
+                continue;
+            }
+            let saved = saved.records.remove(&path).unwrap_or_default();
+            let mut mine = self.records.remove(&path).unwrap_or_default();
+            differs |= (mine.favorite, mine.elite) != (saved.favorite, saved.elite);
+            let tags = std::mem::take(&mut mine.tags);
+            let mine = PhotoMeta { tags, ..saved };
+            if mine.is_durable() || !mine.tags.is_empty() {
+                self.records.insert(path, mine);
+            }
+        }
+        differs
+    }
     /// Another list opens: the keywords read for the previous one go, and
     /// the records that held nothing else. Nothing to save (none of it is in
     /// the library). Returns how many records went.
@@ -328,6 +382,7 @@ impl Photos {
         self.changed.clear();
         self.marks_dirty.clear();
         self.removed_marks.clear();
+        self.taken_off.clear();
     }
     pub fn take_changes(&mut self) -> BTreeMap<PathBuf, Option<PhotoMeta>> {
         std::mem::take(&mut self.changed)
@@ -3558,6 +3613,51 @@ fn listing_key(path: &Path) -> std::ffi::OsString {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn marks_follow_what_another_window_saved() {
+        let meta = |mark: u8, id: Option<&str>, tag: Option<&str>| PhotoMeta {
+            favorite: mark == 1,
+            elite: mark == 2,
+            identity: id.map(Into::into),
+            tags: tag.into_iter().map(String::from).collect(),
+            rebound_from: None,
+        };
+        let photos = |records: &[(&str, PhotoMeta)]| Photos {
+            records: (records.iter())
+                .map(|(path, meta)| (path.into(), meta.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let mut mine = photos(&[
+            ("a", meta(1, None, Some("sea"))),
+            ("b", meta(0, None, Some("sky"))),
+            ("c", meta(2, Some("1"), None)),
+            ("e", meta(2, None, Some("sun"))),
+            ("f", meta(1, None, None)),
+            ("h", meta(1, None, None)),
+        ]);
+        mine.save_again(Path::new("f"));
+        let saved = photos(&[
+            ("a", meta(1, None, None)),
+            ("c", meta(2, Some("2"), None)),
+            ("d", meta(1, Some("3"), None)),
+            ("f", meta(2, None, None)),
+            ("g", meta(2, None, None)),
+        ]);
+        assert!(mine.follow(saved.clone()));
+        let after = photos(&[
+            ("a", meta(1, None, Some("sea"))),
+            ("b", meta(0, None, Some("sky"))),
+            ("c", meta(2, Some("2"), None)),
+            ("d", meta(1, Some("3"), None)),
+            ("e", meta(0, None, Some("sun"))),
+            ("f", meta(1, None, None)),
+            ("g", meta(2, None, None)),
+        ]);
+        assert_eq!(*mine, *after);
+        assert!(!mine.follow(saved));
+        assert_eq!(*mine, *after);
+    }
     #[test]
     fn a_typed_path_gets_the_stored_names() {
         let stored = |path: &Path| match path.file_name()?.to_str()? {

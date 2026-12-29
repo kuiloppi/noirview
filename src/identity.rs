@@ -148,6 +148,16 @@ impl TrackedMarks {
     pub fn save_again(&mut self, id: &str) {
         self.changed.insert(id.into());
     }
+    /// As they are `saved`, but for those changed here since.
+    pub fn follow(&mut self, mut saved: Self) {
+        for id in &self.changed {
+            match self.records.remove(id) {
+                Some(record) => saved.records.insert(id.clone(), record),
+                None => saved.records.remove(id),
+            };
+        }
+        self.records = saved.records;
+    }
     pub fn clear_changes(&mut self) {
         self.changed.clear();
     }

@@ -819,6 +819,34 @@ impl std::fmt::Display for Collided {
     }
 }
 impl std::error::Error for Collided {}
+/// The turn to change `path`, among all of NoirView's windows: two that read
+/// an image and write it at the same moment would lose what one of them
+/// wrote. Over once dropped. None: the other takes long, or there can be no
+/// turns (the check right before the writing has to do then).
+pub fn turn(path: &Path) -> Option<fs::File> {
+    // An image has always the same lock of a few: a long save elsewhere
+    // seldom has it.
+    let path = crate::model::plain_path(path);
+    let letters = path.as_os_str().as_encoded_bytes();
+    let sum = (letters.iter()).fold(7u32, |sum, b| sum.wrapping_mul(31) + u32::from(*b));
+    let folder = std::env::temp_dir().join("noirview-turns");
+    fs::create_dir_all(&folder).ok()?;
+    let lock = (fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true))
+    .open(folder.join(format!("{}.lock", sum % 32)))
+    .ok()?;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while let Err(e) = fs2::FileExt::try_lock_exclusive(&lock) {
+        let taken = e.raw_os_error() == fs2::lock_contended_error().raw_os_error();
+        if !taken || std::time::Instant::now() > end {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    Some(lock)
+}
 /// Does `work` (which reads the file and writes it) again, for a moment, when
 /// another program changed the file in between.
 pub fn again<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
@@ -1461,6 +1489,33 @@ mod tests {
     }
     /// Two blocks of the same kind: nothing is guessed, and the message says
     /// what helps.
+    #[test]
+    fn windows_that_write_into_an_image_at_once_lose_nothing() {
+        use crate::ratings::Mark;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        image::RgbImage::new(8, 8).save(&path).unwrap();
+        let word = |by: usize, n: usize| format!("w{by} {n}");
+        std::thread::scope(|scope| {
+            for by in 0..3 {
+                let path = &path;
+                scope.spawn(move || {
+                    for n in 0..25 {
+                        let turn = turn(path);
+                        assert!(turn.is_some());
+                        let mut words = read(path).unwrap();
+                        words.insert(word(by, n));
+                        write(path, &words).unwrap();
+                        write_mark(path, [None, Some(Mark::Elite)][n % 2]).unwrap();
+                        drop(turn);
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                    }
+                });
+            }
+        });
+        let all = (0..3).flat_map(|by| (0..25).map(move |n| word(by, n)));
+        assert_eq!(read(&path).unwrap(), all.collect());
+    }
     #[test]
     fn a_jpeg_with_two_keyword_blocks_says_so_and_stays_as_it_is() {
         let dir = tempfile::tempdir().unwrap();

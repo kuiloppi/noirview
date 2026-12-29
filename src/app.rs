@@ -6044,8 +6044,11 @@ impl Viewer {
                             }
                         }
                         Ok(_) => {}
-                        // (Told of when something here waits for it.)
-                        Err(error) if error == crate::state::OTHER_WINDOW => {}
+                        // (Told of when something here waits for it. Asked
+                        // again once this window has the library.)
+                        Err(error) if error == crate::state::OTHER_WINDOW => {
+                            self.library_held = true;
+                        }
                         Err(error) => {
                             self.notify(format!("File identity check unavailable: {error}"))
                         }
@@ -6463,7 +6466,10 @@ impl Viewer {
                 Event::State(Notice::Saved(result, flushing)) => match result {
                     Ok(()) => {
                         self.other_window = false;
-                        self.library_held = false;
+                        if std::mem::replace(&mut self.library_held, false) {
+                            // The marks of images renamed meanwhile.
+                            self.identity_pending = true;
+                        }
                         if flushing && self.closing {
                             self.finish_close(ctx);
                         }
@@ -6549,6 +6555,21 @@ impl Viewer {
                     self.notify(text);
                 }
                 Event::State(Notice::Elsewhere(there)) => self.join(&there),
+                Event::State(Notice::Marks(saved, serial)) => {
+                    let new = (self.writer.as_mut()).is_some_and(|w| w.marks_are_new(serial));
+                    if !new {
+                        self.dirty = true;
+                    } else if !self.closing && !self.restoring {
+                        let (differs, again) = self.lib.follow_marks(*saved);
+                        if self.lib.settings.marks_in_images {
+                            self.folders.look_again(again);
+                        }
+                        if differs {
+                            self.refresh_index_filter();
+                            ctx.request_repaint();
+                        }
+                    }
+                }
                 Event::State(Notice::Restored(r)) => {
                     self.busy = false;
                     self.restoring = false;
@@ -6902,6 +6923,7 @@ impl Viewer {
                             skipped.push(p);
                             continue;
                         }
+                        let turn = metadata::turn(&p);
                         let rewrite = |write: &dyn Fn() -> anyhow::Result<Wrote>| {
                             let kept: Vec<_> =
                                 job.caches.iter().map(|c| c.before_rewrite(&p)).collect();
@@ -6984,6 +7006,7 @@ impl Viewer {
                             }
                             written
                         });
+                        drop(turn);
                         control.processed.fetch_add(1, Ordering::SeqCst);
                         control.writing.store(false, Ordering::SeqCst);
                         results.push((p, r));
@@ -8900,9 +8923,9 @@ impl Viewer {
     }
     fn remove_marks(&mut self, paths: &[PathBuf]) {
         for path in paths {
-            let m = self.lib.photos.entry(path.clone()).or_default();
-            m.favorite = false;
-            m.elite = false;
+            if self.lib.mark(path).is_some() {
+                self.lib.set_mark(path, None);
+            }
         }
         self.changed();
         self.save_marks(paths);

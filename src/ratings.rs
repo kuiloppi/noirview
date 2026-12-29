@@ -18,10 +18,13 @@ pub enum Mark {
 }
 impl Mark {
     pub fn of(meta: &PhotoMeta) -> Option<Self> {
-        if meta.elite {
+        Self::new(meta.favorite, meta.elite)
+    }
+    pub fn new(favorite: bool, elite: bool) -> Option<Self> {
+        if elite {
             Some(Self::Elite)
         } else {
-            meta.favorite.then_some(Self::Favorite)
+            favorite.then_some(Self::Favorite)
         }
     }
     pub fn rating(self) -> i8 {
@@ -79,6 +82,20 @@ impl KnownRatings {
             self.set(&path, Some(mark));
         }
     }
+    /// As they are `saved`, but for those changed here since. Returns the
+    /// images that were known to say something else.
+    pub fn follow(&mut self, mut saved: Self) -> Vec<PathBuf> {
+        for path in &self.changed {
+            match self.records.get(path) {
+                Some(mark) => saved.records.insert(path.clone(), *mark),
+                None => saved.records.remove(path),
+            };
+        }
+        let other =
+            crate::model::differences(&self.records, &saved.records, |here, there| here == there);
+        self.records = saved.records;
+        other
+    }
     pub fn clear_changes(&mut self) {
         self.changed.clear();
     }
@@ -99,9 +116,21 @@ impl Library {
         self.photos.get(path).and_then(Mark::of)
     }
     pub fn set_mark(&mut self, path: &Path, mark: Option<Mark>) {
+        if mark.is_none() && self.mark(path).is_some() {
+            self.photos.taken_off.insert(path.into());
+        }
         let meta = self.photos.entry(path.into()).or_default();
         meta.favorite = mark.is_some();
         meta.elite = mark == Some(Mark::Elite);
+    }
+    /// The marks as they are `saved` (another window saves them), but for
+    /// those changed here since. Returns whether any differs, and the images
+    /// to read again: what the library says of them is not what was read here
+    /// (it may be older).
+    pub fn follow_marks(&mut self, saved: Library) -> (bool, Vec<PathBuf>) {
+        self.tracked_marks.follow(saved.tracked_marks);
+        let again = self.ratings.follow(saved.ratings);
+        (self.photos.follow(saved.photos), again)
     }
     /// `path` was read, with this rating of its own (none: it has none).
     /// Returns whether its Favorite/Elite changed.
@@ -217,6 +246,22 @@ mod tests {
             assert_eq!(lib.ratings.get(path), known_after, "{case}");
             assert_eq!(changed, mark != expected, "{case}");
         }
+    }
+    #[test]
+    fn images_known_to_say_something_else_than_the_library_are_read_again() {
+        use Mark::*;
+        let path = Path::new("a.png");
+        let mut lib = library(Some(Elite), Some(Elite));
+        lib.photos.clear_changes();
+        lib.ratings.clear_changes();
+        // (An older reading, of a window that has not seen the image since.)
+        let older = library(Some(Favorite), Some(Favorite));
+        assert_eq!(lib.follow_marks(older.clone()), (true, vec![path.into()]));
+        assert!(lib.rating_read(path, Some(5)));
+        assert_eq!(lib.mark(path), Some(Elite));
+        // Changed here now: kept.
+        assert_eq!(lib.follow_marks(older), (false, vec![]));
+        assert_eq!(lib.mark(path), Some(Elite));
     }
     #[test]
     fn marks_missing_from_the_images_are_found_both_ways() {

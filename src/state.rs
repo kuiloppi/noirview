@@ -18,7 +18,7 @@ mod identity_state_tests;
 #[cfg(test)]
 mod scale_bench;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     thread::JoinHandle,
@@ -800,6 +800,10 @@ struct Patch {
     photos: BTreeMap<PathBuf, Option<PhotoMeta>>,
     marks: BTreeMap<String, Option<MarkRecord>>,
     ratings: BTreeMap<PathBuf, Option<Mark>>,
+    /// The mark that the images changed here have in themselves.
+    known: BTreeMap<PathBuf, Option<Mark>>,
+    /// Images whose mark was taken off.
+    taken_off: BTreeSet<PathBuf>,
     /// Files no longer needed once this is saved (the keyword queue whose
     /// rewritten images' marks are in it).
     remove: Vec<PathBuf>,
@@ -808,22 +812,60 @@ impl Patch {
     fn capture(&mut self, library: &mut Library) {
         library.sync_marks(None);
         self.header = Some(library.header());
-        self.merge_photos(library.photos.take_changes());
-        self.marks.extend(library.tracked_marks.take_changes());
+        let photos = library.photos.take_changes();
+        let marks = library.tracked_marks.take_changes();
+        let records = marks.values().flatten().map(|record| &record.path);
+        for path in photos.keys().chain(records) {
+            (self.known).insert(path.clone(), library.ratings.get(path));
+        }
+        self.taken_off.append(&mut library.photos.taken_off);
+        self.merge_photos(photos);
+        self.marks.extend(marks);
         self.ratings.extend(library.ratings.take_changes());
     }
     /// Whether marks would be lost with it. One that the image itself says
-    /// is found there again.
+    /// is found there again, and so is one taken off there.
     fn has_marks(&self) -> bool {
-        let in_image = |path: &Path| {
-            let mark = (self.photos.get(path))
-                .and_then(|meta| meta.as_ref())
-                .and_then(Mark::of);
-            mark.is_some() && self.ratings.get(path) == Some(&mark)
+        let known = |path: &Path| match self.ratings.get(path) {
+            Some(changed) => Some(changed),
+            None => self.known.get(path),
         };
-        self.photos.keys().any(|path| !in_image(path))
-            || (self.marks.values())
-                .any(|record| !record.as_ref().is_some_and(|r| in_image(&r.path)))
+        let mark = |path: &Path| self.photos.get(path)?.as_ref().and_then(Mark::of);
+        let photos = self.photos.keys().map(|path| (path, mark(path)));
+        let records =
+            (self.marks.values().flatten()).map(|r| (&r.path, Mark::new(r.favorite, r.elite)));
+        let marked = (photos.chain(records))
+            .filter(|(path, mark)| mark.is_some() && known(path) != Some(mark));
+        // (Not in the image, and not told by it: it was in the library only.)
+        let taken_off = (self.taken_off.iter())
+            .map(|path| (path, mark(path)))
+            .filter(|(path, mark)| mark.is_none() && self.ratings.get(*path) != Some(&None));
+        let lost = marked.chain(taken_off).next();
+        if let Some((path, mark)) = &lost {
+            if std::env::var_os("NOIRVIEW_FRAME_TRACE").is_some() {
+                let (changed, known) = (self.ratings.get(*path), self.known.get(*path));
+                eprintln!("noirview only here: {mark:?} of {path:?} ({changed:?}, {known:?})");
+            }
+        }
+        lost.is_some()
+    }
+    fn is_empty(&self) -> bool {
+        self.photos.is_empty() && self.marks.is_empty() && self.ratings.is_empty()
+    }
+    /// `library` with these changes in it.
+    fn lay_on(&self, library: &mut Library) {
+        for (path, meta) in &self.photos {
+            match meta {
+                Some(meta) => library.photos.insert(path.clone(), meta.clone()),
+                None => library.photos.remove(path),
+            };
+        }
+        for (id, record) in &self.marks {
+            library.tracked_marks.set(id.clone(), record.clone());
+        }
+        for (path, mark) in &self.ratings {
+            library.ratings.set(path, *mark);
+        }
     }
     fn merge(&mut self, newer: Self) {
         if newer.header.is_some() {
@@ -832,6 +874,8 @@ impl Patch {
         self.merge_photos(newer.photos);
         self.marks.extend(newer.marks);
         self.ratings.extend(newer.ratings);
+        self.known.extend(newer.known);
+        self.taken_off.extend(newer.taken_off);
         self.remove.extend(newer.remove);
     }
     fn merge_photos(&mut self, photos: BTreeMap<PathBuf, Option<PhotoMeta>>) {
@@ -927,10 +971,44 @@ struct Request {
     action: Action,
     /// The window has taken in what `Notice::Elsewhere` told.
     joined: bool,
+    /// How many of them have had marks to save, and whether the marks of the
+    /// last `Notice::Marks` were older than those asked to be saved by then.
+    serial: u64,
+    marks_again: bool,
+}
+/// Whether another window has saved something: how the library was when last
+/// looked at.
+#[derive(Default)]
+struct Watched(
+    Option<[u8; 48]>,
+    Option<(u64, Option<std::time::SystemTime>)>,
+);
+impl Watched {
+    fn changed(&mut self, store: &Store) -> bool {
+        let database = database_path(store);
+        // SQLite counts each transaction at the beginning of this file. (The
+        // times of files that are being written are not told at once on
+        // Windows. This window has no connection open while it waits: closing
+        // the file would end its locks elsewhere than on Windows.)
+        let count = || {
+            let mut head = [0; 48];
+            let mut file = std::fs::File::open(database.with_extension("sqlite3-shm")).ok()?;
+            std::io::Read::read_exact(&mut file, &mut head).ok()?;
+            Some(head)
+        };
+        let file = std::fs::metadata(&database).ok();
+        let now = Self(count(), file.map(|f| (f.len(), f.modified().ok())));
+        let changed = (self.0, self.1) != (now.0, now.1);
+        *self = now;
+        changed
+    }
 }
 pub enum Notice {
     /// Another window has saved the library since this one read it.
     Elsewhere(Box<Elsewhere>),
+    /// The marks as another window has saved them, with what waits here (up
+    /// to `Request::serial`).
+    Marks(Box<Library>, u64),
     Identified(Result<Box<identity::Plan>, String>, u64),
     Saved(Result<(), String>, bool),
     /// Another NoirView window has the library: nothing was saved (`flush`:
@@ -972,6 +1050,8 @@ pub struct StateWriter {
     tx: Sender<Request>,
     pending: Patch,
     joined: bool,
+    serial: u64,
+    marks_again: bool,
     thread: Option<JoinHandle<()>>,
 }
 impl StateWriter {
@@ -997,15 +1077,17 @@ impl StateWriter {
             let mut held = false;
             // What it had changed by then, until the window has taken it in.
             let mut elsewhere: Option<Box<Elsewhere>> = None;
+            let mut watched = Watched::default();
+            let mut serial = 0;
             loop {
                 let (request, again) = if held {
                     match rx.recv_timeout(crate::repaint::HELD_INTERVAL) {
                         Ok(request) => (request, false),
                         Err(RecvTimeoutError::Timeout) => {
                             let (patch, action) = (Patch::default(), Action::Save);
-                            let joined = false;
+                            let (joined, marks_again) = (false, false);
                             #[rustfmt::skip]
-                            let request = Request { patch, action, joined };
+                            let request = Request { patch, action, joined, serial, marks_again };
                             (request, true)
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -1017,8 +1099,12 @@ impl StateWriter {
                     }
                 };
                 pending.merge(request.patch);
+                serial = request.serial;
                 if request.joined {
                     elsewhere = None;
+                }
+                if request.marks_again {
+                    watched = Watched::default();
                 }
                 let lock_result = (|| -> Result<()> {
                     if lock.is_none() {
@@ -1047,6 +1133,14 @@ impl StateWriter {
                     let error = format!("{e:#}");
                     let other = e.is::<OtherWindow>();
                     held = other;
+                    // What the other saves is shown here too.
+                    let closing = matches!(request.action, Action::Flush);
+                    if other && !closing && watched.changed(&store) {
+                        if let Ok(mut library) = load(&store) {
+                            pending.lay_on(&mut library);
+                            notify(Notice::Marks(Box::new(library), serial));
+                        }
+                    }
                     if other && again {
                         continue;
                     }
@@ -1066,7 +1160,8 @@ impl StateWriter {
                     }
                     continue;
                 }
-                held = false;
+                // The last of what the other saved is looked at once this is.
+                let mut waited = std::mem::take(&mut held) || request.marks_again;
                 let repair = match &request.action {
                     Action::Restore(path, true) => Some(Some(path)),
                     Action::Renew => Some(None),
@@ -1111,6 +1206,7 @@ impl StateWriter {
                             elsewhere = now
                                 .and_then(|now| Elsewhere::new(read, base, &now))
                                 .map(Box::new);
+                            waited |= elsewhere.is_some();
                             if let Some(there) = &elsewhere {
                                 notify(Notice::Elsewhere(there.clone()));
                             }
@@ -1144,6 +1240,11 @@ impl StateWriter {
                     }
                 }
                 let result = result.map_err(|e| format!("{e:#}"));
+                if let (true, Ok(()), Some(library)) = (waited, &result, &connection) {
+                    if let Ok(library) = read_library(library) {
+                        notify(Notice::Marks(Box::new(library), serial));
+                    }
+                }
                 match request.action {
                     Action::Identify(snapshot, token) => {
                         let plan = result.and_then(|()| {
@@ -1188,6 +1289,8 @@ impl StateWriter {
             tx,
             pending: Patch::default(),
             joined: false,
+            serial: 0,
+            marks_again: false,
             thread: Some(thread),
         }
     }
@@ -1195,15 +1298,29 @@ impl StateWriter {
     pub fn joined(&mut self) {
         self.joined = true;
     }
+    /// The marks of `Notice::Marks` are taken in; false: more was to be saved
+    /// since, and they are told again with the next request.
+    pub fn marks_are_new(&mut self, serial: u64) -> bool {
+        let new = serial == self.serial && self.pending.is_empty();
+        self.marks_again |= !new;
+        new
+    }
     fn request(&mut self, library: &mut Library, action: Action) -> Result<()> {
         self.pending.capture(library);
         let request = Request {
+            serial: self.serial + u64::from(!self.pending.is_empty()),
             patch: std::mem::take(&mut self.pending),
             action,
             joined: self.joined,
+            marks_again: self.marks_again,
         };
+        let serial = request.serial;
         match self.tx.try_send(request) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.serial = serial;
+                self.marks_again = false;
+                Ok(())
+            }
             Err(TrySendError::Full(request)) => {
                 self.pending = request.patch;
                 Err(WriterBusy.into())
@@ -1241,6 +1358,8 @@ impl StateWriter {
                 patch: Patch::default(),
                 action: Action::Restore(path, true),
                 joined: false,
+                serial: self.serial,
+                marks_again: false,
             };
             self.tx
                 .try_send(request)
@@ -1256,6 +1375,8 @@ impl StateWriter {
             patch: Patch::default(),
             action: Action::Renew,
             joined: false,
+            serial: self.serial,
+            marks_again: false,
         };
         self.tx
             .try_send(request)
@@ -1504,6 +1625,8 @@ mod tests {
                 assert_eq!(actual, flush);
                 result
             }
+            // (Told once another window has saved.)
+            Notice::Marks(..) => saved(rx, flush),
             _ => panic!("Expected save result"),
         }
     }
@@ -1905,6 +2028,43 @@ mod tests {
             lib.rating_read(image, Some(5));
             lib.set_mark(image, None);
         }));
+        // Taken off in the image too.
+        assert!(!waits(&|lib| {
+            lib.rating_read(image, Some(5));
+            lib.set_mark(image, None);
+            lib.rating_read(image, Some(0));
+        }));
+        // Its file changed (a keyword): it has no mark, nor had one.
+        assert!(!waits(&|lib| {
+            lib.photos.entry(image.into()).or_default().identity = Some("id".into());
+        }));
+        // In two savings: the image of the first is known by the second.
+        let mut lib = Library::default();
+        let mut pending = Patch::default();
+        let mut waits = |change: &dyn Fn(&mut Library)| {
+            change(&mut lib);
+            let mut patch = Patch::default();
+            patch.capture(&mut lib);
+            pending.merge(patch);
+            pending.has_marks()
+        };
+        assert!(!waits(&|lib| assert!(lib.rating_read(image, Some(4)))));
+        // (Its file has become known.)
+        let known = |lib: &mut Library| {
+            lib.photos.entry(image.into()).or_default().identity = Some("id".into());
+        };
+        assert!(!waits(&known));
+        assert!(waits(&|lib| lib.set_mark(image, None)));
+        assert!(!waits(&|lib| assert!(!lib.rating_read(image, Some(0)))));
+        assert!(!waits(&known));
+        // One in the library only, taken off.
+        let mut lib = Library::default();
+        lib.set_mark(image, Some(Mark::Elite));
+        lib.photos.clear_changes();
+        lib.set_mark(image, None);
+        let mut patch = Patch::default();
+        patch.capture(&mut lib);
+        assert!(patch.has_marks());
     }
     #[test]
     fn another_instance_cannot_write_and_retry_retains_unsaved_edits() {
@@ -1935,6 +2095,81 @@ mod tests {
         lib.photos.forget_keywords();
         assert_eq!(*store.load().unwrap().photos, *lib.photos);
         writer.shutdown();
+    }
+    #[test]
+    fn a_waiting_window_follows_the_marks_that_another_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let [a, b, c, d] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map(Path::new);
+        let marks = |lib: &Library| [a, b, c, d].map(|path| lib.mark(path));
+        let (elite, favorite) = (Some(Mark::Elite), Some(Mark::Favorite));
+        let (mut first, first_rx) = writer(&store);
+        let mut one = Library::default();
+        one.set_mark(a, elite);
+        first.save(&mut one).unwrap();
+        saved(&first_rx, false).unwrap();
+        // Another window opens, and has a keyword and a mark of its own.
+        let (mut second, second_rx) = writer(&store);
+        let mut two = store.load().unwrap();
+        two.photos
+            .set_keywords(a.into(), [String::from("sea")].into_iter().collect());
+        two.set_mark(b, favorite);
+        second.save(&mut two).unwrap();
+        // What the other saves from now on is shown.
+        one.set_mark(a, None);
+        one.set_mark(c, favorite);
+        first.save(&mut one).unwrap();
+        saved(&first_rx, false).unwrap();
+        // (Changed after the last request: told again later.)
+        let follow = |second: &mut StateWriter, two: &mut Library, expected: [_; 4]| {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while marks(two) != expected {
+                assert!(std::time::Instant::now() < end, "{:?}", marks(two));
+                match second_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                    Notice::Marks(saved, serial) if second.marks_are_new(serial) => {
+                        two.follow_marks(*saved);
+                    }
+                    Notice::Marks(..) => second.save(two).unwrap(),
+                    _ => {}
+                }
+            }
+        };
+        follow(&mut second, &mut two, [None, favorite, favorite, None]);
+        assert_eq!(two.photos[a].tags.len(), 1);
+        // Also when this one has something to save all the time.
+        one.set_mark(a, elite);
+        first.save(&mut one).unwrap();
+        saved(&first_rx, false).unwrap();
+        let start = std::time::Instant::now();
+        while two.mark(a).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            let _ = second.save(&mut two);
+            for notice in second_rx.try_iter() {
+                if let Notice::Marks(saved, serial) = notice {
+                    if second.marks_are_new(serial) {
+                        two.follow_marks(*saved);
+                    }
+                }
+            }
+            std::thread::sleep(crate::repaint::HELD_INTERVAL / 4);
+        }
+        one.set_mark(a, None);
+        first.save(&mut one).unwrap();
+        saved(&first_rx, false).unwrap();
+        // The last thing the other saved is seen once it has closed, and
+        // everything is saved.
+        one.set_mark(d, elite);
+        first.save(&mut one).unwrap();
+        saved(&first_rx, false).unwrap();
+        first.shutdown();
+        follow(&mut second, &mut two, [None, favorite, favorite, elite]);
+        second.flush(&mut two).unwrap();
+        while !matches!(
+            second_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Notice::Saved(Ok(()), true)
+        ) {}
+        second.shutdown();
+        assert_eq!(marks(&store.load().unwrap()), marks(&two));
     }
     #[test]
     fn keyword_copies_go_after_a_backup_and_the_marks_stay_byte_for_byte() {

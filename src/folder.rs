@@ -323,6 +323,14 @@ impl FolderLoader {
             changes.internal(path.to_path_buf());
         }
     }
+    /// Those of `paths` in the open list are read again.
+    pub fn look_again(&self, paths: Vec<PathBuf>) {
+        if let Some(changes) = &self.changes {
+            for path in paths {
+                changes.internal(path);
+            }
+        }
+    }
     /// `paths` left the open list ahead of the folder's own notice: one
     /// that is back by then (a move undone at once) is listed again.
     pub fn dropped(&self, paths: &[PathBuf]) {

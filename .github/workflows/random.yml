@@ -12,7 +12,7 @@ on:
         default: ""
       tests:
         description: The tests, at the same time
-        default: "random_use_keeps random_use_of_the_settings damage_to_its_own_files marks_changed_elsewhere"
+        default: "random_use_keeps random_use_of_the_settings damage_to_its_own_files marks_changed_elsewhere several_windows"
 permissions:
   contents: read
 jobs:

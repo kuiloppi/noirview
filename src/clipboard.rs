@@ -6,20 +6,106 @@ use eframe::egui::{self, Color32, ColorImage};
 use image::RgbaImage;
 use std::path::PathBuf;
 
+/// Memory for the clipboard. Windows owns it once it has taken it.
 #[cfg(windows)]
-pub fn copy_files(paths: &[PathBuf]) -> Result<()> {
-    use anyhow::{bail, ensure};
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::GlobalFree;
+struct Memory(windows_sys::Win32::Foundation::HGLOBAL);
+#[cfg(windows)]
+impl Memory {
+    fn new(parts: &[&[u8]]) -> Result<Self> {
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        let size = parts.iter().map(|part| part.len()).sum();
+        // SAFETY: the parts are written one after another into memory of
+        // their size.
+        unsafe {
+            let memory = Self(GlobalAlloc(GMEM_MOVEABLE, size));
+            anyhow::ensure!(!memory.0.is_null(), "out of memory");
+            let mut to = GlobalLock(memory.0) as *mut u8;
+            anyhow::ensure!(!to.is_null(), "could not lock memory");
+            for part in parts {
+                std::ptr::copy_nonoverlapping(part.as_ptr(), to, part.len());
+                to = to.add(part.len());
+            }
+            GlobalUnlock(memory.0);
+            Ok(memory)
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: still this one's own.
+        unsafe { windows_sys::Win32::Foundation::GlobalFree(self.0) };
+    }
+}
+/// `data` (each with its format) in place of what is on the clipboard.
+/// Another program can hold it for a moment (a clipboard history after each
+/// copy): waited for as long as `patience`.
+#[cfg(windows)]
+fn put(data: Vec<(u32, Memory)>, patience: std::time::Duration) -> Result<()> {
+    use anyhow::Context;
+    use std::ptr::{null, null_mut};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE,
     };
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let failed = || std::io::Error::last_os_error();
+    // SAFETY: the window and the open clipboard are this thread's, and gone
+    // again before the end.
+    unsafe {
+        // Opened for a window of its own: when it is opened for none, another
+        // program doing the same can get it in the middle of this.
+        #[rustfmt::skip]
+        let window = CreateWindowExW(
+            0, class.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null(),
+        );
+        let end = std::time::Instant::now() + patience;
+        let mut open = OpenClipboard(window) != 0;
+        while !open && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            open = OpenClipboard(window) != 0;
+        }
+        let mut result = Ok(());
+        if open {
+            if EmptyClipboard() == 0 {
+                result = Err(failed());
+            }
+            for (format, memory) in data {
+                if result.is_ok() {
+                    if SetClipboardData(format, memory.0 as _).is_null() {
+                        result = Err(failed());
+                    } else {
+                        std::mem::forget(memory);
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+        if !window.is_null() {
+            DestroyWindow(window);
+        }
+        anyhow::ensure!(open, "the clipboard is in use by another program");
+        result.context("the clipboard did not take it")
+    }
+}
+/// What the window's own thread waits for the clipboard at most.
+#[cfg(windows)]
+const MOMENT: std::time::Duration = std::time::Duration::from_millis(120);
+#[cfg(windows)]
+fn bytes_of(wide: &[u16]) -> Vec<u8> {
+    wide.iter().flat_map(|unit| unit.to_le_bytes()).collect()
+}
+
+#[cfg(windows)]
+pub fn copy_files(paths: &[PathBuf]) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::DROPFILES;
     const CF_HDROP: u32 = 15;
-    ensure!(!paths.is_empty(), "nothing to copy");
+    anyhow::ensure!(!paths.is_empty(), "nothing to copy");
     // DROPFILES, then the paths as wide strings, each ended by a zero and the
     // list by another.
     let mut wide: Vec<u16> = vec![];
@@ -31,41 +117,13 @@ pub fn copy_files(paths: &[PathBuf]) -> Result<()> {
         wide.push(0);
     }
     wide.push(0);
-    let header = std::mem::size_of::<DROPFILES>();
-    let size = header + wide.len() * 2;
-    unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, size);
-        ensure!(!memory.is_null(), "out of memory");
-        let base = GlobalLock(memory) as *mut u8;
-        if base.is_null() {
-            GlobalFree(memory);
-            bail!("could not lock memory");
-        }
-        let files = base as *mut DROPFILES;
-        std::ptr::write_bytes(base, 0, size);
-        (*files).pFiles = header as u32;
-        (*files).fWide = 1;
-        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, base.add(header), wide.len() * 2);
-        GlobalUnlock(memory);
-        // A clipboard history can hold it for a moment after each copy.
-        let mut tries = 0;
-        while OpenClipboard(std::ptr::null_mut()) == 0 {
-            tries += 1;
-            if tries == 10 {
-                GlobalFree(memory);
-                bail!("the clipboard is in use by another program");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        EmptyClipboard();
-        let set = SetClipboardData(CF_HDROP, memory as _);
-        CloseClipboard();
-        if set.is_null() {
-            GlobalFree(memory);
-            bail!("could not set the clipboard");
-        }
-    }
-    Ok(())
+    // (Where the paths begin, and that they are wide.)
+    let mut header = [0; std::mem::size_of::<DROPFILES>()];
+    let size = header.len() as u32;
+    header[std::mem::offset_of!(DROPFILES, pFiles)..][..4].copy_from_slice(&size.to_le_bytes());
+    header[std::mem::offset_of!(DROPFILES, fWide)] = 1;
+    let memory = Memory::new(&[&header, &bytes_of(&wide)])?;
+    put(vec![(CF_HDROP, memory)], MOMENT)
 }
 
 #[cfg(not(windows))]
@@ -87,35 +145,69 @@ pub fn copy_text(ctx: &egui::Context, text: String) -> Result<()> {
         Ok(())
     }
 }
-/// Another program can hold the clipboard for a moment: tried for 0.1 s
-/// (the library itself tries for a fifth of that).
 #[cfg(windows)]
 fn set_text(text: &str) -> Result<()> {
-    let mut tries = 0;
-    loop {
-        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
-            Ok(()) => return Ok(()),
-            Err(arboard::Error::ClipboardOccupied) if tries < 4 => tries += 1,
-            Err(arboard::Error::ClipboardOccupied) => {
-                anyhow::bail!("the clipboard is in use by another program")
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    put(
+        vec![(CF_UNICODETEXT, Memory::new(&[&bytes_of(&wide)])?)],
+        MOMENT,
+    )
 }
 
-/// Copy image, from a thread of its own (the clipboard's copy is packed as
-/// PNG too, which takes its time). `Some` where egui is to copy it.
+/// Copy image, from a thread of its own (it is packed as PNG too, which takes
+/// its time: before the clipboard is opened, which the others wait for).
+/// `Some` where egui is to copy it.
 #[cfg(windows)]
 pub fn copy_image(image: RgbaImage) -> Result<Option<ColorImage>> {
-    let (width, height) = image.dimensions();
-    let data = arboard::ImageData {
-        width: width as usize,
-        height: height as usize,
-        bytes: image.into_raw().into(),
-    };
-    arboard::Clipboard::new()?.set_image(data)?;
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    const CF_DIBV5: u32 = 17;
+    let mut png = Vec::new();
+    image.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))?;
+    let png = Memory::new(&[&png])?;
+    let name: Vec<u16> = "PNG\0".encode_utf16().collect();
+    // SAFETY: a text that ends in a zero.
+    let format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+    let picture = bitmap(image)?;
+    // PNG first: some programs take the first form they know, and it keeps
+    // see-through parts best.
+    let mut data = vec![(CF_DIBV5, picture)];
+    if format != 0 {
+        data.insert(0, (format, png));
+    }
+    put(data, std::time::Duration::from_secs(2))?;
     Ok(None)
+}
+/// The image as Windows' own bitmap: from the bottom row up (Word does not
+/// take the other order), blue first.
+#[cfg(windows)]
+fn bitmap(mut image: RgbaImage) -> Result<Memory> {
+    use windows_sys::Win32::Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS, LCS_GM_IMAGES};
+    /// `LCS_sRGB`.
+    const SRGB: u32 = 0x7352_4742;
+    image::imageops::flip_vertical_in_place(&mut image);
+    for pixel in image.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let size = std::mem::size_of::<BITMAPV5HEADER>();
+    // SAFETY: a structure of numbers only.
+    let mut header: BITMAPV5HEADER = unsafe { std::mem::zeroed() };
+    header.bV5Size = size as u32;
+    header.bV5Width = image.width() as i32;
+    header.bV5Height = image.height() as i32;
+    header.bV5Planes = 1;
+    header.bV5BitCount = 32;
+    header.bV5Compression = BI_BITFIELDS;
+    header.bV5SizeImage = image.as_raw().len() as u32;
+    header.bV5RedMask = 0x00ff_0000;
+    header.bV5GreenMask = 0x0000_ff00;
+    header.bV5BlueMask = 0x0000_00ff;
+    header.bV5AlphaMask = 0xff00_0000;
+    header.bV5CSType = SRGB;
+    header.bV5Intent = LCS_GM_IMAGES as u32;
+    // SAFETY: its bytes, as long as it is there.
+    let header = unsafe { std::slice::from_raw_parts((&raw const header).cast::<u8>(), size) };
+    Memory::new(&[header, image.as_raw()])
 }
 #[cfg(not(windows))]
 pub fn copy_image(image: RgbaImage) -> Result<Option<ColorImage>> {
@@ -162,6 +254,31 @@ mod tests {
         set_text("sky, sea\nseed 7 日本").unwrap();
         let text = arboard::Clipboard::new().unwrap().get_text().unwrap();
         assert_eq!(text, "sky, sea\nseed 7 日本");
+
+        // While another program looks at the clipboard all the time, opening
+        // it for no window.
+        let looking = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            use std::sync::atomic::Ordering;
+            use windows_sys::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+            scope.spawn(|| {
+                while looking.load(Ordering::SeqCst) {
+                    if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                        unsafe { CloseClipboard() };
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            });
+            let big = RgbaImage::from_pixel(700, 500, image::Rgba([1, 2, 3, 255]));
+            let copied: Vec<_> = (0..30)
+                .map(|n| match n % 2 {
+                    0 => copy_image(big.clone()).map(|_| ()),
+                    _ => set_text(&format!("copy {n}")),
+                })
+                .collect();
+            looking.store(false, Ordering::SeqCst);
+            assert!(copied.iter().all(Result::is_ok), "{copied:?}");
+        });
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a b ä.png");

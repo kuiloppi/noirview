@@ -272,6 +272,10 @@ pub fn hash(path: &Path) -> Result<Vec<u8>> {
 /// An image being copied, before it has its name (`.tmp…`: not the folder's
 /// watcher's business).
 const COPYING: &str = ".tmp-noirview-move-";
+/// What tells that a file was written again.
+fn stamp(file: &fs::Metadata) -> Option<(u64, std::time::SystemTime)> {
+    Some((file.len(), file.modified().ok()?))
+}
 fn safe_copy(source: &Path, target: &Path, verify: bool) -> Result<()> {
     let before = fs::metadata(source)?;
     ensure!(before.is_file(), "Source is not a file");
@@ -405,6 +409,8 @@ pub fn move_batch_with(
         // The items' places in the journal: images gone leave `items`.
         let mut places: Vec<usize> = (0..count).collect();
         let mut idx = 0;
+        // How many times the image at `idx` was copied anew.
+        let mut recopied = 0;
         while idx < items.len() {
             // Between two images: each is moved whole or not at all.
             while control.paused.load(Ordering::SeqCst) && !control.stop.load(Ordering::SeqCst) {
@@ -416,6 +422,8 @@ pub fn move_batch_with(
             }
             let done = base + idx + report.missing;
             control.done.store(done, Ordering::SeqCst);
+            // Another window may be saving a keyword or a mark into it.
+            let _turn = crate::metadata::turn(&items[idx].source);
             // Deleted or renamed elsewhere meanwhile: the others still go.
             if fs::symlink_metadata(&items[idx].source)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -477,6 +485,7 @@ pub fn move_batch_with(
                 }
             }
             let i = &items[idx];
+            let copied_as = fs::metadata(&i.source).ok().and_then(|now| stamp(&now));
             if let Err(e) = safe_copy(&i.source, &i.target, verify) {
                 if e.downcast_ref::<std::io::Error>()
                     .map(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
@@ -505,6 +514,18 @@ pub fn move_batch_with(
             if let Some(copied) = &control.copied {
                 copied(&i.source, &i.target);
             }
+            // Saved again by another program since it was copied: that is what
+            // is moved, so it is copied anew.
+            let now = fs::metadata(&i.source).ok().and_then(|now| stamp(&now));
+            if now.is_some() && now != copied_as && recopied < 3 {
+                recopied += 1;
+                fs::remove_file(&i.target)?;
+                if has_side {
+                    fs::remove_file(&target_side)?;
+                }
+                continue;
+            }
+            recopied = 0;
             // Removed by another program since it was copied (its folder is
             // there, so the drive is too): the copy is the image now.
             let gone = |e: &std::io::Error| {
@@ -1084,6 +1105,37 @@ mod tests {
             assert!(!item.source.exists());
         }
         assert!(journals(&dest).unwrap().is_empty());
+    }
+    #[test]
+    fn an_image_saved_elsewhere_right_after_it_was_copied_moves_as_it_was_saved() {
+        for (verify, saves) in [(false, 1), (true, 2), (true, 9)] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("dest");
+            fs::create_dir_all(&dest).unwrap();
+            let file = dir.path().join("a.jpg");
+            fs::write(&file, b"before").unwrap();
+            fs::write(crate::metadata::sidecar(&file), b"<x/>").unwrap();
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let control = MoveControl {
+                copied: Some(Box::new(move |from: &Path, _: &Path| {
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    if n < saves {
+                        fs::write(from, format!("saved {}", "x".repeat(n))).unwrap();
+                    }
+                })),
+                ..Default::default()
+            };
+            let items = plan(std::slice::from_ref(&file), &dest).unwrap();
+            let report = move_batch_with(items.clone(), verify, Conflict::Cancel, &control);
+            assert_eq!((report.error, report.moved.len()), (None, 1));
+            assert!(!file.exists());
+            // (Not for ever: one saved all the time is moved as it was last
+            // copied.)
+            let now = fs::read_to_string(&items[0].target).unwrap();
+            assert_eq!(now, format!("saved {}", "x".repeat(saves.min(3) - 1)));
+            assert!(crate::metadata::sidecar(&items[0].target).exists());
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 2);
+        }
     }
     #[test]
     fn an_image_gone_before_its_turn_does_not_stop_the_move() {

@@ -4,6 +4,7 @@
 //! `NOIRVIEW_FUZZ_SECONDS=60 cargo test random_use -- --ignored --nocapture`.
 use super::*;
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 const SCREEN: Vec2 = Vec2::new(1280., 820.);
@@ -129,6 +130,8 @@ struct World {
     pixels: std::collections::HashMap<egui::TextureId, [u8; 3]>,
     pictures: Vec<(Rect, egui::TextureId)>,
     settings: bool,
+    /// Other windows are open: one of them can have the library.
+    shared: bool,
     /// `NOIRVIEW_FUZZ_FULL=1`, with `TMPDIR` on a small disk of its own: a
     /// file that takes all the room left now and then.
     ballast: Option<PathBuf>,
@@ -340,6 +343,7 @@ impl World {
             spoiled: false,
             rotted: false,
             settings,
+            shared: false,
         };
         for i in 0..40 {
             w.make(if i < 28 { "photos" } else { "other" });
@@ -1404,6 +1408,8 @@ impl World {
                         "keywords from outside {} {words:?}",
                         path.display()
                     ));
+                    // (Not at the very moment when it is being moved.)
+                    let _turn = metadata::turn(&path);
                     let _ = metadata::write(&path, &words);
                 }
             }
@@ -1412,6 +1418,7 @@ impl World {
                     [None, Some(Mark::Favorite), Some(Mark::Elite)][self.rng.gen_range(0..3)];
                 if let Some(path) = self.some_image() {
                     self.note(format!("mark from outside {} {mark:?}", path.display()));
+                    let _turn = metadata::turn(&path);
                     let _ = metadata::write_mark(&path, mark);
                 }
             }
@@ -1735,8 +1742,8 @@ impl World {
         // be saved: a damaged one waits for its restoring.)
         let mut at = std::collections::BTreeMap::<&String, &PathBuf>::new();
         for (path, meta) in v.lib.photos.iter() {
-            let Some(id) = (meta.identity.as_ref()).filter(|_| meta.favorite && v.persist_allowed)
-            else {
+            let own = v.persist_allowed && !self.shared;
+            let Some(id) = (meta.identity.as_ref()).filter(|_| meta.favorite && own) else {
                 continue;
             };
             if let Some(other) = at.insert(id, path) {
@@ -2139,6 +2146,333 @@ fn marks_changed_elsewhere_after_a_rename_hold() {
         result = result.and_then(|()| w.check());
         if let Err(error) = result {
             for line in &w.log {
+                println!("{line}");
+            }
+            panic!("seed {seed}: {error}");
+        }
+    }
+    println!("{round} rounds");
+}
+
+/// A window that is not the one in use (that is `World::v`), with what the
+/// test keeps of it.
+struct Other {
+    name: usize,
+    ctx: egui::Context,
+    v: Viewer,
+    texts: Vec<(Pos2, String)>,
+    pixels: std::collections::HashMap<egui::TextureId, [u8; 3]>,
+    pictures: Vec<(Rect, egui::TextureId)>,
+    seen: std::collections::BTreeMap<PathBuf, String>,
+    open: String,
+}
+/// Several windows of the same images: each is used in its turn.
+struct Windows {
+    w: World,
+    /// The name of the one in use, and how many there have been.
+    name: usize,
+    count: usize,
+    others: Vec<Other>,
+    /// The mark each image was last given in each window, since all of them
+    /// were last looked at.
+    marks: BTreeMap<u32, BTreeMap<usize, Option<Mark>>>,
+    words: BTreeMap<u32, BTreeSet<String>>,
+}
+impl Windows {
+    fn turn_to(&mut self, which: usize) {
+        use std::mem::swap;
+        let (w, o) = (&mut self.w, &mut self.others[which]);
+        swap(&mut self.name, &mut o.name);
+        swap(&mut w.ctx, &mut o.ctx);
+        swap(&mut w.v, &mut o.v);
+        swap(&mut w.texts, &mut o.texts);
+        swap(&mut w.pixels, &mut o.pixels);
+        swap(&mut w.pictures, &mut o.pictures);
+        swap(&mut w.seen, &mut o.seen);
+        swap(&mut w.open, &mut o.open);
+        w.sorted.0 = u64::MAX;
+        w.log.push_back(format!("  window {}", self.name));
+    }
+    /// A frame of each.
+    fn all_run(&mut self) {
+        self.w.run(vec![]);
+        for which in 0..self.others.len() {
+            self.turn_to(which);
+            self.w.run(vec![]);
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    fn open(&mut self, folder: PathBuf) -> Result<(), String> {
+        let store = crate::storage::Store {
+            path: self.w.dir.path().join("data/library.json"),
+            exe_dir: self.w.dir.path().to_path_buf(),
+        };
+        let startup = Startup::with_reader(
+            move || Loaded {
+                library: store.load().map_err(|e| format!("{e:#}")),
+                store: Some(store),
+            },
+            || {},
+        );
+        let ctx = egui::Context::default();
+        let v = Viewer::bootstrap(ctx.clone(), "test GPU".into(), Some(folder), startup);
+        v.picking.store(true, Ordering::SeqCst);
+        self.count += 1;
+        self.w.note(format!("window {} opens", self.count));
+        self.others.push(Other {
+            name: self.count,
+            ctx,
+            v,
+            texts: vec![],
+            pixels: Default::default(),
+            pictures: vec![],
+            seen: Default::default(),
+            open: String::new(),
+        });
+        self.turn_to(self.others.len() - 1);
+        let end = Instant::now() + Duration::from_secs(30);
+        while self.w.v.startup.is_some() {
+            if Instant::now() > end {
+                return Err("never started".into());
+            }
+            self.all_run();
+        }
+        Ok(())
+    }
+    /// The window in use closed; another comes in its place.
+    fn close(&mut self) -> Result<(), String> {
+        self.w.note(format!("window {} closes", self.name));
+        let name = self.name;
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut asked = Instant::now() - Duration::from_secs(9);
+        while !self.w.v.close_allowed {
+            // Again, should keywords have been on their way to the images.
+            if !self.w.v.closing && asked.elapsed() > Duration::from_millis(300) {
+                asked = Instant::now();
+                self.w.close = true;
+            }
+            if let Some(Dialog::CloseFailed { message, .. }) = &self.w.v.dialog {
+                return Err(format!("window {name} asks as it closes: {message}"));
+            }
+            if Instant::now() > end {
+                let v = &self.w.v;
+                return Err(format!(
+                    "window {name} never closed: busy {} saving {:?} closing {}",
+                    v.busy, v.tag_saving, v.closing
+                ));
+            }
+            self.w.run(vec![]);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        eframe::App::on_exit(&mut self.w.v, None);
+        if !self.others.is_empty() {
+            self.turn_to(0);
+            self.others.remove(0);
+        }
+        Ok(())
+    }
+    /// All of them as the files are, and those as was last asked.
+    fn settle(&mut self) -> Result<(), String> {
+        self.w.note("settling".into());
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut quiet = 0;
+        while quiet < 40 && Instant::now() < end {
+            self.all_run();
+            let still = |v: &Viewer| {
+                v.tag_saving.is_none() && v.mark_pending.is_empty() && !v.busy && !v.loading
+            };
+            let all = still(&self.w.v) && self.others.iter().all(|o| still(&o.v));
+            quiet = if all { quiet + 1 } else { 0 };
+        }
+        for which in 0..=self.others.len() {
+            if which > 0 {
+                self.turn_to(which - 1);
+            }
+            let name = self.name;
+            self.w.shared = !self.others.is_empty();
+            (self.w.check()).map_err(|e| format!("window {name}: {e}"))?;
+        }
+        self.files_are_right()
+    }
+    fn files_are_right(&mut self) -> Result<(), String> {
+        let folder = self.w.dir.path().to_path_buf();
+        for path in ["photos", "other", "dest"].map(|f| folder.join(f)) {
+            for path in self.w.images(&path, true) {
+                let (Some(id), Ok(now)) = (self.w.id(&path), metadata::read_all(&path)) else {
+                    return Err(format!("{path:?} cannot be read"));
+                };
+                let mark = now.rating.and_then(Mark::from_rating);
+                let given = self.marks.entry(id).or_default();
+                if !given.is_empty() && !given.values().any(|m| *m == mark) {
+                    return Err(format!("{path:?} is {mark:?}, was given {given:?}"));
+                }
+                *given = BTreeMap::from([(0, mark)]);
+                let words = self.words.entry(id).or_default();
+                if !words.is_subset(&now.tags) {
+                    return Err(format!("{path:?} has {:?}, was given {words:?}", now.tags));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn step(&mut self) -> Result<(), String> {
+        if !self.others.is_empty() {
+            let which = self.w.rng.gen_range(0..self.others.len());
+            self.turn_to(which);
+        }
+        let shown: Vec<PathBuf> = self.w.v.files.iter().map(|p| p.to_path_buf()).collect();
+        let count = self.w.rng.gen_range(1..5);
+        let some: Vec<PathBuf> = (shown.choose_multiple(&mut self.w.rng, count))
+            .filter(|p| p.exists())
+            .cloned()
+            .collect();
+        let ids: Vec<u32> = some.iter().filter_map(|p| self.w.id(p)).collect();
+        let names: Vec<_> = some.iter().map(|p| p.file_name().unwrap()).collect();
+        let ready = !some.is_empty() && !self.w.v.busy && !self.w.v.view_pending;
+        // (An image moved in one window as another begins to save a keyword
+        // into it is not found, and that is told.)
+        let others = || self.others.iter().map(|o| &o.v);
+        let moving = others().any(|v| v.busy);
+        let saving = others().any(|v| some.iter().any(|p| v.tag_pending.contains_key(p)));
+        let mut marked = |w: &mut World, mark: Option<Mark>| {
+            w.note(format!(
+                "window {} marks {mark:?}: {names:?} {ids:?}",
+                self.name
+            ));
+            // An image that is so already, as this window knows it, may be
+            // left as it is, though another has just marked it.
+            let ids: Vec<(u32, bool)> = (some.iter())
+                .filter_map(|p| {
+                    let v = &w.v;
+                    let new = v.lib.ratings.get(p) != mark || v.mark_pending.contains_key(p);
+                    Some((w.id(p)?, new))
+                })
+                .collect();
+            match mark {
+                None => w.v.remove_marks(&some),
+                Some(mark) => w.v.mark_paths(&some, mark == Mark::Elite, true),
+            }
+            for (id, new) in ids {
+                // (What it was may stay where another window changes it too.)
+                let given = self.marks.entry(id).or_default();
+                if new {
+                    given.remove(&0);
+                }
+                given.insert(self.name, mark);
+            }
+        };
+        let mark = [None, Some(Mark::Favorite), Some(Mark::Elite)][self.w.rng.gen_range(0..3)];
+        match self.w.rng.gen_range(0..14) {
+            0..=4 if ready => marked(&mut self.w, mark),
+            5 if ready && !moving => {
+                let word = format!("w{}", self.w.rng.gen_range(0..4));
+                self.w.note(format!(
+                    "window {} adds {word}: {names:?} {ids:?}",
+                    self.name
+                ));
+                let words = BTreeSet::from([word.clone()]);
+                let entries = some.iter().map(|p| (p.clone(), words.clone())).collect();
+                self.w.v.queue_tag_job(entries, TagChange::Add, false);
+                for id in ids {
+                    self.words.entry(id).or_default().insert(word.clone());
+                }
+            }
+            6 if ready && !saving => {
+                marked(&mut self.w, mark.or(Some(Mark::Favorite)));
+                let v = &mut self.w.v;
+                (v.grid, v.grid_viewer, v.move_mode, v.tag_mode) = (true, None, true, false);
+                v.move_selection = some.into_iter().collect();
+                v.move_clicked();
+                self.w.run(vec![]);
+                self.w.click_one_of(&["Move"]);
+            }
+            7 if !some.is_empty() => {
+                let path = &some[0];
+                let to = format!("r{}", path.file_name().unwrap().to_string_lossy());
+                // (Nobody renames an image in the few milliseconds that a mark
+                // or a keyword takes to go into it.)
+                let saving = std::iter::once(&self.w.v)
+                    .chain(self.others.iter().map(|o| &o.v))
+                    .any(|v| v.mark_pending.contains_key(path) || v.tag_pending.contains_key(path));
+                // (A name can be as long as it can be already.)
+                if to.len() < 200 && !saving {
+                    let to = path.with_file_name(to);
+                    let beside = (metadata::sidecar(path), metadata::sidecar(&to));
+                    self.w
+                        .note(format!("renamed to {:?} {:?}", to.file_name(), ids.first()));
+                    if std::fs::rename(path, &to).is_ok() {
+                        let _ = std::fs::rename(beside.0, beside.1);
+                    }
+                }
+            }
+            8 if self.others.len() < 2 => {
+                let folder = ["photos", "other"][self.w.rng.gen_range(0..2)];
+                self.open(self.w.dir.path().join(folder))?;
+            }
+            9 if !self.others.is_empty() => self.close()?,
+            10 => {
+                let folder = ["photos", "other", "dest"][self.w.rng.gen_range(0..3)];
+                self.w.note(format!("window {} opens {folder}", self.name));
+                let folder = self.w.dir.path().join(folder);
+                if !self.w.v.busy && !self.w.images(&folder, false).is_empty() {
+                    self.w.v.open(folder);
+                }
+            }
+            _ => {
+                for _ in 0..self.w.rng.gen_range(0..80) {
+                    self.all_run();
+                }
+            }
+        }
+        for _ in 0..self.w.rng.gen_range(0..6) {
+            self.all_run();
+        }
+        Ok(())
+    }
+    fn used(&mut self) -> Result<(), String> {
+        // (The library on the disk, for the others to read.)
+        self.w.v.open(self.w.dir.path().join("photos"));
+        self.w.check()?;
+        self.w.restart()?;
+        self.open(self.w.dir.path().join("photos"))?;
+        for _ in 0..3 {
+            for _ in 0..self.w.rng.gen_range(5..25) {
+                self.step()?;
+            }
+            self.settle()?;
+        }
+        for _ in 0..self.w.rng.gen_range(0..4) {
+            self.step()?;
+        }
+        while !self.others.is_empty() {
+            self.close()?;
+        }
+        self.settle()?;
+        self.w.restart()?;
+        self.settle()
+    }
+}
+/// Two or three windows used at once: what is done to an image in any of
+/// them is in the image, and all of them show it.
+#[test]
+#[ignore = "by hand, for as long as wanted"]
+fn several_windows_used_at_once() {
+    let end = Instant::now() + crate::fuzz::seconds();
+    let first = crate::fuzz::seed();
+    let mut round = 0;
+    while Instant::now() < end {
+        let seed = first.wrapping_add(round);
+        round += 1;
+        let mut windows = Windows {
+            w: World::new(seed, false),
+            name: 1,
+            count: 1,
+            others: vec![],
+            marks: Default::default(),
+            words: Default::default(),
+        };
+        if let Err(error) = windows.used() {
+            for line in &windows.w.log {
                 println!("{line}");
             }
             panic!("seed {seed}: {error}");

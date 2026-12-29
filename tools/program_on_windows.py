@@ -21,7 +21,7 @@ import sys
 import time
 from ctypes import wintypes
 
-from PIL import Image, ImageDraw, ImageGrab
+from PIL import Image, ImageDraw, ImageGrab, PngImagePlugin
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -46,6 +46,11 @@ user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetAncestor.restype = wintypes.HWND
 user32.mouse_event.argtypes = [wintypes.DWORD] * 4 + [ctypes.c_size_t]
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+user32.GetClipboardData.argtypes = [wintypes.UINT]
+user32.GetClipboardData.restype = wintypes.HANDLE
+user32.OpenClipboard.argtypes = [wintypes.HWND]
+kernel32.GlobalLock.argtypes = kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+kernel32.GlobalLock.restype = ctypes.c_void_p
 Found = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 PICTURES = "--pictures" in sys.argv
@@ -61,6 +66,8 @@ KEYS = {"left": 0x25, "right": 0x27, "escape": 0x1B, "delete": 0x2E, "enter": 0x
         "tab": 0x09, "space": 0x20, "o": 0x4F, "g": 0x47, "s": 0x53, "i": 0x49, "t": 0x54, "z": 0x5A}
 problems = []
 started = time.time()
+# (What cannot be told in the letters of the log is told as numbers.)
+sys.stdout.reconfigure(errors="backslashreplace")
 
 
 def say(text):
@@ -480,7 +487,11 @@ def opened_by_the_dialog():
         if not check(dialog, f"{times}: the dialog is there"):
             break
         time.sleep(2)
-        front(dialog[0][0])
+        # (Alt, which `front` presses, would take the first letter.)
+        if user32.GetForegroundWindow() != dialog[0][0]:
+            front(dialog[0][0])
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.keybd_event(0x12, 0, 2, 0)
         # (The field for the folder's name has the keyboard as it opens.)
         write(folder if times == "once" else IMAGES)
         time.sleep(0.5)
@@ -722,6 +733,237 @@ def other_graphics():
         close()
 
 
+def text_copied():
+    """The text on the clipboard, or None."""
+    if not user32.OpenClipboard(None):
+        return None
+    try:
+        data = user32.GetClipboardData(13)
+        at = kernel32.GlobalLock(data) if data else None
+        text = ctypes.wstring_at(at) if at else None
+        if at:
+            kernel32.GlobalUnlock(data)
+        return text
+    finally:
+        user32.CloseClipboard()
+
+
+def copied():
+    """The files or the image on the clipboard, or None."""
+    try:
+        return ImageGrab.grabclipboard()
+    except OSError:  # Held by another program for a moment.
+        return None
+
+
+def copying():
+    say("== copied to the clipboard")
+    folder = os.path.join(WORK, "copied äö")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "with a prompt 日本.png")
+    words = PngImagePlugin.PngInfo()
+    words.add_itxt("parameters", "a castle, äö 日本\nNegative prompt: blurry, low\n"
+                   "Steps: 20, Sampler: Euler a, CFG scale: 7, Seed: 1234567, Size: 1600x1000")
+    Image.new("RGB", (1600, 1000), colour(6)).save(path, pnginfo=words)
+    start(path)
+    if not shows(6, "started", 30):
+        return
+    time.sleep(1)
+    window = windows()[0][0]
+    user32.SetWindowPos(window, None, 0, 0, 1280, 880, 4)
+    time.sleep(1)
+    front(window)
+
+    def choose(down):
+        """The menu's row that is so far below the pointer."""
+        left, top, right, bottom = rect(window, True)
+        mouse(window, 0.3, 0.1, *RIGHT)
+        time.sleep(0.6)
+        picture(f"copy-{down}", window)
+        mouse(window, 0.3 + 40 / (right - left), 0.1 + down / (bottom - top), *LEFT)
+
+    def told(right, down):
+        """What the program says, when nothing was copied."""
+        if not right:
+            picture(f"not-copied-{down}", window)
+        return right
+
+    choose(277)
+    files, took = until(lambda: isinstance(copied(), list) and copied(), 5)
+    check(files and [os.path.normcase(f) for f in files] == [os.path.normcase(path)],
+          f"Copy file ({took:.1f} s): {files}")
+    choose(303)
+    there, took = until(lambda: isinstance(copied(), Image.Image) and copied(), 3)
+    check(told(there, 303) and there.size == (1600, 1000) and there.convert("RGB").getpixel((800, 500)) == colour(6),
+          f"Copy image ({took:.1f} s): {there and (there.size, there.getpixel((800, 500)))}, is {colour(6)}")
+    for down, name, wanted in ((159, "positive prompt", "a castle, äö 日本"), (185, "negative prompt", "blurry, low"),
+                               (211, "seed", "1234567")):
+        choose(down)
+        right, took = until(lambda: text_copied() == wanted, 1.5)
+        check(told(right, down), f"Copy {name} ({took:.1f} s): {text_copied()!r}")
+    # Held by another program for longer than the copying waits: told, and no harm.
+    if user32.OpenClipboard(None):
+        choose(277)
+        time.sleep(1)
+        picture("copy-held", window)
+        user32.CloseClipboard()
+    choose(277)
+    files, took = until(lambda: isinstance(copied(), list) and copied(), 5)
+    check(files, f"Copy file after that ({took:.1f} s)")
+    close()
+
+
+DRAG = """
+Add-Type -AssemblyName System.Windows.Forms
+$form = New-Object Windows.Forms.Form
+$form.StartPosition = 'Manual'; $form.TopMost = $true; $form.Text = 'drag from here'
+$form.Location = '780,480'; $form.Size = '220,180'
+$form.Add_MouseDown({
+    $files = New-Object Collections.Specialized.StringCollection
+    $env:DRAGGED.Split('|') | ForEach-Object { [void]$files.Add($_) }
+    $data = New-Object Windows.Forms.DataObject
+    $data.SetFileDropList($files)
+    Write-Host ('dropped: ' + $form.DoDragDrop($data, 'Copy, Move, Link'))
+    $form.Close()
+})
+[Windows.Forms.Application]::Run($form)
+"""
+
+
+def titled(title):
+    user32.FindWindowW.restype = wintypes.HWND
+    return user32.FindWindowW(None, title)
+
+
+def dropped():
+    say("== dragged from another window and dropped")
+    if WINE:
+        say("      not here: another program's drag needs .NET")
+        return
+    folder = os.path.join(WORK, "dropped äö")
+    os.makedirs(folder, exist_ok=True)
+    for n in (1, 4, 7):
+        make(os.path.join(folder, f"d{n:02}.png"), n)
+    start(image(2))
+    if not shows(2, "started", 30):
+        return
+    time.sleep(1)
+    window = windows()[0][0]
+    user32.SetWindowPos(window, None, 0, 0, 760, 560, 4)
+    time.sleep(1)
+
+    def drop(what, *paths):
+        source = subprocess.Popen(["powershell", "-NoProfile", "-Sta", "-Command", DRAG],
+                                  env=dict(os.environ, DRAGGED="|".join(paths)))
+        there, _ = until(lambda: titled("drag from here"), 40)
+        if not check(there, f"{what}: the other window is there"):
+            source.kill()
+            return
+        time.sleep(1)
+        left, top, right, bottom = rect(window, True)
+        user32.SetCursorPos(890, 590)
+        time.sleep(0.2)
+        user32.mouse_event(2, 0, 0, 0, 0)
+        for step in range(21):
+            time.sleep(0.05)
+            user32.SetCursorPos(*(int(a + (b - a) * step / 20) for a, b in
+                                  ((890, (left + right) // 2), (590, (top + bottom) // 2))))
+            if step == 19:
+                time.sleep(0.5)
+                picture(f"drag-{what.replace(' ', '-')}")
+        time.sleep(0.2)
+        user32.mouse_event(4, 0, 0, 0, 0)
+        try:
+            source.wait(10)
+        except subprocess.TimeoutExpired:
+            check(False, f"{what}: the other window did not let go")
+            source.kill()
+
+    drop("an image", image(9))
+    shows(9, "an image dropped", 10)
+    key(window, "left")
+    shows(8, "the one before it in its folder", 5)
+    drop("a folder", folder)
+    shows(1, "a folder dropped", 10)
+    key(window, "right")
+    shows(4, "the next one in it", 5)
+    drop("two images", image(10), image(11))
+    time.sleep(3)
+    say(f"      two images dropped: image {shown(window)} is shown")
+    picture("two-dropped", window)
+    check(all(os.path.exists(p) for p in (image(9), image(10), image(11), folder)), "all are where they were")
+    close()
+
+
+def on_the_screen(window):
+    """How much of the window's title bar can be taken hold of."""
+    left, top, right, _ = rect(window)
+    across = min(right, user32.GetSystemMetrics(0)) - max(left, 0)
+    return top >= -10 and top < user32.GetSystemMetrics(1) - 30 and across > 100
+
+
+def place():
+    say("== the window's place kept over a restart")
+
+    def again(what, end=close):
+        end()
+        start(image(3))
+        if not shows(3, what, 30):
+            picture(what.replace(" ", "-"))
+        time.sleep(1)
+        found = windows()
+        return found[0][0] if found else None
+
+    start(image(3))
+    if not shows(3, "started", 30):
+        return
+    time.sleep(1)
+    window = windows()[0][0]
+    user32.SetWindowPos(window, None, 60, 70, 820, 610, 4)
+    time.sleep(1)
+    put = rect(window)
+    window = again("moved and closed")
+    check(rect(window) == put, f"it opens where it was: {rect(window)}, was {put}")
+
+    user32.ShowWindow(window, 3)
+    time.sleep(1)
+    window = again("maximized and closed")
+    check(user32.IsZoomed(window), f"it opens maximized: {rect(window)}")
+    user32.ShowWindow(window, 9)
+    time.sleep(1)
+    check(rect(window) == put, f"then restored it is where it was: {rect(window)}, was {put}")
+
+    user32.ShowWindow(window, 6)
+    time.sleep(1)
+    window = again("minimized and closed")
+    check(not user32.IsIconic(window) and on_the_screen(window),
+          f"it opens on the screen: {rect(window)}, was {put}")
+    user32.SetWindowPos(window, None, *put[:2], put[2] - put[0], put[3] - put[1], 4)
+    time.sleep(1)
+
+    key(window, "f11")
+    full, _ = until(lambda: rect(window)[:2] == (0, 0), 5)
+    time.sleep(1)
+    window = again("closed in fullscreen")
+    say(f"      fullscreen {bool(full)}, then {rect(window)}")
+    check(on_the_screen(window), "it opens on the screen")
+    if rect(window)[:2] == (0, 0):
+        key(window, "f11")
+        time.sleep(1)
+        check(on_the_screen(window) and rect(window)[:2] != (0, 0), f"out of fullscreen: {rect(window)}")
+
+    # As left on a screen that is no longer there.
+    for x, y in ((-2500, 80), (5000, 80), (60, 3000), (60, -1500)):
+        user32.SetWindowPos(window, None, x, y, 820, 610, 4)
+        time.sleep(1)
+        window = again(f"left at {x}, {y}")
+        if not check(on_the_screen(window), f"it opens on the screen: {rect(window)}"):
+            picture(f"left-at-{x}-{y}")
+    user32.SetWindowPos(window, None, 10, 10, 1000, 700, 4)
+    time.sleep(1)
+    close()
+
+
 def killed():
     say("== ended by force, then started")
     process = start(image(7))
@@ -758,21 +1000,20 @@ def main():
             shows(6, "started", 60)
             time.sleep(2)
             close()
-            for part in ONLY.split(","):
-                name, _, times = part.partition("*")
-                for _ in range(int(times or 1)):
-                    globals()[name]()
-        elif first_start():
-            second_start()
-            with_the_mouse()
-            opened_by_the_dialog()
-            moving()
-            deleting()
-            closed_while_starting()
-            many_at_once()
-            many_at_the_very_first()
-            killed()
-            other_graphics()
+            parts = [(name, int(times or 1)) for name, _, times in (part.partition("*") for part in ONLY.split(","))]
+        else:
+            parts = [(part.__name__, 1) for part in (
+                second_start, with_the_mouse, opened_by_the_dialog, moving, deleting, copying, dropped, place,
+                closed_while_starting, many_at_once, many_at_the_very_first, killed, other_graphics)]
+            parts = parts if first_start() else []
+        for name, times in parts:
+            for _ in range(times):
+                globals()[name]()
+                # What one part leaves does not spoil the next.
+                if running():
+                    check(False, f"{name}: the program is still there")
+                    subprocess.run(["taskkill", "/f", "/im", "NoirView.exe"], capture_output=True)
+                    until(lambda: not running(), 10)
     except Exception as e:  # Told with the rest, and the program closed.
         import traceback
         traceback.print_exc()
