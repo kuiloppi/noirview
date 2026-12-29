@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod scale_bench;
 pub use crate::image_queue::Key;
-use crate::image_queue::{PrefetchDeferred, Prepared, Request, WorkQueue};
+use crate::image_queue::{PrefetchDeferred, Prepared, ReadStopped, Request, WorkQueue};
 use crate::model::{Settings, Upscale};
 use crate::thumbnail_cache::{Kind, ThumbnailCache};
 use anyhow::{ensure, Context, Result};
@@ -540,6 +540,11 @@ impl Images {
                                 );
                             }
                             queue.defer(request, background);
+                            ctx.request_repaint();
+                            continue;
+                        }
+                        Ok(Err(e)) if e.is::<ReadStopped>() => {
+                            queue.read_stopped(request, background);
                             ctx.request_repaint();
                             continue;
                         }
@@ -1262,6 +1267,9 @@ fn open_source(
             || r.cancelled.load(Ordering::Relaxed) || r.unwanted.load(Ordering::Relaxed),
         );
         ensure!(!r.cancelled.load(Ordering::Relaxed), "cancelled");
+        if matches!(&data, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+            return Err(ReadStopped.into());
+        }
         Some(data?)
     } else {
         None

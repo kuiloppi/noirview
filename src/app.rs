@@ -4333,6 +4333,7 @@ impl Viewer {
             .as_ref()
             .and_then(|s| s.path.parent())
             .map(|p| p.join("keyword-index.sqlite3"));
+        self.folders.showing(self.current.clone());
         if let Some(roots) = self.library.clone() {
             self.folders.start_library(roots, database, false);
         } else if let Some(folder) = self.folder.clone() {
@@ -4680,7 +4681,9 @@ impl Viewer {
                 .as_ref()
                 .and_then(|s| s.path.parent())
                 .map(|p| p.join("keyword-index.sqlite3"));
-            self.folders.start_library(roots, database, force);
+            self.folders
+                .showing(self.current.clone())
+                .start_library(roots, database, force);
             return;
         }
         let path = if path.is_relative() {
@@ -4755,6 +4758,7 @@ impl Viewer {
             .map(|p| p.join("keyword-index.sqlite3"));
         self.folder_deep = self.lib.settings.recursive;
         self.folders
+            .showing(self.current.clone())
             .start(folder, self.folder_deep, database, force);
     }
     /// The place to go back to in what is being opened: the Back button's, or
@@ -28465,6 +28469,62 @@ mod tests {
                 v.open_dropped(images[0].clone());
                 settle(&mut v, &ctx);
                 assert!(!v.grid && v.current.as_ref() == Some(&images[0]));
+            }
+        }
+    }
+    /// An image that came to a folder after the folder was last open is shown
+    /// when it is opened, though the list kept of the folder lacks it.
+    #[test]
+    fn an_image_new_in_its_folder_is_shown_when_opened() {
+        let ctx = egui::Context::default();
+        let data = tempfile::tempdir().unwrap();
+        let (dir, images) = tagged_images(3);
+        let folder = crate::model::real_path(dir.path());
+        let with_store = |order| {
+            let mut v = viewer(&ctx);
+            v.store = Some(crate::storage::Store {
+                path: data.path().join("library.json"),
+                exe_dir: data.path().to_path_buf(),
+            });
+            v.lib.settings.order = order;
+            v
+        };
+        let mut v = with_store(crate::model::Order::Sequential);
+        v.open(folder.clone());
+        settle(&mut v, &ctx);
+        assert_eq!(v.files.len(), 3);
+        drop(v);
+        use crate::model::Order::{Random, Sequential, Shuffle};
+        for (n, order) in [Sequential, Shuffle, Random].into_iter().enumerate() {
+            for (way, as_library) in ["folder", "library", "in"].into_iter().enumerate() {
+                let new = folder.join(format!("new {n}{way}.png"));
+                std::fs::copy(&images[0], &new).unwrap();
+                let mut v = with_store(order);
+                match as_library {
+                    "folder" => v.open(new.clone()),
+                    "library" => {
+                        v.open_library(vec![(folder.clone(), false)], Some(new.clone()), false)
+                    }
+                    _ => v.open_in(folder.clone(), new.clone()),
+                }
+                // The kept list alone, on screen before the folder is read.
+                let end = Instant::now() + Duration::from_secs(20);
+                while v.files.is_empty() || v.view_pending {
+                    v.retire.pump();
+                    v.begin_open();
+                    if v.files.is_empty() {
+                        if let Ok(Update::Files(list)) = v.folders.try_recv() {
+                            v.files_arrived(list.files);
+                        }
+                    }
+                    v.poll_view(&ctx);
+                    assert!(Instant::now() < end, "no list");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(v.current.as_ref(), Some(&new), "{order:?}, {as_library}");
+                settle(&mut v, &ctx);
+                assert_eq!(v.current.as_ref(), Some(&new), "{order:?}, {as_library}");
+                assert_eq!(v.files.len(), 4 + n * 3 + way);
             }
         }
     }

@@ -53,6 +53,15 @@ impl std::fmt::Display for PrefetchDeferred {
     }
 }
 impl std::error::Error for PrefetchDeferred {}
+/// The file read ended because the image was scrolled past.
+#[derive(Debug)]
+pub struct ReadStopped;
+impl std::fmt::Display for ReadStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+impl std::error::Error for ReadStopped {}
 
 /// Maximum final RGBA size, before source dimensions are known. Decoder scratch
 /// allocations remain subject to the separate decoder limit.
@@ -142,6 +151,53 @@ impl State {
     fn priority(&self, key: &Key) -> bool {
         self.jobs.get(key).is_some_and(|j| j.priority)
     }
+    /// What a worker may begin now.
+    fn next(&mut self, background: bool) -> Option<Arc<Request>> {
+        let high = !self.high.is_empty();
+        let low_index = if background && !high {
+            let used = self.reserved_bytes();
+            self.low.iter().position(|key| {
+                self.costs
+                    .get(key)
+                    .is_none_or(|bytes| used.saturating_add(*bytes) <= self.output_budget)
+            })
+        } else {
+            None
+        };
+        // Let the reserved foreground worker take the first visible request.
+        let leave_for_foreground = background && high && !self.foreground_busy;
+        if !(high || low_index.is_some()) || leave_for_foreground {
+            return None;
+        }
+        // Reserve a result slot for foreground work.
+        let limit = if high { self.slots() } else { self.slots() - 1 };
+        while high
+            && (self.ready.len() + self.running >= limit || self.ready_bytes >= self.ready_budget)
+        {
+            let index = self
+                .ready
+                .iter()
+                .position(|r| !self.priority(&r.request.key) || r.request.key.preview)?;
+            self.discard_ready(index);
+        }
+        if self.ready.len() + self.running >= limit
+            || (self.ready_bytes >= self.ready_budget && !self.ready.is_empty())
+        {
+            return None;
+        }
+        let key = match low_index {
+            None => self.high.pop_front(),
+            Some(index) => self.low.remove(index),
+        }?;
+        let job = self.jobs.get_mut(&key).unwrap();
+        job.stage = Stage::Running;
+        let request = job.request.clone();
+        self.running += 1;
+        if !background {
+            self.foreground_busy = true;
+        }
+        Some(request)
+    }
 }
 impl WorkQueue {
     /// A queue that lets `slots` results be running or waiting for upload at
@@ -210,6 +266,14 @@ impl WorkQueue {
         s.priority(&request.key) || s.reserved_bytes() <= s.output_budget
     }
     pub fn defer(&self, request: Arc<Request>, background: bool) {
+        self.put_back(request, background, false);
+    }
+    /// Its read was stopped (`ReadStopped`): forgotten, or read again when
+    /// the view came back to it before this was told.
+    pub fn read_stopped(&self, request: Arc<Request>, background: bool) {
+        self.put_back(request, background, true);
+    }
+    fn put_back(&self, request: Arc<Request>, background: bool, stopped: bool) {
         let mut s = self.state.lock().unwrap();
         s.running -= 1;
         if !background {
@@ -221,7 +285,9 @@ impl WorkQueue {
             .filter(|j| Arc::ptr_eq(&j.request, &request))
         {
             job.stage = Stage::Queued;
-            if job.priority {
+            if stopped && request.unwanted.load(Ordering::Relaxed) {
+                s.jobs.remove(&request.key);
+            } else if job.priority {
                 s.high.push_back(request.key.clone());
             } else {
                 s.low.push_back(request.key.clone());
@@ -350,55 +416,9 @@ impl WorkQueue {
             if s.stopped {
                 return None;
             }
-            let high = !s.high.is_empty();
-            let low_index = if background && !high {
-                let used = s.reserved_bytes();
-                s.low.iter().position(|key| {
-                    s.costs
-                        .get(key)
-                        .is_none_or(|bytes| used.saturating_add(*bytes) <= s.output_budget)
-                })
-            } else {
-                None
-            };
-            let available = high || low_index.is_some();
-            // Let the reserved foreground worker take the first visible request.
-            let leave_for_foreground = background && high && !s.foreground_busy;
-            if available && !leave_for_foreground {
-                // Reserve a result slot for foreground work.
-                let limit = if high { s.slots() } else { s.slots() - 1 };
-                while high
-                    && (s.ready.len() + s.running >= limit || s.ready_bytes >= s.ready_budget)
-                {
-                    if let Some(i) = s
-                        .ready
-                        .iter()
-                        .position(|r| !s.priority(&r.request.key) || r.request.key.preview)
-                    {
-                        s.discard_ready(i);
-                    } else {
-                        break;
-                    }
-                }
-                if s.ready.len() + s.running < limit
-                    && (s.ready_bytes < s.ready_budget || s.ready.is_empty())
-                {
-                    let key = if high {
-                        s.high.pop_front()
-                    } else {
-                        s.low.remove(low_index.unwrap())
-                    }
-                    .unwrap();
-                    let job = s.jobs.get_mut(&key).unwrap();
-                    job.stage = Stage::Running;
-                    let request = job.request.clone();
-                    s.running += 1;
-                    if !background {
-                        s.foreground_busy = true;
-                    }
-                    self.wake.notify_all();
-                    return Some(request);
-                }
+            if let Some(request) = s.next(background) {
+                self.wake.notify_all();
+                return Some(request);
             }
             s = self.wake.wait(s).unwrap();
         }
@@ -890,6 +910,187 @@ mod tests {
         let new = q.take(false).unwrap();
         q.complete(new, prepared(8), false);
         assert_eq!(q.take_ready(None).unwrap().bytes(), 8);
+    }
+    /// Browsing, stopped reads, tight memory, changed files and cleared
+    /// caches in any order: what is on screen then is loaded, always.
+    #[test]
+    fn whatever_happened_the_images_on_screen_get_loaded() {
+        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+        let rounds = std::env::var("NOIRVIEW_QUEUE_ROUNDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(300);
+        for seed in 0..rounds {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let thumb = seed % 2 == 0;
+            let q = if thumb {
+                WorkQueue::with_slots(rng.gen_range(4..12))
+            } else {
+                WorkQueue::sized(rng.gen_range(1..8))
+            };
+            let settings = Settings {
+                cache_mb: *[64, 256].choose(&mut rng).unwrap(),
+                ..Default::default()
+            };
+            let mut keys: Vec<Key> = (0..14)
+                .map(|n| Key {
+                    thumb,
+                    ..key(&format!("{n}"))
+                })
+                .collect();
+            if !thumb {
+                let previews = keys[..7].iter().map(|k| Key {
+                    preview: true,
+                    ..k.clone()
+                });
+                let previews: Vec<_> = previews.collect();
+                keys.extend(previews);
+            }
+            // The side of each image, a few of them large.
+            let sides: HashMap<Key, usize> = (keys.iter())
+                .map(|k| {
+                    let side = if rng.gen_bool(0.1) { 1500 } else { 100 };
+                    (k.clone(), side)
+                })
+                .collect();
+            // What each worker has, and whether its read has seen that it
+            // may stop (it tells so a moment later).
+            let mut held: Vec<Option<(Arc<Request>, bool)>> = vec![None; rng.gen_range(2..6)];
+            let mut memory = HashSet::<Key>::new();
+            let (mut high, mut low) = (vec![], vec![]);
+            let mut log = vec![];
+            let plan = |high: &[Key], low: &[Key], memory: &HashSet<Key>| {
+                let needed = |keys: &[Key]| -> Vec<Key> {
+                    let left = keys.iter().filter(|k| !memory.contains(*k));
+                    left.cloned().collect()
+                };
+                let bytes = memory.iter().map(|k| sides[k] * sides[k] * 4).sum();
+                q.resident(bytes);
+                q.plan(high, &needed(high), &needed(low), &settings, 8192);
+                q.retain_costs(&high.iter().chain(low).cloned().collect());
+            };
+            // One step of a worker.
+            let work =
+                |held: &mut Option<(Arc<Request>, bool)>, background: bool, rng: &mut StdRng| {
+                    let Some((request, stopping)) = held.take() else {
+                        let next = q.state.lock().unwrap().next(background);
+                        *held = next.map(|request| (request, false));
+                        return;
+                    };
+                    let bytes = sides[&request.key].pow(2) * 4;
+                    if request.cancelled.load(Ordering::Relaxed) {
+                        q.complete(request, Err("cancelled".into()), background);
+                    } else if stopping {
+                        q.read_stopped(request, background);
+                    } else if request.unwanted.load(Ordering::Relaxed) && rng.gen_bool(0.7) {
+                        *held = Some((request, true));
+                    } else if !q.reserve_output(&request, bytes) {
+                        q.defer(request, background);
+                    } else {
+                        q.complete(request, prepared(bytes), background);
+                    }
+                };
+            for _ in 0..rng.gen_range(5..400) {
+                match rng.gen_range(0..100) {
+                    0..=14 => {
+                        keys.shuffle(&mut rng);
+                        let n = rng.gen_range(0..6);
+                        high = keys[..n].to_vec();
+                        low = keys[n..n + rng.gen_range(0..6)].to_vec();
+                        log.push(format!("show {}", names(&high)));
+                        plan(&high, &low, &memory);
+                    }
+                    15..=34 => plan(&high, &low, &memory),
+                    35..=74 => {
+                        let at = rng.gen_range(0..held.len());
+                        work(&mut held[at], at > 0, &mut rng);
+                    }
+                    75..=89 => {
+                        if let Some(loaded) = q.take_ready(None) {
+                            memory.insert(loaded.request.key.clone());
+                        }
+                    }
+                    90..=95 => {
+                        // Room is needed: what is not on screen goes.
+                        memory.retain(|k| high.contains(k) || rng.gen_bool(0.5));
+                    }
+                    96..=98 => {
+                        let path = keys.choose(&mut rng).unwrap().path.clone();
+                        log.push(format!("changed {path:?}"));
+                        memory.retain(|k| k.path != path);
+                        q.invalidate_paths(&HashSet::from([path]));
+                    }
+                    _ => {
+                        log.push("cleared".into());
+                        memory.clear();
+                        q.clear();
+                    }
+                }
+            }
+            // The user stops here.
+            for _ in 0..200 {
+                plan(&high, &low, &memory);
+                for (at, held) in held.iter_mut().enumerate() {
+                    work(held, at > 0, &mut rng);
+                }
+                while let Some(loaded) = q.take_ready(None) {
+                    assert!(loaded.prepared.is_ok(), "seed {seed}: a failure is shown");
+                    memory.insert(loaded.request.key.clone());
+                }
+            }
+            let left: Vec<_> = (high.iter().filter(|k| !memory.contains(*k)).cloned()).collect();
+            let previews_only = left.iter().all(|k| k.preview);
+            let s = q.state.lock().unwrap();
+            assert!(
+                previews_only,
+                "seed {seed}: never loaded {}, running {}, ready {} ({} bytes), queued {} and {}; {log:?}",
+                names(&left),
+                s.running,
+                s.ready.len(),
+                s.ready_bytes,
+                s.high.len(),
+                s.low.len(),
+            );
+            let running = held.iter().flatten().count();
+            assert_eq!(s.running, running, "seed {seed}");
+            let bytes: usize = s.ready.iter().map(Loaded::bytes).sum();
+            assert_eq!(s.ready_bytes, bytes, "seed {seed}");
+        }
+    }
+    fn names(keys: &[Key]) -> String {
+        let name = |k: &Key| {
+            let mark = if k.preview { "p" } else { "" };
+            format!("{}{mark}", k.path.display())
+        };
+        keys.iter().map(name).collect::<Vec<_>>().join(" ")
+    }
+    #[test]
+    fn a_read_stopped_as_the_view_comes_back_starts_again() {
+        let q = WorkQueue::default();
+        let s = Settings::default();
+        let (a, b) = (key("a"), key("b"));
+        let show = |k: &Key| {
+            let k = std::slice::from_ref(k);
+            q.plan(k, k, &[], &s, 8192);
+        };
+        for back in [true, false] {
+            show(&a);
+            let first = q.take(false).unwrap();
+            show(&b);
+            assert!(first.unwanted.load(Ordering::Relaxed));
+            // The read has seen it and ends; the view may be back already.
+            if back {
+                show(&a);
+            }
+            q.read_stopped(first, false);
+            assert_eq!(q.stage_of(&a), back.then_some("queued"));
+            show(&a);
+            let again = q.take(false).unwrap();
+            assert_eq!(again.key, a);
+            assert!(!again.unwanted.load(Ordering::Relaxed));
+            q.complete(again, prepared(4), false);
+            assert!(q.take_ready(None).unwrap().prepared.is_ok());
+        }
     }
     #[test]
     fn obsolete_preview_is_cancelled_and_cannot_erase_a_later_return_to_the_same_key() {

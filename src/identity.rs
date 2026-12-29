@@ -361,6 +361,11 @@ impl Library {
                 elite: meta.elite,
                 by_path: self.tracked_marks.get(id).is_some_and(|m| m.by_path),
             });
+            // A record not known here is another path's: only the saved
+            // library has it, and saving `path` lets go of its own.
+            if record.is_none() && self.tracked_marks.get(id).is_none() {
+                continue;
+            }
             self.tracked_marks.set(id.clone(), record);
         }
     }

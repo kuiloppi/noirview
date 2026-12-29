@@ -122,6 +122,8 @@ struct World {
     /// `NOIRVIEW_FUZZ_FULL=1`, with `TMPDIR` on a small disk of its own: a
     /// file that takes all the room left now and then.
     ballast: Option<PathBuf>,
+    /// What a step found wrong: told by the next check.
+    failed: Option<String>,
 }
 /// Names that are hard for one part of the program or another.
 fn odd_name(id: u32, ext: &str) -> String {
@@ -261,6 +263,7 @@ impl World {
             scale: 1.,
             ballast: std::env::var_os("NOIRVIEW_FUZZ_FULL")
                 .map(|_| std::env::temp_dir().join("ballast")),
+            failed: None,
             outside: Default::default(),
             rng,
             began: Instant::now(),
@@ -399,7 +402,23 @@ impl World {
         let mut before = self.v.lib.settings.clone();
         before.leave_move_grid_settings();
         let before = serde_json::to_value(&before).unwrap();
-        let folder = self.v.folder.clone();
+        let mut folder = self.v.folder.clone();
+        // Started with an image, one just come to its folder now and then.
+        let mut image = None;
+        if !self.damage && self.rng.gen_ratio(1, 3) {
+            image = if self.rng.gen() {
+                let to = ["photos", "other", "photos/sub"][self.rng.gen_range(0..3)];
+                let new = self.made.len() as u32 + 1;
+                let to = self.dir.path().join(to).join(format!("new {new}.png"));
+                self.make_at(new, &to);
+                Some(to)
+            } else {
+                self.some_image()
+            };
+            if image.is_some() {
+                folder = image.clone();
+            }
+        }
         if self.damage {
             self.damage_own_files();
         } else {
@@ -468,6 +487,10 @@ impl World {
             if !now.is_some_and(|now| crate::model::same_value(now, value)) {
                 return Err(format!("{name} was {value}, now {:?}", after.get(name)));
             }
+        }
+        if let Some(image) = image {
+            self.note(format!("started with {}", image.display()));
+            self.is_shown(&image, "given at the start")?;
         }
         Ok(())
     }
@@ -1218,8 +1241,23 @@ impl World {
                 let path = self.dir.path().join(folder);
                 match self.some_image().filter(|_| self.rng.gen_ratio(1, 4)) {
                     Some(image) => {
+                        // Now and then one just copied to a folder that is
+                        // not open.
+                        let image = if self.rng.gen() {
+                            let new = self.made.len() as u32 + 1;
+                            let to = path.join(format!("new {new}.png"));
+                            self.make_at(new, &to);
+                            to
+                        } else {
+                            image
+                        };
                         self.note(format!("dropped on the window: {}", image.display()));
-                        self.v.open_dropped(image);
+                        let free = !self.v.busy && self.v.dialog.is_none();
+                        self.v.slideshow = false;
+                        self.v.open_dropped(image.clone());
+                        if free {
+                            self.failed = self.is_shown(&image, "dropped on the window").err();
+                        }
                     }
                     None => {
                         self.note(format!("open {folder}"));
@@ -1246,8 +1284,45 @@ impl World {
         let same = |id: &&u32| (0..3).all(|i| colour(**id)[i].abs_diff(pixel[i]) <= 2);
         self.made.keys().find(same).copied()
     }
+    /// An image was opened by itself: once its folder is read, it is the one
+    /// shown, in the single view.
+    fn is_shown(&mut self, image: &Path, how: &str) -> Result<(), String> {
+        let end = Instant::now() + Duration::from_secs(25);
+        let mut quiet = 0;
+        while quiet < 5 {
+            self.run(vec![]);
+            std::thread::sleep(Duration::from_millis(3));
+            let v = &self.v;
+            // (Its folder can go meanwhile, or the image itself.)
+            if !image.is_file() || v.dialog.is_some() {
+                return Ok(());
+            }
+            let there = !v.files.is_empty() && v.pending_open.is_none() && !v.view_pending;
+            // From the first list on screen on, not only once all is read.
+            if there && v.current.as_deref() != Some(image) {
+                return Err(format!(
+                    "{image:?} was {how}, shown is {:?} (list of {}, loading {})",
+                    v.current,
+                    v.files.len(),
+                    v.loading
+                ));
+            }
+            quiet = if there && !v.loading { quiet + 1 } else { 0 };
+            if Instant::now() > end {
+                return Err(format!("{image:?} was {how}, and its folder never read"));
+            }
+        }
+        if self.v.grid {
+            return Err(format!("{image:?} was {how}, and the grid is open"));
+        }
+        *self.said.entry(format!("({how})")).or_default() += 1;
+        Ok(())
+    }
     /// Lets everything under way end, then compares with the disk.
     fn check(&mut self) -> Result<(), String> {
+        if let Some(failed) = self.failed.take() {
+            return Err(failed);
+        }
         self.make_room();
         let began = Instant::now();
         let end = began + Duration::from_secs(25);
@@ -1599,8 +1674,8 @@ fn use_at_random(settings: bool, damage: bool) {
             if let Err(error) = ended {
                 // All that touched the image named, and the last steps.
                 let name = error
-                    .split('"')
-                    .nth(1)
+                    .split(['"', '\\'])
+                    .find(|p| p.contains('/'))
                     .and_then(|p| Path::new(p).file_name());
                 let name = name.map(|n| n.to_string_lossy().into_owned());
                 let lines = std::env::var("NOIRVIEW_FUZZ_LINES")

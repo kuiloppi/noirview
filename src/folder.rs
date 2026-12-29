@@ -149,6 +149,8 @@ pub struct FolderLoader {
     /// Images being written (how many writes each has queued).
     writing: std::cell::RefCell<HashMap<PathBuf, usize>>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// The image shown as the next list opens (`showing`).
+    shown: Option<PathBuf>,
 }
 impl FolderLoader {
     pub fn identity_serial(&self) -> u64 {
@@ -163,7 +165,14 @@ impl FolderLoader {
             revisions: Revisions::default(),
             writing: Default::default(),
             wake: Arc::new(wake),
+            shown: None,
         }
+    }
+    /// The next list opens at `image`: it is in the list from the beginning,
+    /// also when it came to the folder after the folder was last open.
+    pub fn showing(&mut self, image: Option<PathBuf>) -> &mut Self {
+        self.shown = image;
+        self
     }
     pub fn start(
         &mut self,
@@ -209,6 +218,7 @@ impl FolderLoader {
         read: impl FnMut(&Path) -> Result<F> + Send + 'static,
     ) {
         self.cancel();
+        let shown = self.shown.take();
         let token = self.epoch.load(Ordering::Relaxed);
         let epoch = self.epoch.clone();
         let (tx, rx) = bounded(8);
@@ -234,7 +244,7 @@ impl FolderLoader {
             };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_roots(
-                    roots, database, force, &send, &current, &revisions, changes, read,
+                    roots, shown, database, force, &send, &current, &revisions, changes, read,
                 )
             }));
             if outcome.is_err() {
@@ -470,6 +480,7 @@ fn run(
 ) {
     run_roots(
         vec![(folder, recursive)],
+        None,
         database,
         force,
         send,
@@ -535,6 +546,7 @@ pub fn in_roots(roots: &[(PathBuf, bool)], path: &Path) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn run_roots<F: Into<metadata::Found>>(
     roots: Vec<(PathBuf, bool)>,
+    image: Option<PathBuf>,
     database: Option<PathBuf>,
     force: bool,
     send: &impl Fn(Update) -> bool,
@@ -624,8 +636,16 @@ fn run_roots<F: Into<metadata::Found>>(
                     .filter(|p| seen.insert(p.clone()))
                     .collect::<Vec<_>>()
             });
-        if let Ok(known) = known {
+        if let Ok(mut known) = known {
             if !known.is_empty() {
+                // The image opened can be newer than the catalog's list:
+                // without it there, another one would be shown.
+                known.extend(image.filter(|image| {
+                    in_roots(&roots, image)
+                        && model::supported(image)
+                        && !seen.contains(image)
+                        && image.is_file()
+                }));
                 let known: model::Files = known.into();
                 if !current() || !send(Update::Files(FileSnapshot::new(&known))) {
                     return;
@@ -1590,6 +1610,7 @@ mod tests {
             let changes = Arc::new(ChangeInbox::new(revisions.clone(), Arc::new(|| {})));
             run_roots(
                 roots.clone(),
+                None,
                 Some(database.clone()),
                 false,
                 &|u| {
@@ -1929,6 +1950,7 @@ mod tests {
         let revisions = Revisions::default();
         run_roots(
             vec![(folder.clone(), false)],
+            None,
             Some(database.clone()),
             false,
             &|u| {

@@ -428,6 +428,8 @@ fn write_photo(
             .transpose()?;
         let eligible =
             meta.rebound_from.is_some() || owned.as_ref().is_none_or(|m| m.path == real_path);
+        // (Unmarked here, but marked where the file has been renamed to.)
+        let elsewhere = owned.as_ref().is_some_and(|m| m.path != real_path);
         let by_path = meta.rebound_from.is_none() && owned.is_some_and(|m| m.by_path);
         if eligible {
             if meta.favorite || meta.elite {
@@ -442,7 +444,7 @@ fn write_photo(
                     }),
                 )?;
                 return Ok(Some(identity));
-            } else {
+            } else if !elsewhere {
                 write_mark(connection, &identity, None)?;
             }
         }
@@ -770,7 +772,10 @@ impl Patch {
         }
         let mut rebound = std::collections::BTreeSet::new();
         let mut written = std::collections::BTreeSet::new();
-        for (path, meta) in &self.photos {
+        // What goes, first: a moved image's file is its old place's until then.
+        let (kept, gone): (Vec<_>, Vec<_>) = (self.photos.iter())
+            .partition(|(_, meta)| meta.as_ref().is_some_and(PhotoMeta::is_durable));
+        for (path, meta) in gone.into_iter().chain(kept) {
             if let Some(old) = meta.as_ref().and_then(|m| m.rebound_from.as_ref()) {
                 rebound.insert(old.clone());
                 let prior:Option<String>=tx.query_row("SELECT fi.identity FROM images i JOIN image_identity fi ON fi.image_id=i.id WHERE i.path=?1",[serde_json::to_string(path)?],|r|r.get(0)).optional()?;
@@ -1214,6 +1219,156 @@ mod tests {
         lib.hidden_tags.insert("hidden".into());
         lib.settings.hover = true;
         lib
+    }
+    /// Marked, moved, saved again and renamed in any order, with the library
+    /// saved now and then: every marked image in the library whose file is
+    /// known has the file's record, and all marks are read back as they are.
+    #[test]
+    fn marks_and_the_records_of_their_files_stay_together() {
+        use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+        let number = |name: &str, usual: u64| {
+            let set = std::env::var(name).ok().and_then(|n| n.parse().ok());
+            set.unwrap_or(usual)
+        };
+        let first = number("NOIRVIEW_STATE_SEED", 0);
+        for seed in first..first + number("NOIRVIEW_STATE_ROUNDS", 60) {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let mut connection = open(&store).unwrap();
+            let mut lib = Library {
+                schema: 1,
+                ..Default::default()
+            };
+            lib.settings.marks_in_images = false;
+            let paths: Vec<PathBuf> = (0..5)
+                .map(|n| dir.path().join(format!("{n}.jpg")))
+                .collect();
+            for path in &paths[..3] {
+                std::fs::write(path, b"image").unwrap();
+            }
+            let mut pending = Patch::default();
+            let mut plan: Option<identity::Plan> = None;
+            let mut log = Vec::<String>::new();
+            let look = |rng: &mut StdRng, all: bool| {
+                let seen = (paths.iter())
+                    .filter(|p| p.exists() && (all || rng.gen_bool(0.8)))
+                    .map(|p| {
+                        let identity = identity::capture(p);
+                        (p.clone(), identity::Observation { identity })
+                    })
+                    .collect();
+                Arc::new(identity::Snapshot {
+                    paths: seen,
+                    serial: 0,
+                })
+            };
+            let rewrite = |path: &Path| {
+                let new = path.with_extension("new");
+                std::fs::write(&new, b"image, again").unwrap();
+                let id = identity::capture(&new);
+                std::fs::rename(new, path).unwrap();
+                id
+            };
+            let whole = |connection: &Connection, log: &[String]| {
+                let mut q = connection
+                    .prepare(
+                        "SELECT i.path FROM images i JOIN image_identity fi ON fi.image_id=i.id
+                        WHERE (i.favorite=1 OR i.elite=1)
+                        AND NOT EXISTS(SELECT 1 FROM file_marks m WHERE m.identity=fi.identity)",
+                    )
+                    .unwrap();
+                let lacking = q.query_map([], |r| r.get::<_, String>(0)).unwrap();
+                let lacking: Vec<_> = lacking.map(Result::unwrap).collect();
+                assert!(
+                    lacking.is_empty(),
+                    "seed {seed}: no record of the files of {lacking:?}\n{}",
+                    log.join("\n")
+                );
+            };
+            for _ in 0..rng.gen_range(3..40) {
+                let path = paths.choose(&mut rng).unwrap();
+                let other = paths.choose(&mut rng).unwrap();
+                let name = |p: &Path| p.file_stem().unwrap().to_string_lossy().into_owned();
+                match rng.gen_range(0..12) {
+                    0..=2 if path.exists() => {
+                        let mark = rng.gen_bool(0.7);
+                        log.push(format!("mark {} {mark}", name(path)));
+                        lib.photos.entry(path.clone()).or_default().favorite = mark;
+                    }
+                    3 if path.exists() && !other.exists() => {
+                        log.push(format!("move {} to {}", name(path), name(other)));
+                        std::fs::rename(path, other).unwrap();
+                        if let Some(mut meta) = lib.photos.remove(path) {
+                            meta.identity = None;
+                            lib.photos.insert(other.clone(), meta);
+                        }
+                    }
+                    4 if path.exists() => {
+                        let written = rewrite(path);
+                        let id = rng.gen::<bool>().then_some(written);
+                        log.push(format!("saved {} ({})", name(path), id.is_some()));
+                        lib.rebind_file(path, id.flatten());
+                    }
+                    5 if path.exists() && !other.exists() => {
+                        log.push(format!("renamed {} to {}", name(path), name(other)));
+                        std::fs::rename(path, other).unwrap();
+                    }
+                    6 if path.exists() && rng.gen_ratio(1, 2) => {
+                        log.push(format!("saved elsewhere {}", name(path)));
+                        rewrite(path);
+                    }
+                    7 => {
+                        log.push("queued".into());
+                        let mut patch = Patch::default();
+                        patch.capture(&mut lib);
+                        pending.merge(patch);
+                    }
+                    8 => {
+                        log.push("library saved".into());
+                        let mut patch = Patch::default();
+                        patch.capture(&mut lib);
+                        pending.merge(patch);
+                        std::mem::take(&mut pending).apply(&mut connection).unwrap();
+                        whole(&connection, &log);
+                    }
+                    9 => {
+                        log.push("looked".into());
+                        let mut patch = Patch::default();
+                        patch.capture(&mut lib);
+                        pending.merge(patch);
+                        std::mem::take(&mut pending).apply(&mut connection).unwrap();
+                        whole(&connection, &log);
+                        let seen = look(&mut rng, false);
+                        let known = read_identity_library(&connection, &seen).unwrap();
+                        plan = Some(identity::plan(&known, seen));
+                    }
+                    _ => {
+                        if let Some(plan) = plan.take() {
+                            let done = plan.apply(&mut lib).is_ok();
+                            log.push(format!("what was seen is taken: {done}"));
+                        }
+                    }
+                }
+            }
+            for round in 0..3 {
+                log.push(format!("at the end {round}"));
+                let mut patch = Patch::default();
+                patch.capture(&mut lib);
+                pending.merge(patch);
+                std::mem::take(&mut pending).apply(&mut connection).unwrap();
+                whole(&connection, &log);
+                let marks = |lib: &Library| -> std::collections::BTreeSet<PathBuf> {
+                    let marked = lib.photos.iter().filter(|(_, m)| m.favorite);
+                    marked.map(|(p, _)| p.clone()).collect()
+                };
+                let read = read_library(&connection).unwrap();
+                assert_eq!(marks(&read), marks(&lib), "seed {seed}\n{}", log.join("\n"));
+                let seen = look(&mut rng, true);
+                let known = read_identity_library(&connection, &seen).unwrap();
+                identity::plan(&known, seen).apply(&mut lib).unwrap();
+            }
+        }
     }
     #[test]
     fn manual_and_additional_palette_sources_survive_writer_flush_without_rewriting_legacy_json() {
