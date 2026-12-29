@@ -1541,6 +1541,62 @@ mod tests {
             assert_eq!(here.exists(), done.is_empty());
         }
     }
+    /// By hand, on Windows: how the Recycle Bin tells where an image with a
+    /// long path was, and that it comes back there.
+    #[test]
+    #[ignore = "uses the Recycle Bin"]
+    #[cfg(windows)]
+    fn images_with_long_paths_come_back_from_the_recycle_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = crate::model::real_path(dir.path());
+        let mut wrong = vec![];
+        for (folders, name) in [(20, 20), (60, 90), (120, 20), (90, 120), (20, 200)] {
+            let folder = top
+                .join("a folder of ".repeat(20)[..folders].trim())
+                .join("b".repeat(folders));
+            fs::create_dir_all(&folder).unwrap();
+            let images: Vec<PathBuf> = (["", " two", " äö 日本"].iter())
+                .map(|more| folder.join(format!("{}{more}.jpeg", "p".repeat(name))))
+                .collect();
+            for (i, image) in images.iter().enumerate() {
+                fs::write(image, format!("image {folders} {name} {i}")).unwrap();
+            }
+            let since = chrono::Utc::now().timestamp();
+            println!("== path of {} letters", images[0].as_os_str().len());
+            let (done, errors) = recycle(&images);
+            println!("deleted {} {errors:?}", done.len());
+            for bin in recycle_bin_folders(&images) {
+                for e in fs::read_dir(&bin).into_iter().flatten().flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let record = fs::read(e.path()).ok().and_then(|b| recycle_info(&b));
+                    if let (Some(rest), Some((from, at))) = (name.strip_prefix("$I"), record) {
+                        if at >= since - 5 {
+                            let data = bin.join(format!("$R{rest}"));
+                            println!("  {name}: {from:?}, there {}", data.exists());
+                        }
+                    }
+                }
+            }
+            println!("counted {}", binned_from(&folder).count());
+            let (back, errors) = restore_deleted(&images, since);
+            println!("back {} {errors:?}", back.len());
+            for (i, image) in images.iter().enumerate() {
+                let is = fs::read_to_string(image).ok();
+                if is != Some(format!("image {folders} {name} {i}")) {
+                    wrong.push(format!("{folders} {name} {i}: {is:?}"));
+                }
+            }
+            println!(
+                "the folder has {:?}",
+                fs::read_dir(&folder)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.file_name())
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
     #[test]
     fn conflict_never_overwrites_or_removes_source() {
         let d = tempfile::tempdir().unwrap();

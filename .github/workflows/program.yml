@@ -1,0 +1,28 @@
+name: The program on Windows
+# By hand: the program itself opened and used on a real Windows, with pictures
+# of the screen in the log (base64).
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  program:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release --locked
+      - name: Use the program
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python -m pip install --quiet pillow
+          New-Item -ItemType Directory program | Out-Null
+          Copy-Item target/release/noirview.exe program/NoirView.exe
+          python tools/program_on_windows.py program "$env:RUNNER_TEMP/noirview" --pictures

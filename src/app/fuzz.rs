@@ -376,12 +376,17 @@ impl World {
         let Some(path) = files.choose(&mut self.rng) else {
             return;
         };
-        let mut data = std::fs::read(path).unwrap();
+        // (Windows lets no one read a file that another has locked.)
+        let Ok(mut data) = std::fs::read(path) else {
+            return;
+        };
         let name = path.strip_prefix(self.dir.path()).unwrap().to_path_buf();
         for _ in 0..self.rng.gen_range(1..6) {
             crate::fuzz::damage(&mut data, &mut self.rng);
         }
-        std::fs::write(path, data).unwrap();
+        if std::fs::write(path, data).is_err() {
+            return;
+        }
         self.note(format!("damaged {name:?}"));
         self.spoiled |= name.to_string_lossy().contains("thumbnails");
         self.rotted |= name.to_string_lossy().contains("library.sqlite3");
@@ -456,7 +461,7 @@ impl World {
         }
         eframe::App::on_exit(&mut self.v, None);
         // (Closed before the library was read: nothing changed or saved.)
-        let unread = self.v.startup.is_some();
+        let unread = self.v.store.is_none();
         // Closed with the Move grid open: the grid's usual settings back.
         let mut before = self.v.lib.settings.clone();
         before.leave_move_grid_settings();
@@ -481,7 +486,9 @@ impl World {
         // Or with nothing: what was open last opens again.
         let v = &self.v;
         let last = (v.folder.clone(), v.library.clone(), v.current.clone());
-        let plain = !self.damage && image.is_none() && self.rng.gen();
+        // (Closed before the folder of a library just restored was open.)
+        let other = v.pending_open.is_some() && v.lib.last_folder != v.folder;
+        let plain = !self.damage && !other && image.is_none() && self.rng.gen();
         if plain {
             folder = None;
         }

@@ -57,6 +57,7 @@ mod sysinfo;
 mod tags;
 mod thumb_sizes;
 mod thumbnail_cache;
+mod trying;
 // Parts of the USN client are used on Windows only.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod usn;
@@ -79,33 +80,34 @@ fn main() -> eframe::Result {
     // Automatic on Windows is OpenGL: through wgpu (Vulkan, DirectX 12) the
     // window could show its frame off the client area after resizing (NVIDIA's
     // default present method). Unless OpenGL did not start before.
-    let gl_unavailable = data.as_ref().map(|d| d.join("opengl-unavailable"));
+    let gl_unavailable = data.as_ref().map(|d| {
+        // (Up to 0.1.190 windows opened at the same time could leave this one
+        // although OpenGL works.)
+        let _ = std::fs::remove_file(d.join("opengl-unavailable"));
+        d.join("opengl-failed")
+    });
     let mut auto_gl = cfg!(windows)
         && display.backend.is_empty()
         && !gl_unavailable.as_ref().is_some_and(|p| p.exists());
     // A graphics choice that did not get as far as the first frame last time:
     // start with the (next) automatic choice; the window says so.
-    let trying = data.as_ref().map(|d| d.join("backend-trying"));
     let chosen = if auto_gl {
         "OpenGL (automatic)".to_owned()
     } else {
         display.backend.clone()
     };
-    if !chosen.is_empty() {
-        if let Some(t) = &trying {
-            if t.exists() {
-                let _ = std::fs::write(t.with_file_name("backend-failed"), chosen.as_bytes());
-                let _ = std::fs::remove_file(t);
-                if auto_gl || display.backend == "opengl" {
-                    if let Some(u) = &gl_unavailable {
-                        let _ = std::fs::write(u, b"");
-                    }
+    if let Some(d) = data.as_ref().filter(|_| !chosen.is_empty()) {
+        if trying::failed(d, &chosen) {
+            let _ = std::fs::write(d.join("backend-failed"), chosen.as_bytes());
+            if auto_gl || display.backend == "opengl" {
+                if let Some(u) = &gl_unavailable {
+                    let _ = std::fs::write(u, b"");
                 }
-                auto_gl = false;
-                display.backend.clear();
-            } else {
-                let _ = std::fs::write(t, chosen.as_bytes());
             }
+            auto_gl = false;
+            display.backend.clear();
+        } else {
+            trying::begin(d, &chosen);
         }
     }
     // A panic or a failure to start is written next to the library.
@@ -166,7 +168,7 @@ fn main() -> eframe::Result {
                 let _ = std::fs::write(d, format!("{e}"));
             }
             // The graphics chosen gave no window: another start takes the next.
-            if !(trying.is_some_and(|t| t.exists()) && start_again()) {
+            if !(trying::ended() && start_again()) {
                 // OpenGL may work the next time (a driver was being updated).
                 if let Some(u) = &gl_unavailable {
                     let _ = std::fs::remove_file(u);

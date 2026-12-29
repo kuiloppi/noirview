@@ -4357,9 +4357,10 @@ impl Viewer {
         }
         if std::env::var_os("NOIRVIEW_FRAME_TRACE").is_some() {
             eprintln!(
-                "noirview library ready: persistence={}, photos={}",
+                "noirview library ready: persistence={}, photos={}, graphics {}",
                 self.persist_allowed,
-                self.lib.photos.len()
+                self.lib.photos.len(),
+                self.gpu
             );
         }
         if self.lib.settings.ort_library.as_os_str().is_empty() {
@@ -20344,9 +20345,8 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             let _ = tx.send(Event::UsnDone(message));
         });
     }
-    /// The window drew with the chosen graphics backend: it works. If the
-    /// last start with a chosen backend never got here, `main` used the
-    /// automatic choice: say so and go back to it.
+    /// If the last start with a chosen graphics backend drew nothing, `main`
+    /// used the automatic choice: say so and go back to it.
     fn check_backend(&mut self) {
         if self.backend_checked {
             return;
@@ -20359,10 +20359,9 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
             return;
         };
         self.backend_checked = true;
-        let _ = std::fs::remove_file(data.join("backend-trying"));
         // OpenGL started: the automatic choice may use it again.
         if self.gpu.contains("OpenGL") {
-            let _ = std::fs::remove_file(data.join("opengl-unavailable"));
+            let _ = std::fs::remove_file(data.join("opengl-failed"));
         }
         if let Ok(failed) = std::fs::read_to_string(data.join("backend-failed")) {
             let _ = std::fs::remove_file(data.join("backend-failed"));
@@ -21212,6 +21211,12 @@ impl eframe::App for Viewer {
             eprintln!("noirview frame");
             FrameTime(Instant::now())
         });
+        // Once a frame has been shown (OpenGL can fail at that too); a frame
+        // takes two passes at most.
+        let drawn = ctx.cumulative_pass_nr() > 1;
+        if drawn {
+            crate::trying::drawn();
+        }
         if self.startup_frame(ctx) {
             return;
         }
@@ -21223,9 +21228,7 @@ impl eframe::App for Viewer {
                 self.fullscreen = fullscreen;
             }
         }
-        // Once a frame has been shown (OpenGL can fail at that too); a frame
-        // takes two passes at most.
-        if ctx.cumulative_pass_nr() > 1 {
+        if drawn {
             self.check_backend();
         }
         // After the window's size changes draw once more: the graphics

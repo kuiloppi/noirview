@@ -192,6 +192,18 @@ impl ViewBuild {
                     self.cursor = 0;
                 }
             }
+            // In order, the list alone tells what comes next: an image come in
+            // between is not passed by, nor an earlier sorting followed.
+            Phase::History if previous.future_order == Some(super::Order::Sequential) => {
+                let shown = previous.history.get(previous.cursor);
+                (self.nav.history).extend(
+                    shown
+                        .filter(|p| self.visible.position_of_path(p).is_some())
+                        .cloned(),
+                );
+                self.phase = Phase::Pool;
+                self.cursor = 0;
+            }
             Phase::History => {
                 if let Some(p) = previous.history.get(self.cursor) {
                     if self.visible.position_of_path(p).is_some() {
@@ -460,6 +472,42 @@ mod tests {
             built.nav.history.len(),
             nav.history.iter().filter(|p| !gone.contains(p)).count()
         );
+    }
+    #[test]
+    fn in_order_an_image_come_in_between_is_next_also_after_browsing_back() {
+        let names = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let paths = names(&["1.jpg", "2.jpg", "3.jpg", "4.jpg"]);
+        let visible: VisibleFiles = paths.clone().into();
+        let mut nav = Navigator::default();
+        nav.reset(&visible, Some(&paths[0]));
+        let mut current = Some(paths[0].clone());
+        for _ in 0..3 {
+            current = nav.next(&visible, current.as_deref(), Order::Sequential);
+        }
+        for _ in 0..2 {
+            current = nav.previous(&visible, current.as_deref(), Order::Sequential);
+        }
+        assert_eq!(current.as_ref(), Some(&paths[1]));
+        // Images come before and after the one shown; then sorted the other
+        // way round.
+        let mut more = names(&["1.jpg", "1b.jpg", "2.jpg", "2b.jpg", "3.jpg", "4.jpg"]);
+        for (next, previous) in [("2b.jpg", "1b.jpg"), ("1b.jpg", "2b.jpg")] {
+            let build = ViewBuild::new(Filter::default(), false, current.clone(), None);
+            let built = run(build, &more, &Photos::default(), &nav);
+            let mut there = built.nav;
+            assert_eq!(built.current, current);
+            let ahead = there.prefetch(&built.visible, current.as_deref(), Order::Sequential, 1, 1);
+            assert_eq!(ahead.len(), 2);
+            let step = there.next(&built.visible, current.as_deref(), Order::Sequential);
+            assert_eq!(step, Some(next.into()));
+            assert!(ahead.contains(&step.unwrap()));
+            nav = there;
+            nav.previous(&built.visible, None, Order::Sequential);
+            let step = nav.previous(&built.visible, current.as_deref(), Order::Sequential);
+            assert_eq!(step, Some(previous.into()));
+            nav.next(&built.visible, None, Order::Sequential);
+            more.reverse();
+        }
     }
     #[test]
     fn cancelled_filter_can_be_replaced_without_publishing_partial_or_stale_rows() {
