@@ -1478,16 +1478,66 @@ pub fn long_path(path: &Path) -> std::borrow::Cow<'_, Path> {
     }
     path.into()
 }
-/// The paths of what happened in folders watched by their `long_path`, as the
+/// The paths of what happened in `folders`, watched by their `long_path`, as the
 /// folders themselves are written.
-pub fn plain_event(event: notify::Result<notify::Event>) -> notify::Result<notify::Event> {
+pub fn plain_event(
+    event: notify::Result<notify::Event>,
+    folders: &[PathBuf],
+) -> notify::Result<notify::Event> {
     let mut event = event?;
     for path in &mut event.paths {
         if path.to_str().is_some_and(|p| p.starts_with(r"\\?\")) {
             *path = plain_path(path);
         }
+        #[cfg(windows)]
+        if let Some(full) = in_full(path, folders, stored_name) {
+            *path = full;
+        }
     }
+    #[cfg(not(windows))]
+    let _ = folders;
     Ok(event)
+}
+/// Windows tells of a file by its short name (`LONGNA~1.JPG`) when a program
+/// used that, as the Recycle Bin does with long paths. By its full names it is
+/// the image known here. One that has gone no longer has them: then what is
+/// left is the folder it was in, to be listed again. None: `path` is right.
+#[cfg(any(windows, test))]
+fn in_full(
+    path: &Path,
+    folders: &[PathBuf],
+    stored: impl Fn(&Path) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let folder = folders.iter().find(|f| path.starts_with(f))?;
+    let below = path.strip_prefix(folder).ok()?;
+    if !below.iter().any(is_short_name) {
+        return None;
+    }
+    let mut full = folder.clone();
+    for name in below {
+        if is_short_name(name) {
+            match stored(&full.join(name)) {
+                Some(name) => full.push(name),
+                None => return Some(full),
+            }
+        } else {
+            full.push(name);
+        }
+    }
+    Some(full)
+}
+/// `LONGNA~1.JPG`: at most 8 letters, a dot and 3, the number last.
+#[cfg(any(windows, test))]
+fn is_short_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let (stem, end) = name.split_once('.').unwrap_or((name, ""));
+    let number = stem.rsplit_once('~').map_or("", |(_, number)| number);
+    stem.chars().count() <= 8
+        && end.chars().count() <= 3
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
 }
 /// An absolute path with `\\?\` before it.
 #[cfg(any(windows, test))]
@@ -1562,6 +1612,23 @@ fn respell(path: &Path, stored: impl Fn(&Path) -> Option<std::ffi::OsString>) ->
         }
     }
     out
+}
+/// `path` by its short names, on a drive that has them.
+#[cfg(all(windows, test))]
+pub fn short_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut short = [0u16; 1024];
+    // SAFETY: a path that ends in a zero, and room as told.
+    let length = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+            wide.as_ptr(),
+            short.as_mut_ptr(),
+            short.len() as u32,
+        )
+    } as usize;
+    (length > 0 && length < short.len())
+        .then(|| std::ffi::OsString::from_wide(&short[..length]).into())
 }
 /// The last name of `path` as its folder has it.
 #[cfg(windows)]
@@ -3515,7 +3582,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_typed_folder_is_as_windows_writes_it() {
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
         let dir = tempfile::tempdir().unwrap();
         let base = real_path(dir.path());
         assert!(base.is_dir());
@@ -3544,17 +3610,7 @@ mod tests {
                 );
             }
             // Its short name, on a drive that has them.
-            let wide: Vec<u16> = real.as_os_str().encode_wide().chain([0]).collect();
-            let mut short = [0u16; 1024];
-            let length = unsafe {
-                windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
-                    wide.as_ptr(),
-                    short.as_mut_ptr(),
-                    short.len() as u32,
-                )
-            } as usize;
-            assert!(length > 0 && length < short.len());
-            let short = PathBuf::from(std::ffi::OsString::from_wide(&short[..length]));
+            let short = short_path(real).unwrap();
             assert_eq!(real_path(&short).as_os_str(), real.as_os_str(), "{short:?}");
         }
         assert_eq!(
@@ -3580,6 +3636,57 @@ mod tests {
             assert_eq!(respell(Path::new(path), none).as_os_str(), path);
         }
         assert_eq!(respell(Path::new("c:/a/b/"), none).as_os_str(), r"C:\a\b");
+    }
+    #[test]
+    fn what_windows_tells_by_a_short_name_is_the_image_itself() {
+        for (name, short) in [
+            ("LONGNA~1.JPG", true),
+            ("LO1A2B~12.WEB", false),
+            ("LO1A2~12.WEB", true),
+            ("FOLDER~1", true),
+            ("a long name~1.jpg", false),
+            ("a~b.jpg", false),
+            ("a~.jpg", false),
+            ("a~1.jpeg", false),
+            ("a.jpg", false),
+        ] {
+            assert_eq!(is_short_name(name.as_ref()), short, "{name}");
+        }
+        let folders = [PathBuf::from("/p/ANOTHE~1"), PathBuf::from("/p/photos")];
+        // (Windows joins names with its own `\\`.)
+        let text = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+        let stored = |path: &Path| match text(path).as_str() {
+            "/p/photos/LONGNA~1.JPG" => Some("long name one.jpeg".into()),
+            "/p/photos/SUBFOL~1" => Some("subfolder 1".into()),
+            "/p/photos/subfolder 1/LONGNA~2.JPG" => Some("long name two.jpg".into()),
+            "/p/photos/own~1.jpg" => Some("own~1.jpg".into()),
+            _ => None,
+        };
+        let full = |path: &str| in_full(Path::new(path), &folders, stored).map(|p| text(&p));
+        for (told, is) in [
+            (
+                "/p/photos/LONGNA~1.JPG",
+                Some("/p/photos/long name one.jpeg"),
+            ),
+            (
+                "/p/photos/SUBFOL~1/LONGNA~2.JPG",
+                Some("/p/photos/subfolder 1/long name two.jpg"),
+            ),
+            ("/p/photos/own~1.jpg", Some("/p/photos/own~1.jpg")),
+            // Gone: its folder is listed again.
+            ("/p/photos/LONGNA~3.JPG", Some("/p/photos")),
+            (
+                "/p/photos/SUBFOL~1/LONGNA~1.JPG",
+                Some("/p/photos/subfolder 1"),
+            ),
+            ("/p/photos/a.jpg", None),
+            ("/p/photos", None),
+            // (The folder watched is as it was opened.)
+            ("/p/ANOTHE~1/a.jpg", None),
+            ("/elsewhere/LONGNA~1.JPG", None),
+        ] {
+            assert_eq!(full(told).as_deref(), is, "{told}");
+        }
     }
     #[test]
     fn a_shown_path_colours_its_last_folders() {

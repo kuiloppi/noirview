@@ -376,13 +376,9 @@ impl DirectorySource {
         let shared = self.inbox.clone();
         let all = self.roots.clone();
         let path = model::long_path(&root.path);
-        let long = matches!(path, std::borrow::Cow::Owned(_));
+        let folder = [root.path.clone()];
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            let event = if long {
-                model::plain_event(event)
-            } else {
-                event
-            };
+            let event = model::plain_event(event, &folder);
             let (lock, wake) = &*shared;
             let event = match event {
                 Ok(event) if !event.need_rescan() => event,

@@ -4000,6 +4000,32 @@ pub struct Viewer {
     initial_cli: Option<PathBuf>,
     gpu: String,
 }
+/// How many times `key` was pressed since the last frame, with Ctrl or without
+/// it (and without Alt), as it was then. A frame can take long (slow graphics, a
+/// large image): each press counts. One held down counts once a frame, so that
+/// it stops when it is let go.
+fn presses(events: &[egui::Event], key: egui::Key, ctrl: bool) -> usize {
+    let (mut pressed, mut held) = (0, false);
+    for event in events {
+        match event {
+            egui::Event::Key {
+                key: k,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if *k == key && modifiers.command == ctrl && !modifiers.alt => {
+                if *repeat {
+                    held = true;
+                } else {
+                    pressed += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    pressed.max(usize::from(held))
+}
 impl Viewer {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         set_app_style(&cc.egui_ctx);
@@ -20083,28 +20109,21 @@ if self.hover.button(ui,"Cancel",false,true,false){close=true;}});},
         {
             return;
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
+        if ctx.input(|i| presses(&i.events, egui::Key::Z, true)) > 0 {
             self.request_restore();
             return;
         }
-        let actions: Vec<_> = self
-            .lib
-            .settings
-            .shortcuts
-            .iter()
-            .filter(|(_, key)| {
-                egui::Key::from_name(key)
-                    .map(|k| {
-                        ctx.input(|i| i.key_pressed(k) && !i.modifiers.command && !i.modifiers.alt)
-                    })
-                    .unwrap_or(false)
+        let actions: Vec<_> = (self.lib.settings.shortcuts.iter())
+            .filter_map(|(action, key)| {
+                let key = egui::Key::from_name(key)?;
+                let times = ctx.input(|i| presses(&i.events, key, false));
+                (times > 0).then(|| (action.clone(), times))
             })
-            .map(|(a, _)| a.clone())
             .collect();
-        for action in actions {
+        for (action, times) in actions {
             match action.as_str() {
-                "next" => self.navigate(true),
-                "previous" => self.navigate(false),
+                "next" => (0..times).for_each(|_| self.navigate(true)),
+                "previous" => (0..times).for_each(|_| self.navigate(false)),
                 "fullscreen" => self.toggle_fullscreen(ctx),
                 "open" => self.pick("open"),
                 "settings" => self.settings = true,
@@ -24828,6 +24847,47 @@ mod tests {
         more.push(PathBuf::from("/p/000.jpg"));
         arrive(&mut v, more.into());
         assert_eq!(v.current.as_deref(), Some(Path::new("/p/002.jpg")));
+    }
+    #[test]
+    fn each_press_counts_when_a_frame_takes_long() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 9);
+        v.lib.settings.order = crate::model::Order::Sequential;
+        v.current = Some(v.files[0].clone());
+        let press = |v: &mut Viewer, keys: &[(egui::Key, bool, egui::Modifiers)]| {
+            let events = (keys.iter())
+                .map(|&(key, pressed, modifiers)| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .collect();
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| v.keyboard(ctx));
+            v.current
+                .as_ref()
+                .and_then(|c| v.files.iter().position(|p| p == c))
+        };
+        use egui::{Key, Modifiers};
+        let (none, right, left) = (Modifiers::NONE, Key::ArrowRight, Key::ArrowLeft);
+        // Pressed and let go three times before the next frame.
+        let three = [(right, true, none), (right, false, none)].repeat(3);
+        assert_eq!(press(&mut v, &three), Some(3));
+        let two = [(left, true, none), (left, false, none)].repeat(2);
+        assert_eq!(press(&mut v, &two), Some(1));
+        // Held down: Windows sends more of them, and a slow frame has many.
+        let held = [(right, true, none)].repeat(5);
+        assert_eq!(press(&mut v, &held), Some(2));
+        assert_eq!(press(&mut v, &held), Some(3));
+        assert_eq!(press(&mut v, &[(right, false, none)]), Some(3));
+        // Ctrl was down at the press, no more at the frame: not the plain key.
+        let ctrl = [(right, true, Modifiers::COMMAND), (right, false, none)];
+        assert_eq!(press(&mut v, &ctrl), Some(3));
     }
     #[test]
     fn the_round_notice_goes_after_new_images_and_turning_it_off_starts_over() {

@@ -203,8 +203,9 @@ fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Pos2, String)>) {
 fn image_name(path: &Path) -> bool {
     let name = path.to_string_lossy().to_ascii_lowercase();
     let image = |e| name.contains(e);
-    // (A long path's `.jpeg` is `.JPE` in the Recycle Bin of Windows.)
-    [".png", ".webp", ".bmp", ".jpg", ".jpe"].iter().any(image) && !name.contains(".xmp")
+    // (A long path's `.jpeg` is `.JPE` and its `.webp` `.WEB` in the Recycle Bin
+    // of Windows.)
+    [".png", ".web", ".bmp", ".jpg", ".jpe"].iter().any(image) && !name.contains(".xmp")
 }
 impl World {
     fn new(seed: u64, settings: bool) -> Self {
@@ -1940,7 +1941,7 @@ fn use_at_random(settings: bool, damage: bool) {
                 let lines = std::env::var("NOIRVIEW_FUZZ_LINES")
                     .ok()
                     .and_then(|n| n.parse().ok())
-                    .unwrap_or(25);
+                    .unwrap_or(400);
                 let last = w.log.len().saturating_sub(lines);
                 let (mut step, mut told) = (0, 0);
                 for (n, line) in w.log.iter().enumerate() {

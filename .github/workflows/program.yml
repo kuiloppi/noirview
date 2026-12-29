@@ -3,6 +3,10 @@ name: The program on Windows
 # of the screen in the log (base64).
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: Parts of the driver alone, as in many_at_once*10,killed (none for all of it)
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -21,8 +25,9 @@ jobs:
         shell: pwsh
         env:
           PYTHONUTF8: "1"
+          ONLY: ${{ inputs.only }}
         run: |
           python -m pip install --quiet pillow
           New-Item -ItemType Directory program | Out-Null
           Copy-Item target/release/noirview.exe program/NoirView.exe
-          python tools/program_on_windows.py program "$env:RUNNER_TEMP/noirview" --pictures
+          python tools/program_on_windows.py program "$env:RUNNER_TEMP/noirview" --pictures "--only=$env:ONLY"

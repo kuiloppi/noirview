@@ -630,10 +630,11 @@ impl ThumbnailCache {
                             })
                             .collect();
                         if !ready.is_empty() {
-                            for attempt in 0..4 {
+                            for attempt in 0..7 {
                                 match worker.store_batch(&mut connection, &ready) {
                                     Ok(()) => break,
-                                    Err(error) if attempt < 3 && others_at_it(&error) => {
+                                    // (Another window writes its own there.)
+                                    Err(error) if attempt < 6 && others_at_it(&error) => {
                                         std::thread::sleep(Duration::from_millis(20 << attempt));
                                     }
                                     // A damaged cache file (a crash, a disk
@@ -1746,6 +1747,63 @@ impl Core {
         self.lost.fetch_add(count, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = Some(format!("{error:#}"));
     }
+    /// The cache's file with its tables, made if there is none.
+    fn open_writer(root: &Path) -> Result<Connection> {
+        fs::create_dir_all(root)?;
+        let mut c = Connection::open(root.join(DATABASE))?;
+        // (On a thread of its own: the window does not wait.)
+        c.busy_timeout(Duration::from_millis(500))?;
+        c.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA journal_size_limit=8388608;")?;
+        // All at once: another window may be at it too.
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS thumbnails(key BLOB PRIMARY KEY, png BLOB NOT NULL, size INTEGER NOT NULL, source_width INTEGER NOT NULL, source_height INTEGER NOT NULL, used INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS thumbnail_lru ON thumbnails(used); CREATE INDEX IF NOT EXISTS thumbnail_sizes ON thumbnails(size); PRAGMA user_version=1;")?;
+        // Watched folders' shares: a column older versions leave as ''.
+        let has_pool: bool = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='pool'",
+            [],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )?;
+        if !has_pool {
+            tx.execute_batch("ALTER TABLE thumbnails ADD COLUMN pool TEXT NOT NULL DEFAULT '';")?;
+        }
+        // Each entry's image and kind (removing earlier versions and
+        // removed images); '' for entries made before.
+        let has_source: bool = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='source'",
+            [],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )?;
+        if !has_source {
+            tx.execute_batch(
+                "ALTER TABLE thumbnails ADD COLUMN source TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE thumbnails ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        // Each entry's longer side in pixels (the thumbnail size it was
+        // made at, or its image's if smaller); 0 for entries made before,
+        // all at most 512 (`made_side`).
+        let has_side: bool = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='side'",
+            [],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )?;
+        if !has_side {
+            tx.execute_batch("ALTER TABLE thumbnails ADD COLUMN side INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS thumbnail_pool ON thumbnails(pool, used);
+             CREATE INDEX IF NOT EXISTS thumbnail_source ON thumbnails(source);",
+        )?;
+        tx.commit()?;
+        // The file's own number (see `ThumbnailCache::id`).
+        let id: i64 = c.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        if id == 0 {
+            c.pragma_update(None, "application_id", new_id())?;
+        }
+        c.busy_timeout(Duration::from_millis(25))?;
+        Ok(c)
+    }
     fn writer<'a>(&self, connection: &'a mut Option<Connection>) -> Result<&'a mut Connection> {
         // Once a session, before the first write: a damaged file (copied
         // while NoirView was writing it, a crash, a disk fault) is started
@@ -1790,61 +1848,7 @@ impl Core {
         }
         if connection.is_none() {
             let root = self.root.as_ref().unwrap();
-            fs::create_dir_all(root)?;
-            let mut c = Connection::open(root.join(DATABASE))?;
-            c.busy_timeout(Duration::from_millis(25))?;
-            c.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA journal_size_limit=8388608;")?;
-            // All at once: another window may be at it too.
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS thumbnails(key BLOB PRIMARY KEY, png BLOB NOT NULL, size INTEGER NOT NULL, source_width INTEGER NOT NULL, source_height INTEGER NOT NULL, used INTEGER NOT NULL);
-                CREATE INDEX IF NOT EXISTS thumbnail_lru ON thumbnails(used); CREATE INDEX IF NOT EXISTS thumbnail_sizes ON thumbnails(size); PRAGMA user_version=1;")?;
-            // Watched folders' shares: a column older versions leave as ''.
-            let has_pool: bool = tx.query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='pool'",
-                [],
-                |r| r.get::<_, i64>(0).map(|n| n > 0),
-            )?;
-            if !has_pool {
-                tx.execute_batch(
-                    "ALTER TABLE thumbnails ADD COLUMN pool TEXT NOT NULL DEFAULT '';",
-                )?;
-            }
-            // Each entry's image and kind (removing earlier versions and
-            // removed images); '' for entries made before.
-            let has_source: bool = tx.query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='source'",
-                [],
-                |r| r.get::<_, i64>(0).map(|n| n > 0),
-            )?;
-            if !has_source {
-                tx.execute_batch(
-                    "ALTER TABLE thumbnails ADD COLUMN source TEXT NOT NULL DEFAULT '';
-                     ALTER TABLE thumbnails ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;",
-                )?;
-            }
-            // Each entry's longer side in pixels (the thumbnail size it was
-            // made at, or its image's if smaller); 0 for entries made before,
-            // all at most 512 (`made_side`).
-            let has_side: bool = tx.query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='side'",
-                [],
-                |r| r.get::<_, i64>(0).map(|n| n > 0),
-            )?;
-            if !has_side {
-                tx.execute_batch(
-                    "ALTER TABLE thumbnails ADD COLUMN side INTEGER NOT NULL DEFAULT 0;",
-                )?;
-            }
-            tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS thumbnail_pool ON thumbnails(pool, used);
-                 CREATE INDEX IF NOT EXISTS thumbnail_source ON thumbnails(source);",
-            )?;
-            tx.commit()?;
-            // The file's own number (see `ThumbnailCache::id`).
-            let id: i64 = c.pragma_query_value(None, "application_id", |r| r.get(0))?;
-            if id == 0 {
-                c.pragma_update(None, "application_id", new_id())?;
-            }
+            let c = crate::state::along_with_others(|| Self::open_writer(root))?;
             let (bytes, entries) = self.reload_usage(&c)?;
             self.bytes.store(bytes, Ordering::Relaxed);
             self.entries.store(entries, Ordering::Relaxed);

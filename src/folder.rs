@@ -20,7 +20,6 @@ use notify::{
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
@@ -586,18 +585,13 @@ fn run_roots<F: Into<metadata::Found>>(
     let notifications = changes.clone();
     #[cfg(test)]
     let told_by_hand = TOLD_BY_HAND.get();
-    let long = (roots.iter()).any(|(f, _)| matches!(model::long_path(f), Cow::Owned(_)));
+    let folders: Vec<PathBuf> = roots.iter().map(|(f, _)| f.clone()).collect();
     let watcher = notify::recommended_watcher(move |event| {
         #[cfg(test)]
         if told_by_hand {
             return;
         }
-        let event = if long {
-            model::plain_event(event)
-        } else {
-            event
-        };
-        notifications.record(event)
+        notifications.record(model::plain_event(event, &folders))
     });
     let _watcher = match watcher {
         Ok(mut w) => {
@@ -2658,6 +2652,56 @@ mod tests {
             BTreeSet::from(["new".into()])
         );
         assert!(library.photos[&changed].favorite);
+    }
+    /// Windows may tell of a file by the short name that a program used for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_used_by_its_short_name_is_the_same_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::model::real_path(dir.path()).join("photos");
+        fs::create_dir(&folder).unwrap();
+        let image = |n: usize| folder.join(format!("an image with a long name {n}.jpeg"));
+        let all: HashSet<PathBuf> = (0..4).map(image).collect();
+        for path in &all {
+            fs::write(path, b"x").unwrap();
+        }
+        let short = crate::model::short_path(&image(1)).unwrap();
+        println!("{short:?}");
+        let mut loader = FolderLoader::new(|| {});
+        loader.start_reader(folder.clone(), false, None, false, |_| Ok(BTreeSet::new()));
+        let mut list = HashSet::new();
+        let mut until = |what: &str, wanted: &HashSet<PathBuf>| {
+            let end = Instant::now() + Duration::from_secs(15);
+            // (And nothing more comes after it.)
+            let mut since = None;
+            while since.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(700)) {
+                assert!(Instant::now() < end, "{what}: {list:?}");
+                match loader.try_recv() {
+                    Ok(Update::Files(files)) => {
+                        list = files.files.iter().cloned().collect();
+                        since = None;
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+                if &list != wanted {
+                    since = None;
+                } else if since.is_none() {
+                    since = Some(Instant::now());
+                }
+            }
+        };
+        until("opened", &all);
+        let away = dir.path().join("away");
+        fs::rename(&short, &away).unwrap();
+        let left = all.iter().filter(|p| **p != image(1)).cloned().collect();
+        until("taken away by its short name", &left);
+        fs::rename(&away, image(1)).unwrap();
+        until("put back", &all);
+        fs::write(crate::model::short_path(&image(2)).unwrap(), b"new").unwrap();
+        until("written by its short name", &all);
+        fs::remove_file(crate::model::short_path(&image(3)).unwrap()).unwrap();
+        let left = all.iter().filter(|p| **p != image(3)).cloned().collect();
+        until("deleted by its short name", &left);
     }
     #[test]
     fn cancelling_an_idle_loader_wakes_its_event_wait() {

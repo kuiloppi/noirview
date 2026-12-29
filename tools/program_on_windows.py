@@ -5,6 +5,7 @@ the files). Tells what differs from what is expected; exit code 1 if anything.
 Usage: python program_on_windows.py FOLDER_OF_THE_PROGRAM EMPTY_WORK_FOLDER
 
 --pictures also prints small pictures of the screen, as base64 JPEG.
+--only=many_at_once*10,killed: these parts alone, the first of them ten times.
 Needs Pillow. The keys go to the window in front: leave the computer alone.
 """
 import base64
@@ -43,6 +44,8 @@ user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, cty
 Found = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 PICTURES = "--pictures" in sys.argv
+ONLY = "".join(a.removeprefix("--only=") for a in sys.argv if a.startswith("--only="))
+WINE = hasattr(ctypes.WinDLL("ntdll"), "wine_get_version")
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 SOURCE, WORK = map(os.path.abspath, ARGS[:2])
 APP = os.path.join(WORK, "app")
@@ -50,7 +53,7 @@ EXE = os.path.join(APP, "NoirView.exe")
 DATA = os.path.join(APP, "data")
 IMAGES = os.path.join(WORK, "images")
 KEYS = {"left": 0x25, "right": 0x27, "escape": 0x1B, "delete": 0x2E, "enter": 0x0D, "f11": 0x7A,
-        "tab": 0x09, "space": 0x20, "o": 0x4F, "g": 0x47, "s": 0x53, "i": 0x49, "t": 0x54}
+        "tab": 0x09, "space": 0x20, "o": 0x4F, "g": 0x47, "s": 0x53, "i": 0x49, "t": 0x54, "z": 0x5A}
 problems = []
 started = time.time()
 
@@ -181,6 +184,14 @@ def key(window, name, times=1):
         time.sleep(0.03)
         user32.keybd_event(KEYS[name], user32.MapVirtualKeyW(KEYS[name], 0), 2, 0)
         time.sleep(0.03)
+
+
+def with_ctrl(window, name):
+    front(window)
+    user32.keybd_event(0x11, user32.MapVirtualKeyW(0x11, 0), 0, 0)
+    time.sleep(0.05)
+    key(window, name)
+    user32.keybd_event(0x11, user32.MapVirtualKeyW(0x11, 0), 2, 0)
 
 
 def image(n):
@@ -424,6 +435,62 @@ def with_the_mouse():
     close()
 
 
+def deleting():
+    say("== deleted, restored and marked")
+    start(image(7))
+    if not shows(7, "started", 30):
+        return
+    time.sleep(1.5)
+    window = windows()[0][0]
+
+    def answer(what):
+        """The question's first button, by the keyboard."""
+        asked, _ = until(lambda: shown(window) is None, 5)
+        time.sleep(0.3)
+        picture(what.replace(" ", "-"), window)
+        key(window, "tab")
+        time.sleep(0.2)
+        key(window, "enter")
+        check(asked, f"{what}: asked first")
+
+    data = open(image(7), "rb").read()
+    key(window, "delete")
+    answer("deleting")
+    gone, took = until(lambda: not os.path.exists(image(7)), 15)
+    if gone or not WINE:
+        check(gone, f"the image is gone from its folder ({took:.1f} s)")
+        shows(8, "the next one", 5)
+        key(window, "left")
+        shows(6, "the deleted one is passed", 5)
+        with_ctrl(window, "z")
+        answer("restoring")
+        back, took = until(lambda: os.path.exists(image(7)), 15)
+        check(back and open(image(7), "rb").read() == data, f"it is back as it was ({took:.1f} s)")
+    else:
+        # (Wine has a Recycle Bin on its own drive only.)
+        say("      not deleted here")
+        key(window, "escape")
+    shows(7, "the restored one", 5)
+    # Marked with the bar's heart: the mark goes into the file, too.
+    user32.SetWindowPos(window, None, 10, 10, 1000, 700, 4)
+    time.sleep(0.5)
+    mouse(window, 0.5, 0.99)
+    time.sleep(1.5)
+    picture("toolbar", window)
+    mouse(window, 0.322, 0.909, *LEFT)
+    time.sleep(0.5)
+    # Favorite, of what it offers.
+    mouse(window, 0.196, 0.81, *LEFT)
+    time.sleep(0.5)
+    picture("marked", window)
+    marked, took = until(lambda: b"Rating" in open(image(7), "rb").read(), 10)
+    check(marked, f"the mark is in the file ({took:.1f} s)")
+    shows(7, "after the mark", 5)
+    key(window, "right", 3)
+    shows(10, "three presses at once", 5)
+    close()
+
+
 def seen_at(window, x, y, kept={}):
     if kept.get("at", 0) < time.time() - 1 or kept.get("window") != window:
         kept.update(at=time.time(), window=window, image=seen(window))
@@ -499,19 +566,23 @@ def many_at_once(count=4):
     check(there, f"{len(windows())} windows of {count} ({took:.1f} s)")
     time.sleep(6)
     # Each to the front in turn.
-    images = set()
+    images = []
     for window, _, _ in windows():
         user32.SetWindowPos(window, wintypes.HWND(-1), 0, 0, 0, 0, 3)
-        time.sleep(0.7)
-        images.add(shown(window))
+        # (Drawing can be slow without a graphics card.)
+        until(lambda: shown(window) not in (None, *images), 5)
+        images.append(shown(window))
+        if images.count(images[-1]) > 1 or images[-1] is None:
+            picture(f"many-{len(images)}")
         user32.SetWindowPos(window, wintypes.HWND(-2), 0, 0, 0, 0, 3)
-    check(images == set(range(count)), f"each its own image: {images}")
+    check(sorted(map(str, images)) == list(map(str, range(count))), f"each its own image: {images}")
     picture("many")
     pids = [pid for _, pid, _ in windows()]
     used, begin = [cpu_time(p) for p in pids], time.time()
     time.sleep(10)
-    share = (sum(cpu_time(p) for p in pids) - sum(used)) / (time.time() - begin)
-    check(share < 0.1, f"at rest they use {share * 100:.1f} % of a processor core together")
+    shares = [(cpu_time(p) - u) / (time.time() - begin) for p, u in zip(pids, used)]
+    check(sum(shares) < 0.1, "at rest they use "
+          f"{' + '.join(f'{share * 100:.1f}' for share in shares)} % of a processor core")
     check(notes() == before, f"graphics as before: {notes() or 'OpenGL'}, before {before or 'OpenGL'}")
     close()
 
@@ -573,9 +644,19 @@ def main():
         make(image(n), n)
     say(f"screen {user32.GetSystemMetrics(0)} x {user32.GetSystemMetrics(1)}")
     try:
-        if first_start():
+        if ONLY:
+            start(image(6))
+            shows(6, "started", 60)
+            time.sleep(2)
+            close()
+            for part in ONLY.split(","):
+                name, _, times = part.partition("*")
+                for _ in range(int(times or 1)):
+                    globals()[name]()
+        elif first_start():
             second_start()
             with_the_mouse()
+            deleting()
             closed_while_starting()
             many_at_once()
             many_at_the_very_first()
