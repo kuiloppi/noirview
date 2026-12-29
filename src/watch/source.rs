@@ -157,6 +157,9 @@ impl StateDb {
         }
     }
     fn open_as_is(path: &Path) -> Result<Self> {
+        crate::state::along_with_others(|| Self::open_once(path))
+    }
+    fn open_once(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }

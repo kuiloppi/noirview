@@ -37,7 +37,32 @@ fn version(connection: &Connection) -> Result<i64> {
     Ok(connection.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 fn open(store: &Store) -> Result<Connection> {
-    open_with_seed(store, None)
+    along_with_others(|| open_with_seed(store, None))
+}
+/// Another window is at the database at this very moment: it is locked, or a
+/// column was added there just before it was here.
+pub fn others_at_it(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    e.chain()
+        .filter_map(|e| e.downcast_ref::<rusqlite::Error>())
+        .any(|e| {
+            matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
+                || e.to_string().contains("duplicate column name")
+        })
+}
+/// Opens a database that other windows may be making or opening too. SQLite
+/// does not wait for them while the file is turned into one with a write-ahead
+/// log: tried again for a moment.
+pub fn along_with_others<T>(mut open: impl FnMut() -> Result<T>) -> Result<T> {
+    let begun = std::time::Instant::now();
+    loop {
+        let done = open();
+        // (A lock that was waited for in vain has taken this long already.)
+        if begun.elapsed() > Duration::from_secs(2) || !done.as_ref().is_err_and(others_at_it) {
+            return done;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 fn open_with_seed(store: &Store, seed: Option<&Library>) -> Result<Connection> {
     let database = database_path(store);
@@ -127,9 +152,11 @@ fn load_once(store: &Store) -> Result<Library> {
     let connection =
         Connection::open_with_flags(database_path(store), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     configure(&connection)?;
-    let v = version(&connection)?;
+    // Both as they are at one moment: another window may be making the library.
+    let at_once = connection.unchecked_transaction()?;
+    let v = version(&at_once)?;
     if v == 0 {
-        let tables: i64 = connection.query_row(
+        let tables: i64 = at_once.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table'",
             [],
             |r| r.get(0),
@@ -140,6 +167,7 @@ fn load_once(store: &Store) -> Result<Library> {
         );
         return store.load_legacy();
     }
+    drop(at_once);
     ensure!(v == 1, "Unsupported user database version");
     read_library(&connection)
 }
@@ -1943,6 +1971,36 @@ mod tests {
         assert_eq!(kept(&connection), expected);
         assert_eq!(count(&connection, "image_keywords"), 0);
         later.shutdown();
+    }
+    /// Two windows opened at the very first start: one makes the library as
+    /// the other reads it.
+    #[test]
+    fn a_library_just_being_made_can_be_read() {
+        let mut failed = BTreeMap::<String, usize>::new();
+        for _ in 0..60 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store {
+                path: dir.path().join("library.json"),
+                exe_dir: dir.path().into(),
+            };
+            let made = std::thread::spawn({
+                let store = store.clone();
+                move || open(&store).map(drop)
+            });
+            loop {
+                let ready = made.is_finished();
+                if let Err(e) = store.load() {
+                    *failed.entry(format!("read: {e:#}")).or_default() += 1;
+                }
+                if ready {
+                    break;
+                }
+            }
+            if let Err(e) = made.join().unwrap() {
+                *failed.entry(format!("made: {e:#}")).or_default() += 1;
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
     #[test]
     fn the_backup_before_the_cleanup_goes_beside_the_library_when_the_backup_folder_fails() {

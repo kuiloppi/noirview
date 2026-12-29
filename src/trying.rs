@@ -1,17 +1,24 @@
-//! The mark of a start that has not drawn anything yet. If the program ends
-//! so, the next start sees it and takes other graphics. Each window has its
+//! The mark of a start that has not drawn yet, or only just. If the program
+//! ends so, the next start sees it and takes other graphics. Each window has its
 //! own mark, locked while it starts: windows opened at the same time do not
 //! take each other's for a failure.
 use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
 };
 
 const NAME: &str = "backend-trying";
+/// How long after its first frame a window's graphics are known to work.
+const WORKS_AFTER: Duration = Duration::from_millis(1500);
 /// This window's own mark.
 static OWN: Mutex<Option<Mark>> = Mutex::new(None);
+static DRAWN: AtomicBool = AtomicBool::new(false);
 
 struct Mark {
     path: PathBuf,
@@ -40,8 +47,8 @@ impl Mark {
     }
 }
 
-/// Whether an earlier start with the graphics `chosen` ended before it drew
-/// anything. The marks left are cleared away.
+/// Whether an earlier start with the graphics `chosen` ended before they were
+/// known to work. The marks left are cleared away.
 pub fn failed(data: &Path, chosen: &str) -> bool {
     let mut failed = false;
     for entry in std::fs::read_dir(data).into_iter().flatten().flatten() {
@@ -67,16 +74,37 @@ pub fn failed(data: &Path, chosen: &str) -> bool {
 pub fn begin(data: &Path, chosen: &str) {
     *OWN.lock().unwrap() = Mark::new(data, std::process::id(), chosen).ok();
 }
-/// This window has drawn: the graphics work.
+/// This window has drawn. The graphics work, unless they fail in the first
+/// moments (a device lost at once, say).
 pub fn drawn() {
-    if let Some(mark) = OWN.lock().unwrap().take() {
+    if !DRAWN.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            std::thread::sleep(WORKS_AFTER);
+            clear();
+        });
+    }
+}
+fn clear() {
+    let mark = OWN.lock().unwrap().take();
+    if let Some(mark) = mark {
         mark.remove();
     }
 }
-/// This window ends. Whether it had drawn nothing yet: its mark is then left
-/// for the next start.
+/// This window was closed: its graphics worked if it had drawn.
+pub fn closed() {
+    if has_drawn() {
+        clear();
+    }
+}
+/// This window ends because of an error. Whether that may be the graphics'
+/// fault: its mark is then left for the next start.
 pub fn ended() -> bool {
     OWN.lock().unwrap().take().is_some()
+}
+
+/// Whether this window has drawn anything.
+pub fn has_drawn() -> bool {
+    DRAWN.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]

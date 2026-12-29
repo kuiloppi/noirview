@@ -86,28 +86,29 @@ fn main() -> eframe::Result {
         let _ = std::fs::remove_file(d.join("opengl-unavailable"));
         d.join("opengl-failed")
     });
-    let mut auto_gl = cfg!(windows)
-        && display.backend.is_empty()
-        && !gl_unavailable.as_ref().is_some_and(|p| p.exists());
-    // A graphics choice that did not get as far as the first frame last time:
-    // start with the (next) automatic choice; the window says so.
-    let chosen = if auto_gl {
-        "OpenGL (automatic)".to_owned()
-    } else {
-        display.backend.clone()
+    let gl_works = || cfg!(windows) && !gl_unavailable.as_ref().is_some_and(|p| p.exists());
+    let mut auto_gl = display.backend.is_empty() && gl_works();
+    let chosen = |auto_gl: bool, display: &storage::Display| match auto_gl {
+        true => "OpenGL (automatic)".to_owned(),
+        false => display.backend.clone(),
     };
-    if let Some(d) = data.as_ref().filter(|_| !chosen.is_empty()) {
-        if trying::failed(d, &chosen) {
-            let _ = std::fs::write(d.join("backend-failed"), chosen.as_bytes());
-            if auto_gl || display.backend == "opengl" {
-                if let Some(u) = &gl_unavailable {
-                    let _ = std::fs::write(u, b"");
-                }
-            }
-            auto_gl = false;
+    // A graphics choice that did not work last time: start with the automatic
+    // choice, or the next one; the window says so.
+    let tried = chosen(auto_gl, &display);
+    if let Some(d) = data.as_ref().filter(|_| !tried.is_empty()) {
+        if trying::failed(d, &tried) {
+            let _ = std::fs::write(d.join("backend-failed"), tried.as_bytes());
+            let opengl = auto_gl || display.backend == "opengl";
             display.backend.clear();
-        } else {
-            trying::begin(d, &chosen);
+            if let Some(u) = gl_unavailable.as_ref().filter(|_| opengl) {
+                let _ = std::fs::write(u, b"");
+            }
+            // (Written, so that a third start does not try it once more.)
+            auto_gl = !opengl && gl_works() && storage::write_display(d, &display).is_ok();
+        }
+        let now = chosen(auto_gl, &display);
+        if !now.is_empty() {
+            trying::begin(d, &now);
         }
     }
     // A panic or a failure to start is written next to the library.
@@ -161,27 +162,24 @@ fn main() -> eframe::Result {
     let place = (details.as_ref())
         .map(|d| format!("\n\nWhat happened is in the file\n{}", d.display()))
         .unwrap_or_default();
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => {
-            if let Some(d) = &details {
-                let _ = std::fs::write(d, format!("{e}"));
-            }
-            // The graphics chosen gave no window: another start takes the next.
-            if !(trying::ended() && start_again()) {
-                // OpenGL may work the next time (a driver was being updated).
-                if let Some(u) = &gl_unavailable {
-                    let _ = std::fs::remove_file(u);
-                }
-                tell_end(&format!("NoirView cannot go on:\n{e}{place}"));
-            }
-            Err(e)
-        }
-        Err(_) => {
-            tell_end(&format!("NoirView stopped because of an error.{place}"));
-            std::process::exit(101);
-        }
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    if let (Ok(Err(e)), Some(d)) = (&ran, &details) {
+        let _ = std::fs::write(d, format!("{e}"));
     }
+    if matches!(ran, Ok(Ok(()))) {
+        trying::closed();
+    } else if !(trying::ended() && start_again()) {
+        // (Where the graphics chosen failed, the new start takes the next.)
+        // OpenGL may work the next time (a driver was being updated).
+        if let Some(u) = gl_unavailable.filter(|_| !trying::has_drawn()) {
+            let _ = std::fs::remove_file(u);
+        }
+        tell_end(&match &ran {
+            Ok(Err(e)) => format!("NoirView cannot go on:\n{e}{place}"),
+            _ => format!("NoirView stopped because of an error.{place}"),
+        });
+    }
+    ran.unwrap_or_else(|_| std::process::exit(101))
 }
 fn start_again() -> bool {
     std::env::current_exe().is_ok_and(|exe| {

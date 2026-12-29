@@ -161,6 +161,9 @@ pub struct Catalog {
 }
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
+        crate::state::along_with_others(|| Self::open_once(path))
+    }
+    fn open_once(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -251,7 +254,13 @@ impl Catalog {
     /// Record the metadata-reader revision. When it differs from the stored one,
     /// every image keeps its row and id but its keywords count as unread.
     pub fn set_reader_revision(&mut self, revision: i64) -> Result<()> {
-        let tx = self.connection.transaction()?;
+        if self.fact("reader_revision")? == Some(revision.to_string()) {
+            return Ok(());
+        }
+        // Read and written at once: another window may be at it too.
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let stored: Option<String> = tx
             .query_row(
                 "SELECT value FROM facts WHERE name='reader_revision'",

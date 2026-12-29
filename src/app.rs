@@ -3661,9 +3661,11 @@ pub struct Viewer {
     marks_were_on: bool,
     /// Another NoirView window has the library; said once.
     other_window: bool,
+    /// Another window had it when this one last saved: tried again less often.
+    library_held: bool,
     /// The settings as the library was opened: closing a window that cannot
     /// save asks only if something would be lost.
-    settings_saved: Vec<u8>,
+    settings_saved: serde_json::Value,
     /// The count last written to the queue's done file, and when.
     tag_queue_saved: (usize, Instant),
     /// When background caching was last seen paused (the note stays a while,
@@ -4130,7 +4132,8 @@ impl Viewer {
             marks_left: HashSet::new(),
             marks_were_on: true,
             other_window: false,
-            settings_saved: vec![],
+            library_held: false,
+            settings_saved: Default::default(),
             tag_queue_saved: (0, Instant::now()),
             pregen_paused_at: None,
             last_index: None,
@@ -4373,7 +4376,7 @@ impl Viewer {
                 });
             }
         }
-        self.settings_saved = serde_json::to_vec(&self.lib.settings).unwrap_or_default();
+        self.settings_saved = serde_json::to_value(&self.lib.settings).unwrap_or_default();
         self.grid = self.lib.last_grid;
         self.grid_normal = self.initial_grid_normal();
         self.writer = self.store.clone().map(|store| {
@@ -6431,6 +6434,7 @@ impl Viewer {
                 Event::State(Notice::Saved(result, flushing)) => match result {
                     Ok(()) => {
                         self.other_window = false;
+                        self.library_held = false;
                         if flushing && self.closing {
                             self.finish_close(ctx);
                         }
@@ -6446,10 +6450,13 @@ impl Viewer {
                 },
                 Event::State(Notice::OtherWindow { flush, marks }) => {
                     self.dirty = true;
+                    self.library_held = true;
                     // Else nothing of the user's waits (only what is open).
-                    let changed = marks
-                        || serde_json::to_vec(&self.lib.settings).unwrap_or_default()
-                            != self.settings_saved;
+                    let settings = self.settings_changed();
+                    if std::env::var_os("NOIRVIEW_FRAME_TRACE").is_some() {
+                        eprintln!("noirview other window: marks={marks}, settings={settings:?}");
+                    }
+                    let changed = marks || !settings.is_empty();
                     if flush {
                         if !changed {
                             self.finish_close(ctx);
@@ -8456,6 +8463,34 @@ impl Viewer {
             let _ = tx.send(Event::ThumbnailCacheFlushed);
             ctx.request_repaint();
         });
+    }
+    fn save_due(&self, now: Instant) -> Duration {
+        let due = crate::repaint::save_due(self.last_save, self.image_changed, now);
+        if self.library_held {
+            due.max(crate::repaint::remaining(
+                self.last_save,
+                crate::repaint::HELD_INTERVAL,
+                now,
+            ))
+        } else {
+            due
+        }
+    }
+    /// The settings that differ from those the library was opened with, but
+    /// for what NoirView keeps up itself.
+    fn settings_changed(&self) -> Vec<String> {
+        let now = serde_json::to_value(&self.lib.settings).unwrap_or_default();
+        let (Some(now), before) = (now.as_object(), self.settings_saved.as_object()) else {
+            return vec![];
+        };
+        now.iter()
+            .filter(|(name, value)| before.and_then(|b| b.get(*name)) != Some(value))
+            .filter(|(name, _)| match name.as_str() {
+                "cache_mb" => self.lib.settings.memory_use() == crate::model::MemoryUse::Custom,
+                name => name != "thumbnail_sizes_made",
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
     fn flush_before_close(&mut self, ctx: &egui::Context) {
         if !self.persist_allowed || self.writer.is_none() {
@@ -18174,7 +18209,7 @@ impl Viewer {
                             }
                         }
                     });
-                    h.note(ui, RichText::new(format!("In use: {}. Automatic is OpenGL on Windows (Vulkan / DirectX 12 if OpenGL does not start). If a backend does not start, the next start uses the automatic choice.", self.gpu)).color(MUTED));
+                    h.note(ui, RichText::new(format!("In use: {}. Automatic is OpenGL on Windows (Vulkan / DirectX 12 if OpenGL does not start). If a backend does not start, NoirView starts again with the automatic choice.", self.gpu)).color(MUTED));
                     h.note(ui, RichText::new("Vulkan with NVIDIA: if a strip stays at the window's bottom and right after resizing and clicks land above, set NVIDIA Control Panel > Manage 3D settings > Vulkan/OpenGL present method > Prefer native, or use OpenGL.").color(MUTED));
                     h.check(
                         ui,
@@ -21355,8 +21390,7 @@ impl eframe::App for Viewer {
         if self.dirty
             && !self.restoring
             && !self.closing
-            && crate::repaint::save_due(self.last_save, self.image_changed, Instant::now())
-                .is_zero()
+            && self.save_due(Instant::now()).is_zero()
             && self.persist_allowed
         {
             if let Some(writer) = &mut self.writer {
@@ -21410,11 +21444,7 @@ impl eframe::App for Viewer {
             ));
         }
         if self.dirty && self.persist_allowed && self.writer.is_some() {
-            ctx.request_repaint_after(crate::repaint::save_due(
-                self.last_save,
-                self.image_changed,
-                now,
-            ));
+            ctx.request_repaint_after(self.save_due(now));
         }
         if let Some((_, start)) = &self.toast {
             ctx.request_repaint_after(crate::repaint::remaining(
@@ -23459,9 +23489,12 @@ mod tests {
         assert!(
             matches!(&b.dialog, Some(Dialog::CloseFailed { message, backup: false }) if message.contains("Another NoirView window"))
         );
-        // Unchanged: closes at once.
+        assert!(!b.save_due(b.last_save + Duration::from_secs(4)).is_zero());
+        // Unchanged but for what NoirView sets itself: closes at once.
         b.dialog = None;
         b.lib.settings.slideshow_secs -= 1.;
+        b.lib.settings.cache_mb += 100;
+        b.lib.settings.thumbnail_sizes_made.push(123);
         settle(&mut b);
         assert!(b.close_allowed && b.dialog.is_none());
         stopped(a);

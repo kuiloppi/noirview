@@ -37,6 +37,8 @@ user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, w
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.mouse_event.argtypes = [wintypes.DWORD] * 4 + [ctypes.c_size_t]
 user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
 Found = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -48,7 +50,7 @@ EXE = os.path.join(APP, "NoirView.exe")
 DATA = os.path.join(APP, "data")
 IMAGES = os.path.join(WORK, "images")
 KEYS = {"left": 0x25, "right": 0x27, "escape": 0x1B, "delete": 0x2E, "enter": 0x0D, "f11": 0x7A,
-        "tab": 0x09, "g": 0x47, "s": 0x53, "i": 0x49, "t": 0x54}
+        "tab": 0x09, "space": 0x20, "o": 0x4F, "g": 0x47, "s": 0x53, "i": 0x49, "t": 0x54}
 problems = []
 started = time.time()
 
@@ -152,10 +154,28 @@ def shown(window):
     return None
 
 
-def key(window, name, times=1):
+def front(window):
+    # Windows lets a program put a window in front only right after input.
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.keybd_event(0x12, 0, 2, 0)
     user32.BringWindowToTop(window)
     user32.SetForegroundWindow(window)
     time.sleep(0.05)
+
+
+def mouse(window, x, y, *flags, turn=0):
+    """The pointer at (x, y) of the window, from 0 to 1, then the buttons."""
+    left, top, right, bottom = rect(window, True)
+    user32.SetCursorPos(int(left + (right - left) * x), int(top + (bottom - top) * y))
+    time.sleep(0.1)
+    for flag in flags:
+        user32.mouse_event(flag, 0, 0, turn & 0xFFFFFFFF, 0)
+        time.sleep(0.03)
+
+
+def key(window, name, times=1):
+    if user32.GetForegroundWindow() != window:
+        front(window)
     for _ in range(times):
         user32.keybd_event(KEYS[name], user32.MapVirtualKeyW(KEYS[name], 0), 0, 0)
         time.sleep(0.03)
@@ -173,9 +193,18 @@ def make(path, n):
     made.save(path)
 
 
+starts = []
+
+
+def traces(since=0):
+    return [open(p, errors="replace").read() for p in starts[since:]]
+
+
 def start(*args):
     env = dict(os.environ, NOIRVIEW_WATCH_CONTROL=os.path.join(WORK, "watch"), NOIRVIEW_FRAME_TRACE="1")
-    log = open(os.path.join(WORK, "trace.txt"), "ab")
+    # (Each its own: programs that write into one file write over each other.)
+    log = open(os.path.join(WORK, f"trace-{len(starts):03}.txt"), "wb")
+    starts.append(log.name)
     return subprocess.Popen([EXE, *args], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
 
 
@@ -192,6 +221,12 @@ def close(expected=0):
         user32.PostMessageW(window, 0x10, 0, 0)
     gone, took = until(lambda: not windows(), 20)
     check(gone, f"{len(left)} window(s) closed in {took:.1f} s")
+    if not gone:
+        picture("not-closed")
+        for window, _, _ in windows():
+            front(window)
+            time.sleep(0.5)
+            picture(f"not-closed-{window}", window)
     ended, took = until(lambda: not running(), 20)
     check(ended, f"the program ended {took:.1f} s later")
     for name in ("noirview-error.txt",):
@@ -209,7 +244,8 @@ def running():
 def notes():
     """What the starts have left of the graphics: none if OpenGL works."""
     names = sorted(os.listdir(DATA)) if os.path.isdir(DATA) else []
-    return [n for n in names if n.startswith(("backend", "opengl"))]
+    # (A window has its mark for a moment as it starts.)
+    return [n for n in names if n.startswith(("backend-failed", "opengl"))]
 
 
 def cpu_time(pid):
@@ -262,6 +298,7 @@ def first_start():
     user32.ShowWindow(window, 6)
     time.sleep(1.5)
     user32.ShowWindow(window, 9)
+    front(window)
     shows(2, "back from minimized", 5)
     user32.ShowWindow(window, 9)
     time.sleep(0.5)
@@ -304,6 +341,87 @@ def first_start():
     check(share < 0.05, f"at rest it uses {share * 100:.1f} % of a processor core")
     close()
     return True
+
+
+LEFT, RIGHT, WHEEL = (2, 4), (8, 16), 0x800
+
+
+def with_the_mouse():
+    say("== the mouse, Windows' own dialogs, changes by other programs")
+    start(image(5))
+    if not shows(5, "started", 30):
+        return
+    time.sleep(1)
+    window, pid, _ = windows()[0]
+    front(window)
+    # (Up is the next image, unless the settings say otherwise.)
+    mouse(window, 0.5, 0.5, WHEEL, turn=120)
+    shows(6, "the wheel up", 5)
+    mouse(window, 0.5, 0.5, WHEEL, turn=-120)
+    shows(5, "the wheel down", 5)
+    for _ in range(4):
+        mouse(window, 0.5, 0.5, WHEEL, turn=120)
+    shows(9, "the wheel up four times", 5)
+
+    before = rect(window)
+    mouse(window, 0.5, 0.5, *LEFT, *LEFT)
+    full, took = until(lambda: rect(window)[:2] == (0, 0) and rect(window) != before, 5)
+    check(full, f"a double click makes it fullscreen ({took:.1f} s)")
+    time.sleep(1)
+    mouse(window, 0.5, 0.5, *LEFT, *LEFT)
+    back, took = until(lambda: rect(window) == before, 5)
+    check(back, f"another brings the window back ({took:.1f} s): {rect(window)}, before {before}")
+    shows(9, "after that", 5)
+
+    time.sleep(1)
+    mouse(window, 0.3, 0.3, *RIGHT)
+    time.sleep(1)
+    picture("menu", window)
+    key(window, "escape")
+    time.sleep(0.5)
+    shows(9, "the menu closed", 5)
+
+    key(window, "o")
+    dialog, took = until(lambda: [w for w in windows() if w[0] != window], 20)
+    check(dialog, f"Open brings Windows' own dialog ({took:.1f} s): {[t for _, _, t in dialog or []]}")
+    time.sleep(2)
+    picture("open")
+    if dialog:
+        key(dialog[0][0], "escape")
+        gone, took = until(lambda: len(windows()) == 1, 10)
+        check(gone, f"the dialog closed ({took:.1f} s)")
+    key(window, "left")
+    shows(8, "browsing after the dialog", 5)
+
+    # Other programs: the image shown renamed, the next one deleted.
+    os.rename(image(8), image(8).replace("p08", "p08 renamed äö"))
+    os.remove(image(9))
+    time.sleep(2.5)
+    shows(8, "the image shown was renamed", 5)
+    key(window, "right")
+    shows(10, "past a deleted one", 5)
+    make(image(9), 9)
+    os.rename(image(8).replace("p08", "p08 renamed äö"), image(8))
+    time.sleep(2.5)
+    key(window, "left")
+    shows(9, "one come back", 5)
+
+    key(window, "space")
+    first = shown(window)
+    moved, took = until(lambda: shown(window) not in (first, None), 40)
+    check(moved, f"the slideshow goes on ({took:.1f} s)")
+    picture("slideshow", window)
+    key(window, "space")
+    time.sleep(1)
+
+    user32.ShowWindow(window, 6)
+    time.sleep(3)
+    used, begin = cpu_time(pid), time.time()
+    time.sleep(6)
+    share = (cpu_time(pid) - used) / (time.time() - begin)
+    check(share < 0.05, f"minimized it uses {share * 100:.1f} % of a processor core")
+    user32.ShowWindow(window, 9)
+    close()
 
 
 def seen_at(window, x, y, kept={}):
@@ -350,6 +468,28 @@ def closed_while_starting():
     close()
 
 
+def many_at_the_very_first(rounds=5, count=4):
+    say(f"== {count} images opened at once, when NoirView has never been used")
+    kept = DATA + "-before"
+    os.rename(DATA, kept)
+    for n in range(rounds):
+        first = len(starts)
+        for which in range(count):
+            start(image(which))
+        there, took = until(lambda: len(windows()) == count, 60)
+        until(lambda: all("library ready" in t for t in traces(first)), 20)
+        read = sum("persistence=true" in t for t in traces(first))
+        check(there and read == count, f"{read} of {count} windows read the library ({took:.1f} s)")
+        if n == 0:
+            time.sleep(1)
+            picture("very-first")
+        close()
+        if n + 1 < rounds:
+            shutil.rmtree(DATA)
+    shutil.rmtree(DATA)
+    os.rename(kept, DATA)
+
+
 def many_at_once(count=4):
     say(f"== {count} images opened at the same time")
     before = notes()
@@ -367,13 +507,19 @@ def many_at_once(count=4):
         user32.SetWindowPos(window, wintypes.HWND(-2), 0, 0, 0, 0, 3)
     check(images == set(range(count)), f"each its own image: {images}")
     picture("many")
+    pids = [pid for _, pid, _ in windows()]
+    used, begin = [cpu_time(p) for p in pids], time.time()
+    time.sleep(10)
+    share = (sum(cpu_time(p) for p in pids) - sum(used)) / (time.time() - begin)
+    check(share < 0.1, f"at rest they use {share * 100:.1f} % of a processor core together")
     check(notes() == before, f"graphics as before: {notes() or 'OpenGL'}, before {before or 'OpenGL'}")
     close()
 
 
 def graphics():
     """The graphics that the last start ended up with, in its own words."""
-    text = open(os.path.join(WORK, "trace.txt"), errors="replace").read()
+    # (One that could not use its graphics starts another, with the same file.)
+    text = traces(-1)[0]
     return text.rsplit("graphics ", 1)[-1].splitlines()[0] if "graphics " in text else "?"
 
 
@@ -421,14 +567,18 @@ def main():
         if os.path.isfile(path):
             shutil.copy(path, APP)
     open(os.path.join(APP, "portable.marker"), "w").close()
+    # The pointer hidden in fullscreen, say, comes back as it moves.
+    user32.SetCursorPos(5, 5)
     for n in range(12):
         make(image(n), n)
     say(f"screen {user32.GetSystemMetrics(0)} x {user32.GetSystemMetrics(1)}")
     try:
         if first_start():
             second_start()
+            with_the_mouse()
             closed_while_starting()
             many_at_once()
+            many_at_the_very_first()
             killed()
             other_graphics()
     except Exception as e:  # Told with the rest, and the program closed.
@@ -436,8 +586,8 @@ def main():
         traceback.print_exc()
         problems.append(repr(e))
     subprocess.run(["taskkill", "/f", "/im", "NoirView.exe"], capture_output=True)
-    trace = open(os.path.join(WORK, "trace.txt"), errors="replace").read().splitlines()
-    for line in [l for l in trace if l != "noirview frame"][:60]:
+    trace = "\n".join(traces()).splitlines()
+    for line in [l for l in trace if l and l != "noirview frame"][:90]:
         print("trace:", line[:300])
     print(f"{len(problems)} wrong")
     for text in problems:

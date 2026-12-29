@@ -203,7 +203,8 @@ fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Pos2, String)>) {
 fn image_name(path: &Path) -> bool {
     let name = path.to_string_lossy().to_ascii_lowercase();
     let image = |e| name.contains(e);
-    [".png", ".webp", ".bmp", ".jpg", ".jpeg"].iter().any(image) && !name.contains(".xmp")
+    // (A long path's `.jpeg` is `.JPE` in the Recycle Bin of Windows.)
+    [".png", ".webp", ".bmp", ".jpg", ".jpe"].iter().any(image) && !name.contains(".xmp")
 }
 impl World {
     fn new(seed: u64, settings: bool) -> Self {

@@ -1,5 +1,6 @@
 //! Disposable, bounded thumbnail/embedded-preview cache. PNG blobs are committed
 //! atomically in a separate SQLite database; user state and source files are untouched.
+use crate::state::others_at_it;
 use anyhow::{ensure, Result};
 use crossbeam_channel::{bounded, Sender};
 use image::{
@@ -567,7 +568,7 @@ impl ThumbnailCache {
                     let claims = std::mem::take(&mut *worker.claims.lock().unwrap());
                     if !claims.is_empty() {
                         if let Err(error) = worker.claim_all(&mut connection, &claims) {
-                            if busy(&error) {
+                            if others_at_it(&error) {
                                 // Tried again on the next turn.
                                 worker.claims.lock().unwrap().extend(claims);
                             } else {
@@ -582,7 +583,7 @@ impl ThumbnailCache {
                     let rekeys = std::mem::take(&mut *worker.rekeys.lock().unwrap());
                     if !rekeys.is_empty() {
                         if let Err(error) = worker.rekey_all(&mut connection, &rekeys) {
-                            if busy(&error) {
+                            if others_at_it(&error) {
                                 worker.rekeys.lock().unwrap().extend(rekeys);
                             }
                         }
@@ -593,7 +594,7 @@ impl ThumbnailCache {
                     if !forgets.is_empty() || !unknowns.is_empty() {
                         if let Err(error) = worker.forget_all(&mut connection, &forgets, &unknowns)
                         {
-                            if busy(&error) {
+                            if others_at_it(&error) {
                                 worker.forgets.lock().unwrap().extend(forgets);
                                 worker.unknowns.lock().unwrap().extend(unknowns);
                             }
@@ -632,7 +633,7 @@ impl ThumbnailCache {
                             for attempt in 0..4 {
                                 match worker.store_batch(&mut connection, &ready) {
                                     Ok(()) => break,
-                                    Err(error) if attempt < 3 && busy(&error) => {
+                                    Err(error) if attempt < 3 && others_at_it(&error) => {
                                         std::thread::sleep(Duration::from_millis(20 << attempt));
                                     }
                                     // A damaged cache file (a crash, a disk
@@ -1558,7 +1559,7 @@ impl Core {
                 job.cursor = turn.last;
             }
             // Another process writing: tried again on the next turn.
-            Err(error) if busy(&error) => {}
+            Err(error) if others_at_it(&error) => {}
             Err(error) => {
                 job.progress.finished = true;
                 job.progress.error = Some(format!("{error:#}"));
@@ -1790,31 +1791,33 @@ impl Core {
         if connection.is_none() {
             let root = self.root.as_ref().unwrap();
             fs::create_dir_all(root)?;
-            let c = Connection::open(root.join(DATABASE))?;
+            let mut c = Connection::open(root.join(DATABASE))?;
             c.busy_timeout(Duration::from_millis(25))?;
-            c.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA journal_size_limit=8388608;
-                CREATE TABLE IF NOT EXISTS thumbnails(key BLOB PRIMARY KEY, png BLOB NOT NULL, size INTEGER NOT NULL, source_width INTEGER NOT NULL, source_height INTEGER NOT NULL, used INTEGER NOT NULL);
+            c.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=4096; PRAGMA journal_size_limit=8388608;")?;
+            // All at once: another window may be at it too.
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS thumbnails(key BLOB PRIMARY KEY, png BLOB NOT NULL, size INTEGER NOT NULL, source_width INTEGER NOT NULL, source_height INTEGER NOT NULL, used INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS thumbnail_lru ON thumbnails(used); CREATE INDEX IF NOT EXISTS thumbnail_sizes ON thumbnails(size); PRAGMA user_version=1;")?;
             // Watched folders' shares: a column older versions leave as ''.
-            let has_pool: bool = c.query_row(
+            let has_pool: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='pool'",
                 [],
                 |r| r.get::<_, i64>(0).map(|n| n > 0),
             )?;
             if !has_pool {
-                c.execute_batch(
+                tx.execute_batch(
                     "ALTER TABLE thumbnails ADD COLUMN pool TEXT NOT NULL DEFAULT '';",
                 )?;
             }
             // Each entry's image and kind (removing earlier versions and
             // removed images); '' for entries made before.
-            let has_source: bool = c.query_row(
+            let has_source: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='source'",
                 [],
                 |r| r.get::<_, i64>(0).map(|n| n > 0),
             )?;
             if !has_source {
-                c.execute_batch(
+                tx.execute_batch(
                     "ALTER TABLE thumbnails ADD COLUMN source TEXT NOT NULL DEFAULT '';
                      ALTER TABLE thumbnails ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;",
                 )?;
@@ -1822,20 +1825,21 @@ impl Core {
             // Each entry's longer side in pixels (the thumbnail size it was
             // made at, or its image's if smaller); 0 for entries made before,
             // all at most 512 (`made_side`).
-            let has_side: bool = c.query_row(
+            let has_side: bool = tx.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('thumbnails') WHERE name='side'",
                 [],
                 |r| r.get::<_, i64>(0).map(|n| n > 0),
             )?;
             if !has_side {
-                c.execute_batch(
+                tx.execute_batch(
                     "ALTER TABLE thumbnails ADD COLUMN side INTEGER NOT NULL DEFAULT 0;",
                 )?;
             }
-            c.execute_batch(
+            tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS thumbnail_pool ON thumbnails(pool, used);
                  CREATE INDEX IF NOT EXISTS thumbnail_source ON thumbnails(source);",
             )?;
+            tx.commit()?;
             // The file's own number (see `ThumbnailCache::id`).
             let id: i64 = c.pragma_query_value(None, "application_id", |r| r.get(0))?;
             if id == 0 {
@@ -2264,12 +2268,6 @@ fn sqlite_busy(error: &rusqlite::Error) -> bool {
     matches!(error, rusqlite::Error::SqliteFailure(code, _)
         if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
 }
-fn busy(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
-        matches!(e, rusqlite::Error::SqliteFailure(code, _)
-            if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-    })
-}
 /// An image's path as stored with its entries (case-insensitive on Windows).
 fn source_name(path: &Path) -> String {
     let text = path.to_string_lossy();
@@ -2457,6 +2455,53 @@ mod tests {
         let token = cache.token(path, kind).unwrap();
         let (pixels, _) = cache.load(&token, |_| true).unwrap()?;
         Some(pixels.width().max(pixels.height()))
+    }
+    /// Several windows opened at the very first start make the files at the
+    /// same moment.
+    #[test]
+    fn several_windows_make_the_databases_at_once() {
+        const WINDOWS: usize = 4;
+        let mut failed = std::collections::BTreeMap::<String, usize>::new();
+        for _ in 0..25 {
+            let dir = tempfile::tempdir().unwrap();
+            let image = source(dir.path(), "image.jpg");
+            let ready = std::sync::Barrier::new(WINDOWS);
+            let window = || {
+                let mut failed = vec![];
+                ready.wait();
+                let index = dir.path().join("keyword-index.sqlite3");
+                if let Err(e) = crate::keyword_index::KeywordIndex::open(&index) {
+                    failed.push(format!("keywords: {e:#}"));
+                }
+                ready.wait();
+                let state = dir.path().join("watch.sqlite3");
+                if let Err(e) = crate::watch::source::StateDb::open(&state) {
+                    failed.push(format!("watcher: {e:#}"));
+                }
+                let cache = ThumbnailCache::new(Some(dir.path().join("cache")), 64);
+                let token = cache.token(&image, Kind::Thumbnail).unwrap();
+                let small = noisy(64, 48, false);
+                ready.wait();
+                cache.store(
+                    cache.token(&image, Kind::Thumbnail).unwrap(),
+                    &small,
+                    [4000, 3000],
+                );
+                cache.wait_idle(Duration::from_secs(10)).unwrap();
+                failed.extend(cache.stats().last_error.map(|e| format!("cache: {e}")));
+                if cache.load(&token, |_| true).unwrap().is_none() {
+                    failed.push("cache: nothing stored".into());
+                }
+                failed
+            };
+            std::thread::scope(|s| {
+                let windows: Vec<_> = (0..WINDOWS).map(|_| s.spawn(window)).collect();
+                for e in windows.into_iter().flat_map(|w| w.join().unwrap()) {
+                    *failed.entry(e).or_default() += 1;
+                }
+            });
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
     #[test]
     fn a_read_waits_out_a_brief_lock() {
