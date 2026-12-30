@@ -4,7 +4,10 @@
 //! file is created, deleted or renamed in it, so unchanged folders are not
 //! listed at all), and live notifications cover the time in between. A USN
 //! journal source can implement the same trait later.
-use crate::model::{self, WatchedFolder};
+use crate::{
+    folder::{watch_ended, WatchAgain},
+    model::{self, WatchedFolder},
+};
 use anyhow::{Context, Result};
 use notify::{event::ModifyKind, EventKind, RecursiveMode, Watcher};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -321,6 +324,8 @@ struct Inbox {
     files: HashMap<PathBuf, Instant>,
     removed: HashSet<PathBuf>,
     rescan: HashSet<usize>,
+    /// Watched folders whose notifications ended by themselves.
+    ended: HashSet<usize>,
 }
 /// A file is handed over once no event has touched it for this long, so a
 /// copy in progress is not read half-written.
@@ -331,6 +336,7 @@ pub struct DirectorySource {
     inbox: Arc<(Mutex<Inbox>, Condvar)>,
     /// Each watched folder's notifications (none: they could not be started).
     watchers: Vec<Option<notify::RecommendedWatcher>>,
+    again: Vec<WatchAgain>,
     pub warnings: Vec<String>,
     settle: Duration,
 }
@@ -363,6 +369,7 @@ impl DirectorySource {
             roots: roots.to_vec(),
             inbox: Arc::default(),
             watchers: roots.iter().map(|_| None).collect(),
+            again: roots.iter().map(|_| WatchAgain::default()).collect(),
             warnings: vec![],
             settle,
         };
@@ -380,6 +387,10 @@ impl DirectorySource {
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let event = model::plain_event(event, &folder);
             let (lock, wake) = &*shared;
+            let ended = watch_ended(&event, &folder);
+            if ended {
+                lock.lock().unwrap().ended.insert(i);
+            }
             let event = match event {
                 Ok(event) if !event.need_rescan() => event,
                 _ => {
@@ -406,21 +417,24 @@ impl DirectorySource {
                 let Some(r) = root_of(&all, &path) else {
                     continue;
                 };
-                if model::supported(&path) {
+                // (A folder can have a name like an image's.)
+                let folder = path.is_dir();
+                if model::supported(&path) && !folder {
                     let gone = removed && !model::is_there(&path);
                     files.push((path, gone));
-                } else if path.is_dir()
+                } else if folder
                     || matches!(
                         event.kind,
                         EventKind::Create(notify::event::CreateKind::Folder)
                     )
-                    || (removed && path.extension().is_none())
+                    || (removed && path.extension().is_none() && !model::is_temporary(&path))
                 {
                     // A folder appeared, left or was renamed: its images
                     // are found by catching up on the root.
                     folders.push(r);
                 }
             }
+            folders.extend(ended.then_some(i));
             let mut inbox = lock.lock().unwrap();
             for (path, gone) in files {
                 if gone {
@@ -517,6 +531,24 @@ impl ChangeSource for DirectorySource {
         Ok(stats)
     }
     fn take_live(&mut self) -> Vec<Change> {
+        let ended = std::mem::take(&mut self.inbox.0.lock().unwrap().ended);
+        for root in ended {
+            self.again[root].ended();
+        }
+        for root in 0..self.roots.len() {
+            if !self.again[root].take_due() {
+                continue;
+            }
+            if !self.roots[root].path.is_dir() {
+                self.again[root].ended();
+                continue;
+            }
+            self.rewatch(root);
+            if self.watchers[root].is_some() {
+                // What happened meanwhile.
+                self.inbox.0.lock().unwrap().rescan.insert(root);
+            }
+        }
         let (lock, _) = &*self.inbox;
         let mut inbox = lock.lock().unwrap();
         let mut out: Vec<Change> = inbox
@@ -565,8 +597,14 @@ impl ChangeSource for DirectorySource {
         self.warnings.retain(|w| !w.starts_with(&start));
         self.watchers[root] = None;
         match self.watch(root) {
-            Ok(watcher) => self.watchers[root] = Some(watcher),
-            Err(e) => self.warnings.push(format!("{start}{e}")),
+            Ok(watcher) => {
+                self.watchers[root] = Some(watcher);
+                self.again[root].begun();
+            }
+            Err(e) => {
+                self.warnings.push(format!("{start}{e}"));
+                self.again[root].ended();
+            }
         }
     }
     fn warnings(&self) -> Vec<String> {
@@ -734,6 +772,47 @@ mod tests {
         assert_eq!(dirs(&check(&state, false)), vec![a]);
         state.restart_pass(&watched).unwrap();
         assert_eq!(dirs(&check(&state, true)).len(), 3);
+    }
+    /// Windows gathers changes in a list of its own while the program is busy
+    /// with the ones before. When that runs over, it is told: everything is
+    /// looked at again.
+    #[test]
+    fn changes_that_the_system_could_not_keep_are_told() {
+        const FILES: usize = 3000;
+        // (Wine does not tell.)
+        if model::under_wine() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut busy = true;
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<_>| {
+            if std::mem::take(&mut busy) {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            let _ = tx.send(event);
+        })
+        .unwrap();
+        watcher
+            .watch(dir.path(), RecursiveMode::NonRecursive)
+            .unwrap();
+        std::fs::write(dir.path().join("first.png"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        for n in 0..FILES {
+            std::fs::write(dir.path().join(format!("an image {n}.png")), "").unwrap();
+        }
+        let (mut told, mut again) = (HashSet::new(), false);
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(3)) {
+            match event {
+                Ok(event) if !event.need_rescan() => told.extend(event.paths),
+                _ => again = true,
+            }
+        }
+        let told = told.len();
+        assert!(
+            again || told > FILES,
+            "{told} of {FILES} told, no more said"
+        );
     }
     #[test]
     fn live_files_settle_before_they_are_handed_over() {

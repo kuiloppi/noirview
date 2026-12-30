@@ -1569,6 +1569,11 @@ pub fn long_path(path: &Path) -> std::borrow::Cow<'_, Path> {
     }
     path.into()
 }
+/// Wine leaves some of the notices of a watched folder untold.
+#[cfg(test)]
+pub fn under_wine() -> bool {
+    cfg!(windows) && std::env::var_os("WINEPREFIX").is_some()
+}
 /// The paths of what happened in `folders`, watched by their `long_path`, as the
 /// folders themselves are written.
 pub fn plain_event(
@@ -3519,6 +3524,13 @@ fn extension_in(path: &Path, list: &[&str]) -> bool {
 }
 pub fn supported(path: &Path) -> bool {
     extension_in(path, &IMAGE_EXTENSIONS)
+}
+/// `tempfile`'s staging files (".tmpXXXXXX"), as keyword saves and moves
+/// write them.
+pub fn is_temporary(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(".tmp"))
 }
 /// Whether the name says JPEG.
 pub fn named_jpeg(path: &Path) -> bool {

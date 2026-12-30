@@ -1,8 +1,8 @@
 [package]
 name = "noirview"
-version = "0.1.197"
+version = "0.1.198"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.91"
 description = "A quiet, GPU-rendered image viewer for Windows"
 license = "MIT"
 
@@ -13,8 +13,8 @@ crc32fast = "1"
 fs2 = "0.4"
 crossbeam-channel = "0.5"
 # 8.2.1 could freeze a thread on Windows when a folder changed just as its
-# watching ended.
-notify = "8.2.2"
+# watching ended; 8.2.2 did not tell of changes that Windows had to let go of.
+notify = "9.0.1"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 directories = "6"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "wgpu", "glow", "x11", "wayland", "persistence"] }

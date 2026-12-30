@@ -364,6 +364,20 @@ impl HybridSource {
                 .retain(|w| !w.starts_with(LIVE_LOST) && !w.starts_with(JOURNAL_LOST));
         }
     }
+    /// Work of the source below; its warnings are shown among those here.
+    fn of_the_directory<T>(&mut self, work: impl FnOnce(&mut DirectorySource) -> T) -> T {
+        let old = self.directory.warnings.clone();
+        let done = work(&mut self.directory);
+        let now = &self.directory.warnings;
+        self.warnings
+            .retain(|w| !old.contains(w) || now.contains(w));
+        for w in now {
+            if !self.warnings.contains(w) {
+                self.warnings.push(w.clone());
+            }
+        }
+        done
+    }
     /// Live changes from the journal (polled every `live_poll`), handed over
     /// once they have settled like the folder events. A folder that cannot
     /// be read this way goes back to the folder events.
@@ -498,7 +512,7 @@ impl ChangeSource for HybridSource {
         }
     }
     fn take_live(&mut self) -> Vec<Change> {
-        let mut out = self.directory.take_live();
+        let mut out = self.of_the_directory(|directory| directory.take_live());
         if !self.live.is_empty() {
             // Folders read live from the journal: their file events come
             // from it (rescans after lost events stay).
@@ -579,16 +593,7 @@ impl ChangeSource for HybridSource {
         let _ = state.remove_fact(&key);
     }
     fn rewatch(&mut self, root: usize) {
-        let old = self.directory.warnings.clone();
-        self.directory.rewatch(root);
-        let now = &self.directory.warnings;
-        self.warnings
-            .retain(|w| !old.contains(w) || now.contains(w));
-        for w in now {
-            if !self.warnings.contains(w) {
-                self.warnings.push(w.clone());
-            }
-        }
+        self.of_the_directory(|directory| directory.rewatch(root))
     }
     fn warnings(&self) -> Vec<String> {
         self.warnings.clone()

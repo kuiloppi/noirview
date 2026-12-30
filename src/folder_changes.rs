@@ -2,7 +2,10 @@
 use super::{relevant, Revisions, Update};
 use crate::model;
 use crossbeam_channel::{bounded, Receiver, Sender};
-use notify::{event::ModifyKind, EventKind};
+use notify::{
+    event::{ModifyKind, RenameMode},
+    EventKind,
+};
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -13,13 +16,67 @@ use std::{
     time::{Duration, Instant},
 };
 const MAX_PATHS: usize = 4096;
-/// `tempfile`'s staging files (".tmpXXXXXX"), as keyword saves write them.
-fn is_temporary(path: &std::path::Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(".tmp"))
-}
 const SETTLE: Duration = Duration::from_millis(120);
+/// Whether the watching of one of `folders` ended with `event`: the folder
+/// itself was removed (one made anew in its place is another), or its drive
+/// no longer answered.
+pub(crate) fn watch_ended(event: &notify::Result<notify::Event>, folders: &[PathBuf]) -> bool {
+    match event {
+        Err(_) => true,
+        Ok(event) => {
+            matches!(
+                event.kind,
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
+            ) && event.paths.iter().any(|path| folders.contains(path))
+        }
+    }
+}
+/// When a watching that ended is begun again: soon at first, more and more
+/// seldom where it does not last.
+pub(crate) struct WatchAgain {
+    due: Option<Instant>,
+    wait: Duration,
+    begun: Instant,
+}
+impl Default for WatchAgain {
+    fn default() -> Self {
+        Self {
+            due: None,
+            wait: Self::FIRST,
+            begun: Instant::now(),
+        }
+    }
+}
+impl WatchAgain {
+    const FIRST: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 1000 });
+    const LONGEST: Duration = Duration::from_secs(600);
+    pub fn ended(&mut self) {
+        if self.due.is_some() {
+            return;
+        }
+        if self.begun.elapsed() > Duration::from_secs(60) {
+            self.wait = Self::FIRST;
+        }
+        self.due = Some(Instant::now() + self.wait);
+        self.wait = (self.wait * 2).min(Self::LONGEST);
+    }
+    pub fn begun(&mut self) {
+        self.due = None;
+        self.begun = Instant::now();
+    }
+    pub fn delay(&self) -> Option<Duration> {
+        self.due
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+    /// Whether it is time; `ended` or `begun` follows.
+    pub fn take_due(&mut self) -> bool {
+        let due = self.delay().is_some_and(|d| d.is_zero());
+        if due {
+            self.due = None;
+        }
+        due
+    }
+}
 #[derive(Default)]
 pub(super) struct Changes {
     pub dirty: HashSet<PathBuf>,
@@ -59,6 +116,8 @@ pub(super) struct ChangeInbox {
     stopped: AtomicBool,
     /// See `stop_reading`.
     unread: AtomicBool,
+    /// See `watch_ended`.
+    ended: AtomicBool,
     revisions: Revisions,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -72,6 +131,7 @@ impl ChangeInbox {
             tx,
             stopped: AtomicBool::new(false),
             unread: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
             revisions,
             wake,
         }
@@ -84,6 +144,13 @@ impl ChangeInbox {
     pub fn stop_reading(&self) {
         self.unread.store(true, Ordering::Relaxed);
         let _ = self.tx.try_send(());
+    }
+    pub fn watch_ended(&self) {
+        self.ended.store(true, Ordering::Relaxed);
+        let _ = self.tx.try_send(());
+    }
+    pub fn take_watch_ended(&self) -> bool {
+        self.ended.swap(false, Ordering::Relaxed)
     }
     pub fn reading_stopped(&self) -> bool {
         self.unread.load(Ordering::Relaxed)
@@ -145,7 +212,7 @@ impl ChangeInbox {
                     {
                         let image = path.with_extension("");
                         model::supported(&image).then_some(image)
-                    } else if is_temporary(&path) {
+                    } else if model::is_temporary(&path) {
                         // A keyword save's staging file (renamed over the image).
                         None
                     } else {

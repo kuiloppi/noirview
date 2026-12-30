@@ -12,7 +12,7 @@ on:
         default: ""
       tests:
         description: The tests, at the same time
-        default: "random_use_keeps random_use_of_the_settings damage_to_its_own_files marks_changed_elsewhere several_windows"
+        default: "random_use_keeps random_use_of_the_settings damage_to_its_own_files marks_changed_elsewhere several_windows watched_folders_changed"
 permissions:
   contents: read
 jobs:
@@ -36,7 +36,7 @@ jobs:
           TESTS: ${{ inputs.tests }}
         run: |
           $runs = foreach ($test in -split $env:TESTS) {
-            $what = "test --locked --bin noirview $test -- --ignored --nocapture --test-threads 1"
+            $what = "test --locked --bin noirview $test -- --include-ignored --nocapture --test-threads 1"
             $p = Start-Process cargo -ArgumentList $what -NoNewWindow -PassThru -RedirectStandardOutput "$test.txt" -RedirectStandardError "$test.err.txt"
             $null = $p.Handle
             [pscustomobject]@{ Test = $test; Process = $p }

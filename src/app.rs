@@ -5394,12 +5394,7 @@ impl Viewer {
                         self.identity_pending = true;
                     }
                 }
-                Update::ImagesChangedAll => {
-                    self.images.invalidate();
-                    self.animation_player.changed(None);
-                    self.generation = None;
-                    self.magnifier.reset();
-                }
+                Update::ImagesChangedAll => self.any_image_changed(),
                 Update::ImagesChanged(paths) => {
                     let rewrites = self.tag_control.rewrites();
                     let (own, others): (Vec<_>, Vec<_>) =
@@ -5499,6 +5494,27 @@ impl Viewer {
         }
     }
     /// The files of `paths` are not as they were read.
+    /// It is not known which images changed. Those that did not stay on
+    /// screen; whether they did is asked on a thread.
+    fn any_image_changed(&mut self) {
+        let mut read = self.images.recheck();
+        if let Some(current) = &self.current {
+            if !read.iter().any(|(path, _)| path == current) {
+                read.insert((current.clone(), None));
+            }
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let changed: Vec<_> = (read.into_iter())
+                .map(|(path, was)| (crate::imaging::file_stamp(&path), was, path))
+                .filter(|(is, was, _)| was.is_none() || is != was)
+                .map(|(is, _, path)| (path, is))
+                .collect();
+            if !changed.is_empty() {
+                let _ = tx.send(Event::Rewritten(changed));
+            }
+        });
+    }
     fn images_changed(&mut self, paths: &[PathBuf]) {
         self.animation_player.changed(Some(paths));
         // Its prompt too: made again under the same name.
@@ -29155,6 +29171,37 @@ mod tests {
         finish_view(&mut v, &ctx);
         v.current = Some(v.files[0].clone());
         assert!(!draws(&mut v), "{gone:?} is no longer in the list");
+    }
+    /// Many images copied in at once can have every one looked at again.
+    #[test]
+    fn an_image_that_did_not_change_stays_on_screen_as_all_are_looked_at() {
+        let ctx = egui::Context::default();
+        let (_dir, images) = tagged_images(2);
+        let mut v = viewer(&ctx);
+        v.files = images.clone().into();
+        v.current = Some(images[0].clone());
+        for path in &images {
+            v.images.insert_full_texture(&ctx, path);
+        }
+        let on_screen = |v: &mut Viewer| {
+            v.any_image_changed();
+            std::thread::sleep(Duration::from_millis(100));
+            v.poll(&ctx);
+            (images.iter())
+                .map(|path| {
+                    v.images
+                        .textures
+                        .contains_key(&v.images.key(path.clone(), false))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(on_screen(&mut v), [true, true]);
+        std::fs::write(&images[1], "another image").unwrap();
+        assert_eq!(on_screen(&mut v), [true, false]);
+        // A mark that NoirView itself wrote does not change the picture.
+        v.mark_favorite(false);
+        finish_saving(&mut v, &ctx);
+        assert_eq!(on_screen(&mut v), [true, false]);
     }
     #[test]
     fn an_error_waits_for_the_open_question_and_hides_no_other_error() {

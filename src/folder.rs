@@ -13,6 +13,7 @@ use crossbeam_channel::{bounded, Receiver};
 #[path = "folder_changes.rs"]
 mod changes;
 use changes::ChangeInbox;
+pub(crate) use changes::{watch_ended, WatchAgain};
 use notify::{
     event::{MetadataKind, ModifyKind},
     EventKind, RecursiveMode, Watcher,
@@ -590,44 +591,56 @@ fn run_roots<F: Into<metadata::Found>>(
     };
     let library = roots.len() > 1;
     let mut there: Vec<_> = roots.iter().map(|(f, _)| f.is_dir()).collect();
-    let notifications = changes.clone();
     #[cfg(test)]
     let told_by_hand = TOLD_BY_HAND.get();
     let folders: Vec<PathBuf> = roots.iter().map(|(f, _)| f.clone()).collect();
-    let watcher = notify::recommended_watcher(move |event| {
-        #[cfg(test)]
-        if told_by_hand {
-            return;
+    // The watching of those there, and what of it could not be begun.
+    let watch = || {
+        let (notifications, watched) = (changes.clone(), folders.clone());
+        let mut watcher = notify::recommended_watcher(move |event| {
+            #[cfg(test)]
+            if told_by_hand {
+                return;
+            }
+            let event = model::plain_event(event, &watched);
+            if changes::watch_ended(&event, &watched) {
+                notifications.watch_ended();
+            }
+            notifications.record(event)
+        })?;
+        let mut failed = None;
+        for (folder, recursive) in roots.iter().filter(|(f, _)| f.is_dir()) {
+            let mode = if *recursive {
+                RecursiveMode::Recursive
+            } else {
+                RecursiveMode::NonRecursive
+            };
+            if let Err(e) = watcher.watch(&model::long_path(folder), mode) {
+                failed.get_or_insert(e);
+            }
         }
-        notifications.record(model::plain_event(event, &folders))
-    });
-    let _watcher = match watcher {
-        Ok(mut w) => {
-            let mut failed = None;
-            for (folder, recursive) in &roots {
-                if !folder.is_dir() {
-                    continue;
-                }
-                let mode = if *recursive {
-                    RecursiveMode::Recursive
-                } else {
-                    RecursiveMode::NonRecursive
-                };
-                if let Err(e) = w.watch(&model::long_path(folder), mode) {
-                    failed.get_or_insert(e);
-                }
-            }
+        Ok((watcher, failed))
+    };
+    let mut watch_again = WatchAgain::default();
+    let mut unwatched = String::new();
+    // Told of once.
+    let mut told = |e: notify::Error| {
+        let warning = format!("Live keyword updates unavailable: {e}");
+        if warning != unwatched {
+            unwatched = warning.clone();
+            send(Update::Warning(warning));
+        }
+    };
+    let mut _watcher = match watch() {
+        Ok((watcher, failed)) => {
             if let Some(e) = failed {
-                send(Update::Warning(format!(
-                    "Live keyword updates unavailable: {e}"
-                )));
+                told(e);
+                watch_again.ended();
             }
-            Some(w)
+            Some(watcher)
         }
         Err(e) => {
-            send(Update::Warning(format!(
-                "Live keyword updates unavailable: {e}"
-            )));
+            told(e);
             None
         }
     };
@@ -819,6 +832,27 @@ fn run_roots<F: Into<metadata::Found>>(
         return;
     }
     while current() {
+        if changes.take_watch_ended() {
+            watch_again.ended();
+        }
+        if watch_again.take_due() {
+            let away = (folders.iter().zip(&there)).any(|(f, there)| *there && !f.is_dir());
+            match if away { None } else { Some(watch()) } {
+                Some(Ok((watcher, None))) => {
+                    _watcher = Some(watcher);
+                    watch_again.begun();
+                    // What happened meanwhile.
+                    changes
+                        .record(Ok(notify::Event::new(EventKind::Other)
+                            .set_flag(notify::event::Flag::Rescan)));
+                }
+                Some(Ok((_, Some(e))) | Err(e)) => {
+                    told(e);
+                    watch_again.ended();
+                }
+                None => watch_again.ended(),
+            }
+        }
         // Images still being written when they were read: again now.
         let due = retries.take_due();
         if !due.is_empty() {
@@ -1100,7 +1134,8 @@ fn run_roots<F: Into<metadata::Found>>(
         }
         // A folder moved to the Recycle Bin keeps its watch and reports
         // nothing: its absence is checked while waiting.
-        let wait = retries.next().map_or(FOLDER_CHECK, |d| d.min(FOLDER_CHECK));
+        let wait = (retries.next().into_iter().chain(watch_again.delay()))
+            .fold(FOLDER_CHECK, Duration::min);
         match changes.signal.recv_timeout(wait) {
             Ok(_) => {}
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -1491,7 +1526,7 @@ pub fn apply_keywords(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn a_read_failing_on_a_file_being_written_is_tried_again_not_counted() {
@@ -3419,6 +3454,43 @@ mod tests {
         told(false);
         fs::rename(parent.path().join("elsewhere"), &dir).unwrap();
         told(true);
+    }
+    /// Another program can remove the folder and make it anew at once: what is
+    /// put in it later is still followed.
+    #[test]
+    fn an_open_folder_made_anew_is_followed() {
+        if model::under_wine() {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("photos");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.bmp"), []).unwrap();
+        let mut loader = FolderLoader::new(|| {});
+        loader.start(dir.clone(), false, None, false);
+        let until = |done: &dyn Fn(&Update) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(&next_update(&loader, Duration::from_secs(20))) {
+                assert!(Instant::now() < deadline, "not told");
+            }
+        };
+        let shows = |u: &Update, name: &str| matches!(u, Update::Files(f) if f.files.iter().eq([&dir.join(name)]));
+        until(&|u| matches!(u, Update::Complete(_)));
+        make_anew(&dir);
+        fs::write(dir.join("b.bmp"), []).unwrap();
+        until(&|u| shows(u, "b.bmp"));
+        std::thread::sleep(Duration::from_millis(600));
+        fs::rename(dir.join("b.bmp"), dir.join("c.bmp")).unwrap();
+        until(&|u| shows(u, "c.bmp"));
+    }
+    /// (Windows lets a new one be made once nobody has the old one open.)
+    pub(crate) fn make_anew(dir: &Path) {
+        fs::remove_dir_all(dir).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while fs::create_dir(dir).is_err() {
+            assert!(Instant::now() < end, "cannot be made anew");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     #[test]
     fn one_of_several_folders_going_away_and_coming_back_is_told() {

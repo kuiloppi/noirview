@@ -674,6 +674,19 @@ impl Images {
             }
         }
     }
+    /// Any of the files may have changed: what is being read is read anew.
+    /// Returns what stays on screen meanwhile with the state each was read in;
+    /// those in another state now are for `invalidate_paths`.
+    pub fn recheck(&mut self) -> HashSet<(PathBuf, Option<Stamp>)> {
+        self.queue.clear();
+        self.thumbs.clear();
+        self.failures.clear();
+        self.warning = None;
+        self.prefetch.clear();
+        (self.textures.iter())
+            .map(|(key, texture)| (key.path.clone(), texture.stamp))
+            .collect()
+    }
     /// Files that changed: what was read of them goes. Not when the change is
     /// NoirView's own (`rewrites`: a mark or keywords written in the file,
     /// what it was and became; each path with what it is now): the picture is
@@ -1062,7 +1075,7 @@ impl Images {
                 bytes: 64,
                 work: (now, now),
                 warning: None,
-                stamp: None,
+                stamp: file_stamp(path),
             },
         );
         id

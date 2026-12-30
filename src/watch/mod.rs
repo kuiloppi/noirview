@@ -4,6 +4,8 @@
 //! at a time holds the control lock, so two writers never share the caches.
 pub mod control;
 pub mod journal;
+#[cfg(test)]
+mod random;
 pub mod source;
 
 use crate::{
@@ -1487,6 +1489,82 @@ mod tests {
         // Its live changes too.
         jpeg(&root.join("b.jpg"), 2);
         wait_for(&handle.status, "live", |s| s.thumbnails == 2);
+        handle.stop();
+    }
+    /// Another program can remove a watched folder and make it anew at once.
+    #[test]
+    fn a_watched_folder_made_anew_is_watched() {
+        if crate::model::under_wine() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        std::fs::create_dir(&root).unwrap();
+        jpeg(&root.join("a.jpg"), 1);
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        let handle = start(tmp.path(), &folders_at(&root), &cache);
+        wait_for(&handle.status, "first pass", |s| {
+            s.state == "watching" && s.thumbnails == 1
+        });
+        crate::folder::tests::make_anew(&root);
+        jpeg(&root.join("b.jpg"), 2);
+        wait_for(&handle.status, "made anew", |s| s.thumbnails == 2);
+        std::thread::sleep(Duration::from_millis(600));
+        jpeg(&root.join("c.jpg"), 3);
+        let s = wait_for(&handle.status, "live", |s| s.thumbnails == 3);
+        assert_eq!(s.warnings, [""; 0]);
+        handle.stop();
+    }
+    /// A folder that comes with a name like an image's.
+    #[test]
+    fn the_images_of_a_folder_named_like_an_image_are_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        let away = tmp.path().join("away");
+        for folder in [&root, &away] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        jpeg(&root.join("a.jpg"), 1);
+        jpeg(&away.join("b.jpg"), 2);
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        let handle = start(tmp.path(), &folders_at(&root), &cache);
+        wait_for(&handle.status, "first pass", |s| {
+            s.state == "watching" && s.thumbnails == 1
+        });
+        std::fs::rename(&away, root.join("album.jpg")).unwrap();
+        let s = wait_for(&handle.status, "folder", |s| s.thumbnails == 2);
+        assert_eq!(s.failed, 0);
+        // Its own images are watched from now on.
+        jpeg(&root.join("album.jpg/c.jpg"), 3);
+        wait_for(&handle.status, "in the folder", |s| s.thumbnails == 3);
+        handle.stop();
+    }
+    /// NoirView's own save goes by a staging file: only the image itself is
+    /// looked at, not all of its folder.
+    #[test]
+    fn a_keyword_save_does_not_have_the_folder_listed_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..4 {
+            jpeg(&root.join(format!("{i}.jpg")), i * 40);
+        }
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        let handle = start(tmp.path(), &folders_at(&root), &cache);
+        wait_for(&handle.status, "first pass", |s| {
+            s.state == "watching" && s.keywords == 4
+        });
+        // (Images just made may be told of once more.)
+        std::thread::sleep(Duration::from_millis(400));
+        let before = wait_for(&handle.status, "quiet", |s| s.state == "watching");
+        let words = std::collections::BTreeSet::from(["sky".to_string()]);
+        crate::metadata::write(&root.join("1.jpg"), &words).unwrap();
+        wait_for(&handle.status, "the save", |s| s.keywords == 5);
+        std::thread::sleep(Duration::from_millis(400));
+        let s = wait_for(&handle.status, "quiet again", |s| s.state == "watching");
+        assert_eq!(s.current_from_listing, before.current_from_listing, "{s:?}");
+        assert_eq!(s.keywords, 5);
+        assert!(s.checked <= before.checked + 2, "{s:?}");
         handle.stop();
     }
     #[test]
