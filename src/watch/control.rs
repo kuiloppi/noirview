@@ -116,6 +116,29 @@ pub fn write_status(dir: &Path, status: &Status) {
         let _ = write_atomic(&dir.join("status.json"), &bytes);
     }
 }
+/// The status as last written: a disk at rest is woken for something new
+/// only, and now and then for a sign of life.
+#[derive(Default)]
+struct Written(Option<(Status, Instant)>);
+impl Written {
+    const ALIVE: Duration = Duration::from_secs(30);
+    fn write(&mut self, dir: &Path, mut status: Status) {
+        status.updated = 0;
+        let same = |(last, at): &(Status, Instant)| *last == status && at.elapsed() < Self::ALIVE;
+        if self.0.as_ref().is_some_and(same) {
+            return;
+        }
+        let updated = now_secs();
+        write_status(
+            dir,
+            &Status {
+                updated,
+                ..status.clone()
+            },
+        );
+        self.0 = Some((status, Instant::now()));
+    }
+}
 /// The background process's last status, if it is recent.
 pub fn read_status(dir: &Path) -> Option<Status> {
     let status: Status = serde_json::from_slice(&fs::read(dir.join("status.json")).ok()?).ok()?;
@@ -386,6 +409,7 @@ pub fn headless(args: &[String]) -> i32 {
     }
     let mut last_check = 0;
     let mut last_batch = None;
+    let mut written = Written::default();
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let status = handle.status();
@@ -410,7 +434,7 @@ pub fn headless(args: &[String]) -> i32 {
                 log(&dir, &format!("batch: {}", b.describe()));
             }
         }
-        write_status(&dir, &status);
+        written.write(&dir, status);
         if handle.finished() || stop_requested(&dir) {
             break;
         }
@@ -473,6 +497,32 @@ mod tests {
         assert!(!stop_requested(dir));
     }
 
+    #[test]
+    fn the_status_is_written_only_when_there_is_something_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let mut written = Written::default();
+        let mut status = Status {
+            owner: "background".into(),
+            ..Default::default()
+        };
+        written.write(dir.path(), status.clone());
+        let read = read_status(dir.path()).unwrap();
+        assert!(read.owner == "background" && now_secs() - read.updated < 30);
+        fs::remove_file(&path).unwrap();
+        // The time alone is nothing new.
+        status.updated = now_secs() + 5;
+        written.write(dir.path(), status.clone());
+        assert!(!path.exists());
+        status.keywords = 1;
+        written.write(dir.path(), status.clone());
+        assert_eq!(read_status(dir.path()).unwrap().keywords, 1);
+        // A sign of life.
+        fs::remove_file(&path).unwrap();
+        written.0.as_mut().unwrap().1 -= Written::ALIVE;
+        written.write(dir.path(), status);
+        assert!(path.exists());
+    }
     #[test]
     fn sign_in_command_names_the_executable() {
         let exe = Path::new(r"C:\Apps\NoirView 0.1.38\noirview.exe");

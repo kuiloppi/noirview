@@ -12,3 +12,6 @@
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Left by measurements of what the tests go through.
+*.profraw

@@ -580,6 +580,23 @@ impl Drop for FrameTime {
 }
 /// A note placed where it was put (kept in Settings, not in the window's
 /// memory, which a small first frame could move), kept on the screen.
+/// A floating button where it was left, or at the edge of a window too small
+/// for that: in a larger one (the whole display) it is there again.
+fn button_area(ctx: &egui::Context, id: Id, at: Pos2, locked: bool) -> egui::Area {
+    let size = (ctx.memory(|m| m.area_rect(id))).map_or(Vec2::ZERO, |r| r.size());
+    let screen = ctx.screen_rect();
+    let last = (screen.max - size).max(screen.min);
+    egui::Area::new(id)
+        .current_pos(at.clamp(screen.min, last))
+        .movable(!locked)
+        .constrain(true)
+        .order(egui::Order::Foreground)
+}
+/// Where the user has dragged it in this frame.
+fn dragged_to(button: &egui::Response) -> Option<[f32; 2]> {
+    let moved = button.dragged() && button.drag_delta() != Vec2::ZERO;
+    moved.then(|| button.rect.min.into())
+}
 fn note_area(ctx: &egui::Context, id: Id, at: Pos2, dragging: bool) -> egui::Area {
     let area = egui::Area::new(id)
         .movable(true)
@@ -2311,6 +2328,13 @@ fn corner_place(inner: Rect, size: Vec2, corner: &str, offset: [f32; 2]) -> Pos2
         x.clamp(inner.left(), (inner.right() - size.x).max(inner.left())),
         y.clamp(inner.top(), (inner.bottom() - size.y).max(inner.top())),
     )
+}
+/// Where a picture of `size` is drawn in its tile: a margin of 6 points
+/// around it, a quarter of the tile at most.
+fn picture_in_tile(tile: Rect, size: Vec2) -> Rect {
+    let room = tile.size() - (tile.size() / 2.).min(Vec2::splat(12.));
+    let factor = (room.x / size.x).min(room.y / size.y);
+    Rect::from_center_size(tile.center(), size * factor)
 }
 /// The size of the "✔ MOVE" mark.
 fn move_mark_size(painter: &egui::Painter) -> Vec2 {
@@ -5264,94 +5288,85 @@ impl Viewer {
         let usable = !self.busy && ready;
         let mut go = false;
         let mut pause = false;
-        let area = egui::Area::new(Id::new(("floating_back", self.back_area_revision)))
-            .default_pos(start)
-            .movable(!s.back_pos_locked)
-            .constrain(true)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let ring = s.back_ring_width.max(1.);
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::splat(size + ring * 2. + 4.), Sense::hover());
-                let center = rect.center();
-                let radius = size / 2.;
-                let opacity = s.back_opacity * if usable { 1. } else { 0.4 };
-                let color = |c: [u8; 4], a: f32| {
-                    Color32::from_rgba_unmultiplied(
-                        c[0],
-                        c[1],
-                        c[2],
-                        (c[3] as f32 * opacity * a) as u8,
-                    )
-                };
-                let painter = ui.painter();
-                painter.circle_filled(center, radius, color(s.back_color, 1.));
-                // The ring: faint all round, full for the time left (from the
-                // top, clockwise).
-                painter.circle_stroke(
-                    center,
-                    radius,
-                    Stroke::new(ring, color(s.back_ring_color, 0.25)),
-                );
-                paint_arc(
-                    painter,
-                    center,
-                    radius,
-                    fraction,
-                    Stroke::new(ring, color(s.back_ring_color, 1.)),
-                );
-                let font = s.back_text_size.clamp(8., 48.);
-                let white = Color32::from_white_alpha((255. * opacity) as u8);
-                // A left-pointing triangle over the word.
-                let h = font * 0.55;
-                let tip = center + Vec2::new(-h * 0.6, -font * 0.75);
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        tip,
-                        tip + Vec2::new(h * 1.2, -h * 0.6),
-                        tip + Vec2::new(h * 1.2, h * 0.6),
-                    ],
-                    white,
-                    Stroke::NONE,
-                ));
+        let id = Id::new(("floating_back", self.back_area_revision));
+        let area = button_area(ctx, id, start, s.back_pos_locked).show(ctx, |ui| {
+            let ring = s.back_ring_width.max(1.);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::splat(size + ring * 2. + 4.), Sense::hover());
+            let center = rect.center();
+            let radius = size / 2.;
+            let opacity = s.back_opacity * if usable { 1. } else { 0.4 };
+            let color = |c: [u8; 4], a: f32| {
+                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (c[3] as f32 * opacity * a) as u8)
+            };
+            let painter = ui.painter();
+            painter.circle_filled(center, radius, color(s.back_color, 1.));
+            // The ring: faint all round, full for the time left (from the
+            // top, clockwise).
+            painter.circle_stroke(
+                center,
+                radius,
+                Stroke::new(ring, color(s.back_ring_color, 0.25)),
+            );
+            paint_arc(
+                painter,
+                center,
+                radius,
+                fraction,
+                Stroke::new(ring, color(s.back_ring_color, 1.)),
+            );
+            let font = s.back_text_size.clamp(8., 48.);
+            let white = Color32::from_white_alpha((255. * opacity) as u8);
+            // A left-pointing triangle over the word.
+            let h = font * 0.55;
+            let tip = center + Vec2::new(-h * 0.6, -font * 0.75);
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    tip,
+                    tip + Vec2::new(h * 1.2, -h * 0.6),
+                    tip + Vec2::new(h * 1.2, h * 0.6),
+                ],
+                white,
+                Stroke::NONE,
+            ));
+            painter.text(
+                center + Vec2::new(0., font * 0.25),
+                egui::Align2::CENTER_CENTER,
+                "BACK",
+                egui::FontId::proportional(font),
+                white,
+            );
+            if paused {
                 painter.text(
-                    center + Vec2::new(0., font * 0.25),
+                    center + Vec2::new(0., font * 1.2),
                     egui::Align2::CENTER_CENTER,
-                    "BACK",
-                    egui::FontId::proportional(font),
+                    "paused",
+                    egui::FontId::proportional((font * 0.6).max(8.)),
                     white,
                 );
-                if paused {
-                    painter.text(
-                        center + Vec2::new(0., font * 1.2),
-                        egui::Align2::CENTER_CENTER,
-                        "paused",
-                        egui::FontId::proportional((font * 0.6).max(8.)),
-                        white,
-                    );
-                }
-                let response = ui
-                    .interact(
-                        Rect::from_center_size(center, Vec2::splat(size * 0.7)),
-                        Id::new("back_circle_button"),
-                        Sense::click(),
-                    )
-                    .on_hover_text(format!(
-                        "Back to {label}\nRight click: {} the countdown",
-                        if paused { "go on with" } else { "pause" }
-                    ));
-                let response = if usable {
-                    self.hover.watch_in(HoverArea::General, response, false)
-                } else {
-                    response
-                };
-                if usable && response.clicked() {
-                    go = true;
-                }
-                if response.secondary_clicked() {
-                    pause = true;
-                }
-            });
+            }
+            let response = ui
+                .interact(
+                    Rect::from_center_size(center, Vec2::splat(size * 0.7)),
+                    Id::new("back_circle_button"),
+                    Sense::click(),
+                )
+                .on_hover_text(format!(
+                    "Back to {label}\nRight click: {} the countdown",
+                    if paused { "go on with" } else { "pause" }
+                ));
+            let response = if usable {
+                self.hover.watch_in(HoverArea::General, response, false)
+            } else {
+                response
+            };
+            if usable && response.clicked() {
+                go = true;
+            }
+            if response.secondary_clicked() {
+                pause = true;
+            }
+        });
         if pause {
             if let Some(point) = self.back.as_mut() {
                 if point.paused {
@@ -5367,9 +5382,8 @@ impl Viewer {
         if go {
             self.go_back();
         }
-        let p = area.response.rect.min;
-        if self.lib.settings.back_pos != Some([p.x, p.y]) {
-            self.lib.settings.back_pos = Some([p.x, p.y]);
+        if let Some(at) = dragged_to(&area.response) {
+            self.lib.settings.back_pos = Some(at);
             self.changed();
         }
         if !paused {
@@ -6242,7 +6256,13 @@ impl Viewer {
                         .and_then(|d| crate::watch::control::read_status(&d))
                         .filter(|s| s.owner == "background");
                 }
-                Event::RestoreChoice(p) => self.dialog = Some(Dialog::Restore(p)),
+                Event::RestoreChoice(p) => {
+                    // Asked for in the first of these, and an earlier choice.
+                    let answered =
+                        |d: &Dialog| matches!(d, Dialog::Unreadable(_) | Dialog::Restore(_));
+                    self.dialog = self.dialog.take().filter(|d| !answered(d));
+                    self.tell(Dialog::Restore(p));
+                }
                 Event::KeywordsRead {
                     request,
                     path,
@@ -6754,8 +6774,11 @@ impl Viewer {
     /// images were. The paths without Windows' `\\?\` (the destination made
     /// canonical): the ones the folders' listings have.
     fn marks_follow(&mut self, moved: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
-        moved
-            .iter()
+        // Those the open folder has read at their new places already: another
+        // program may have changed the mark before the move, so they tell it
+        // again.
+        let mut again = Vec::new();
+        let left = (moved.iter())
             .map(|(a, b)| {
                 let a = crate::model::plain_path(a);
                 let b = crate::model::plain_path(b);
@@ -6778,6 +6801,9 @@ impl Viewer {
                         }
                         self.lib.photos.insert(b.clone(), meta);
                         self.lib.ratings.set(&b, known);
+                        if self.files.contains(&b) {
+                            again.push(b);
+                        }
                     }
                     // A mark there is that of an image there before (kept,
                     // though the image had gone), or this one's own if the
@@ -6795,7 +6821,9 @@ impl Viewer {
                 self.lib.ratings.set(&a, None);
                 a
             })
-            .collect()
+            .collect();
+        self.folders.look_again(again);
+        left
     }
     fn edit_keywords(&mut self, path: PathBuf) {
         if self.view_pending || self.keywords_pending(std::iter::once(path.as_path())) {
@@ -8649,6 +8677,11 @@ impl Viewer {
             self.close_when_saved = true;
             return;
         }
+        // A question open as the window was closed comes again after this one.
+        let open = (self.dialog.take()).filter(|d| !matches!(d, Dialog::CloseFailed { .. }));
+        if let Some(open) = open {
+            self.dialogs_waiting.push_front(open);
+        }
         self.dialog = Some(Dialog::CloseFailed { message, backup });
     }
     /// Fullscreen with Settings → Display → Fullscreen shows only the image.
@@ -9577,7 +9610,7 @@ impl Viewer {
         let response = ui.interact(bar, Id::new("grid_position_bar"), Sense::click_and_drag());
         let length = if vertical { bar.height() } else { bar.width() };
         let start = if vertical { bar.top() } else { bar.left() };
-        let handle = (length / pages as f32).clamp(24., length / 2.);
+        let handle = (length / pages as f32).max(24.).min(length / 2.);
         let travel = (length - handle).max(1.);
         let target = response
             .interact_pointer_pos()
@@ -9976,15 +10009,9 @@ impl Viewer {
                 self.images.texture(&key)
             };
             if let Some((texture, dim)) = texture {
-                let factor = ((image_rect.width() - 12.) / dim[0] as f32)
-                    .min((image_rect.height() - 12.) / dim[1] as f32);
-                let dest = Rect::from_center_size(
-                    image_rect.center(),
-                    Vec2::new(dim[0] as f32, dim[1] as f32) * factor,
-                );
                 painter.image(
                     texture.id(),
-                    dest,
+                    picture_in_tile(image_rect, Vec2::new(dim[0] as f32, dim[1] as f32)),
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                     Color32::WHITE,
                 );
@@ -11659,13 +11686,13 @@ impl Viewer {
                 Color32::WHITE,
             );
         } else {
-            painter.text(
-                image_area.center(),
-                egui::Align2::CENTER_CENTER,
-                "Loading…",
-                egui::FontId::proportional(14.),
-                MUTED,
-            );
+            let key = |thumb| self.images.key(path.clone(), thumb);
+            let failure = [key(false), key(true)];
+            let failure = failure.iter().find_map(|k| self.images.failure(k));
+            let (text, color) = failure.map_or(("Loading…", MUTED), |error| (error, RED));
+            let font = egui::FontId::proportional(14.);
+            let galley = painter.layout(text.into(), font, color, image_area.width());
+            painter.galley(image_area.center() - galley.size() / 2., galley, color);
         }
         painter.text(
             Pos2::new(inner.center().x, inner.bottom() - 8.),
@@ -14690,220 +14717,214 @@ impl Viewer {
                 )
             });
         let mut lock_clicked = false;
-        let area = egui::Area::new(Id::new(("floating_move", self.move_area_revision)))
-            .default_pos(start)
-            .movable(!s.move_pos_locked)
-            .constrain(true)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let margin = close_margin(
-                    s.move_close_size
-                        .max(s.move_restore_size)
-                        .max(s.move_lock_size),
-                );
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::splat(size + margin * 2.), Sense::hover());
-                let center = rect.center();
-                let radius = size / 2.;
-                let usable = !self.busy && !self.view_pending;
-                let opacity = s.move_opacity * if usable { 1. } else { 0.4 };
-                let color = |c: [u8; 4]| {
-                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (c[3] as f32 * opacity) as u8)
-                };
-                let marked = self.marked.contains(&current);
-                // Marking: a ring in the marking colour, full when marked
-                // (and a grey button, if chosen).
-                let fill = if self.marking && marked && s.move_marked_grey {
-                    s.move_marked_color
-                } else {
-                    s.move_color
-                };
-                ui.painter().circle_filled(center, radius, color(fill));
-                // The image's place above the button.
-                if s.move_counter {
-                    if let Some(at) = self.visible.position_of_path(&current) {
-                        paint_place_above(
-                            ui.ctx(),
-                            "floating_move_counter",
-                            center - Vec2::new(0., radius),
-                            format!("{} / {}", at + 1, self.visible.len()),
-                            s.move_counter_size,
-                            s.move_counter_gap,
-                            (255. * s.move_counter_opacity) as u8,
-                        );
-                    }
-                }
-                let ring = if self.marking {
-                    Stroke::new(
-                        if marked { 4.0_f32 } else { 2. },
-                        MOVE_BLUE.gamma_multiply(opacity),
-                    )
-                } else {
-                    Stroke::new(s.move_border_width, color(s.move_border_color))
-                };
-                // The marking ring is the border while marking (none without).
-                if s.move_border {
-                    ui.painter().circle_stroke(center, radius, ring);
-                }
-                let border = s.move_border.then(|| {
-                    let c = s.move_border_color;
-                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
-                });
-                let response = ui.interact(
-                    Rect::from_center_size(center, Vec2::splat(size * 0.7)),
-                    Id::new("move_circle_button"),
-                    Sense::click(),
-                );
-                let act = self.lock_zone(ui, 1, center, radius, usable);
-                let locked = self.float_lock.busy(1);
-                let response = response.on_hover_text(match (self.marking, marked) {
-                    (false, _) => "Move this image…",
-                    (true, false) => "Mark this image to move",
-                    (true, true) => "Take the mark off",
-                });
-                let response = if usable && !locked {
-                    self.hover.watch_in(HoverArea::Move, response, false)
-                } else {
-                    response
-                };
-                let font = (size * 0.16).clamp(10., 28.);
-                let lines = if self.marking {
-                    vec![
-                        (
-                            if marked { "MARKED" } else { "MARK" }.to_owned(),
-                            -font * 0.55,
-                        ),
-                        (self.marked.len().to_string(), font * 0.65),
-                    ]
-                } else {
-                    vec![("MOVE".to_owned(), 0.)]
-                };
-                for (text, dy) in lines {
-                    ui.painter().text(
-                        center + Vec2::new(0., dy),
-                        egui::Align2::CENTER_CENTER,
-                        text,
-                        egui::FontId::proportional(font),
-                        Color32::from_white_alpha((255. * opacity) as u8),
+        let id = Id::new(("floating_move", self.move_area_revision));
+        let area = button_area(ctx, id, start, s.move_pos_locked).show(ctx, |ui| {
+            let margin = close_margin(
+                s.move_close_size
+                    .max(s.move_restore_size)
+                    .max(s.move_lock_size),
+            );
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(size + margin * 2.), Sense::hover());
+            let center = rect.center();
+            let radius = size / 2.;
+            let usable = !self.busy && !self.view_pending;
+            let opacity = s.move_opacity * if usable { 1. } else { 0.4 };
+            let color = |c: [u8; 4]| {
+                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (c[3] as f32 * opacity) as u8)
+            };
+            let marked = self.marked.contains(&current);
+            // Marking: a ring in the marking colour, full when marked
+            // (and a grey button, if chosen).
+            let fill = if self.marking && marked && s.move_marked_grey {
+                s.move_marked_color
+            } else {
+                s.move_color
+            };
+            ui.painter().circle_filled(center, radius, color(fill));
+            // The image's place above the button.
+            if s.move_counter {
+                if let Some(at) = self.visible.position_of_path(&current) {
+                    paint_place_above(
+                        ui.ctx(),
+                        "floating_move_counter",
+                        center - Vec2::new(0., radius),
+                        format!("{} / {}", at + 1, self.visible.len()),
+                        s.move_counter_size,
+                        s.move_counter_gap,
+                        (255. * s.move_counter_opacity) as u8,
                     );
                 }
-                if (act || (response.clicked() && !locked)) && usable {
-                    if self.marking {
-                        self.toggle_mark(&current);
-                    } else {
-                        self.open_one_move(current.clone());
-                    }
-                }
-                let small = s.move_close_size;
-                let close = small_center(center, radius, small, small, s.move_close_angle, 0.);
-                let lock_at = small_center(
-                    center,
-                    radius,
-                    small,
-                    s.move_lock_size,
-                    s.move_close_angle,
-                    -1.,
+            }
+            let ring = if self.marking {
+                Stroke::new(
+                    if marked { 4.0_f32 } else { 2. },
+                    MOVE_BLUE.gamma_multiply(opacity),
+                )
+            } else {
+                Stroke::new(s.move_border_width, color(s.move_border_color))
+            };
+            // The marking ring is the border while marking (none without).
+            if s.move_border {
+                ui.painter().circle_stroke(center, radius, ring);
+            }
+            let border = s.move_border.then(|| {
+                let c = s.move_border_color;
+                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+            });
+            let response = ui.interact(
+                Rect::from_center_size(center, Vec2::splat(size * 0.7)),
+                Id::new("move_circle_button"),
+                Sense::click(),
+            );
+            let act = self.lock_zone(ui, 1, center, radius, usable);
+            let locked = self.float_lock.busy(1);
+            let response = response.on_hover_text(match (self.marking, marked) {
+                (false, _) => "Move this image…",
+                (true, false) => "Mark this image to move",
+                (true, true) => "Take the mark off",
+            });
+            let response = if usable && !locked {
+                self.hover.watch_in(HoverArea::Move, response, false)
+            } else {
+                response
+            };
+            let font = (size * 0.16).clamp(10., 28.);
+            let lines = if self.marking {
+                vec![
+                    (
+                        if marked { "MARKED" } else { "MARK" }.to_owned(),
+                        -font * 0.55,
+                    ),
+                    (self.marked.len().to_string(), font * 0.65),
+                ]
+            } else {
+                vec![("MOVE".to_owned(), 0.)]
+            };
+            for (text, dy) in lines {
+                ui.painter().text(
+                    center + Vec2::new(0., dy),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::proportional(font),
+                    Color32::from_white_alpha((255. * opacity) as u8),
                 );
-                let restore_shown = self.marking && !self.previous_marks.is_empty();
-                let restore_at = small_center(
-                    center,
-                    radius,
-                    small,
-                    s.move_restore_size,
-                    s.move_close_angle,
-                    1.,
-                );
-                // The small buttons show always, or near the button or
-                // themselves (option, by distance from their rounds), fading.
-                let px = s.move_small_reveal_px;
-                let mut smalls = vec![(close, small), (lock_at, s.move_lock_size)];
-                if restore_shown {
-                    smalls.push((restore_at, s.move_restore_size));
+            }
+            if (act || (response.clicked() && !locked)) && usable {
+                if self.marking {
+                    self.toggle_mark(&current);
+                } else {
+                    self.open_one_move(current.clone());
                 }
-                let over_button = near_float_button(ctx, center, radius, &smalls, px);
-                let reveal = |name: &str, at: Pos2, size: f32| {
-                    rim_reveal(
-                        ctx,
-                        Id::new(("move_rim", name)),
-                        &s.move_small_show,
-                        (s.move_small_fade_in, s.move_small_fade_out),
-                        over_button,
-                        over_small(ctx, at, size, px),
-                    )
-                };
-                let close_k = reveal("close", close, small);
-                let close_opacity = s.move_close_opacity * close_k;
+            }
+            let small = s.move_close_size;
+            let close = small_center(center, radius, small, small, s.move_close_angle, 0.);
+            let lock_at = small_center(
+                center,
+                radius,
+                small,
+                s.move_lock_size,
+                s.move_close_angle,
+                -1.,
+            );
+            let restore_shown = self.marking && !self.previous_marks.is_empty();
+            let restore_at = small_center(
+                center,
+                radius,
+                small,
+                s.move_restore_size,
+                s.move_close_angle,
+                1.,
+            );
+            // The small buttons show always, or near the button or
+            // themselves (option, by distance from their rounds), fading.
+            let px = s.move_small_reveal_px;
+            let mut smalls = vec![(close, small), (lock_at, s.move_lock_size)];
+            if restore_shown {
+                smalls.push((restore_at, s.move_restore_size));
+            }
+            let over_button = near_float_button(ctx, center, radius, &smalls, px);
+            let reveal = |name: &str, at: Pos2, size: f32| {
+                rim_reveal(
+                    ctx,
+                    Id::new(("move_rim", name)),
+                    &s.move_small_show,
+                    (s.move_small_fade_in, s.move_small_fade_out),
+                    over_button,
+                    over_small(ctx, at, size, px),
+                )
+            };
+            let close_k = reveal("close", close, small);
+            let close_opacity = s.move_close_opacity * close_k;
+            let r = float_small_button(
+                ui,
+                close,
+                small,
+                Id::new("move_close"),
+                close_opacity,
+                border,
+            )
+            .on_hover_text("Hide the floating Move button");
+            let r = self.hover.watch_in(HoverArea::Move, r, false);
+            ui.painter().text(
+                close,
+                egui::Align2::CENTER_CENTER,
+                "×",
+                egui::FontId::proportional(small * 0.7),
+                Color32::from_white_alpha((255. * close_opacity) as u8),
+            );
+            let at = lock_at;
+            lock_clicked = float_lock_button(
+                ui,
+                at,
+                s.move_lock_size,
+                Id::new("move_lock"),
+                s.move_lock_opacity * reveal("lock", at, s.move_lock_size),
+                border,
+                s.move_pos_locked,
+                s.move_lock_icon,
+            );
+            if r.clicked() {
+                // Closing the button ends marking and clears its marks
+                // (the restore button brings them back).
+                self.move_float = false;
+                self.stop_marking();
+            }
+            // While marking: the marks cleared last can come back.
+            if restore_shown {
+                // Beside the × on its right, as the trash button's restore.
+                let at = restore_at;
+                let restore_opacity =
+                    s.move_restore_opacity * reveal("restore", at, s.move_restore_size);
                 let r = float_small_button(
                     ui,
-                    close,
-                    small,
-                    Id::new("move_close"),
-                    close_opacity,
+                    at,
+                    s.move_restore_size,
+                    Id::new("move_restore"),
+                    restore_opacity,
                     border,
                 )
-                .on_hover_text("Hide the floating Move button");
+                .on_hover_text(format!(
+                    "Restore the {} marks cleared last",
+                    self.previous_marks.len()
+                ));
                 let r = self.hover.watch_in(HoverArea::Move, r, false);
-                ui.painter().text(
-                    close,
-                    egui::Align2::CENTER_CENTER,
-                    "×",
-                    egui::FontId::proportional(small * 0.7),
-                    Color32::from_white_alpha((255. * close_opacity) as u8),
-                );
-                let at = lock_at;
-                lock_clicked = float_lock_button(
-                    ui,
+                crate::icons::paint(
+                    ui.painter(),
                     at,
-                    s.move_lock_size,
-                    Id::new("move_lock"),
-                    s.move_lock_opacity * reveal("lock", at, s.move_lock_size),
-                    border,
-                    s.move_pos_locked,
-                    s.move_lock_icon,
+                    Icon::Restore,
+                    Color32::from_white_alpha((255. * restore_opacity) as u8),
                 );
                 if r.clicked() {
-                    // Closing the button ends marking and clears its marks
-                    // (the restore button brings them back).
-                    self.move_float = false;
-                    self.stop_marking();
+                    self.dialog = Some(Dialog::RestoreMarks);
                 }
-                // While marking: the marks cleared last can come back.
-                if restore_shown {
-                    // Beside the × on its right, as the trash button's restore.
-                    let at = restore_at;
-                    let restore_opacity =
-                        s.move_restore_opacity * reveal("restore", at, s.move_restore_size);
-                    let r = float_small_button(
-                        ui,
-                        at,
-                        s.move_restore_size,
-                        Id::new("move_restore"),
-                        restore_opacity,
-                        border,
-                    )
-                    .on_hover_text(format!(
-                        "Restore the {} marks cleared last",
-                        self.previous_marks.len()
-                    ));
-                    let r = self.hover.watch_in(HoverArea::Move, r, false);
-                    crate::icons::paint(
-                        ui.painter(),
-                        at,
-                        Icon::Restore,
-                        Color32::from_white_alpha((255. * restore_opacity) as u8),
-                    );
-                    if r.clicked() {
-                        self.dialog = Some(Dialog::RestoreMarks);
-                    }
-                }
-            });
+            }
+        });
         if lock_clicked {
             self.lib.settings.move_pos_locked = !self.lib.settings.move_pos_locked;
             self.changed();
         }
-        let p = area.response.rect.min;
-        if self.lib.settings.move_pos != Some([p.x, p.y]) {
-            self.lib.settings.move_pos = Some([p.x, p.y]);
+        if let Some(at) = dragged_to(&area.response) {
+            self.lib.settings.move_pos = Some(at);
             self.changed();
         }
     }
@@ -14996,266 +15017,259 @@ impl Viewer {
                 )
             });
         let mut lock_clicked = false;
-        let area = egui::Area::new(Id::new(("floating_trash", self.delete_area_revision)))
-            .default_pos(start)
-            .movable(!s.delete_pos_locked)
-            .constrain(true)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                let margin =
-                    close_margin(s.close_size.max(s.delete_undo_size).max(s.delete_lock_size));
-                let (rect, _) =
-                    ui.allocate_exact_size(Vec2::splat(size + margin * 2.), Sense::hover());
-                let center = rect.center();
-                let radius = size / 2.;
-                let targets = self.floating_delete_targets();
-                let in_grid = self.grid && self.grid_viewer.is_none();
-                let usable = !targets.is_empty() && !self.busy && !self.view_pending;
-                // Greyed out while there is nothing to delete.
-                let opacity = s.delete_opacity * if usable { 1. } else { 0.4 };
-                let color = |c: [u8; 4]| {
-                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (c[3] as f32 * opacity) as u8)
-                };
-                // Marking (single image view): the button marks the image
-                // shown; hovering does not act (it would mark at once).
-                let single = !self.grid && self.grid_viewer.is_none();
-                let marking = self.delete_marking && single;
-                let marked = marking
-                    && targets
-                        .first()
-                        .is_some_and(|p| self.delete_selection.contains(p));
-                let fill = if marked && s.delete_marked_recolor {
-                    s.delete_marked_color
-                } else {
-                    s.delete_color
-                };
-                ui.painter().circle_filled(center, radius, color(fill));
-                // The image's place above the button (single image view).
-                if s.delete_counter && single {
-                    if let Some(at) = targets
-                        .first()
-                        .and_then(|p| self.visible.position_of_path(p))
-                    {
-                        paint_place_above(
-                            ui.ctx(),
-                            "floating_trash_counter",
-                            center - Vec2::new(0., radius),
-                            format!("{} / {}", at + 1, self.visible.len()),
-                            s.delete_counter_size,
-                            s.delete_counter_gap,
-                            (255. * s.delete_counter_opacity) as u8,
-                        );
-                    }
-                }
-                if s.delete_border {
-                    ui.painter().circle_stroke(
-                        center,
-                        radius,
-                        Stroke::new(s.delete_border_width, color(s.delete_border_color)),
+        let id = Id::new(("floating_trash", self.delete_area_revision));
+        let area = button_area(ctx, id, start, s.delete_pos_locked).show(ctx, |ui| {
+            let margin = close_margin(s.close_size.max(s.delete_undo_size).max(s.delete_lock_size));
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(size + margin * 2.), Sense::hover());
+            let center = rect.center();
+            let radius = size / 2.;
+            let targets = self.floating_delete_targets();
+            let in_grid = self.grid && self.grid_viewer.is_none();
+            let usable = !targets.is_empty() && !self.busy && !self.view_pending;
+            // Greyed out while there is nothing to delete.
+            let opacity = s.delete_opacity * if usable { 1. } else { 0.4 };
+            let color = |c: [u8; 4]| {
+                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (c[3] as f32 * opacity) as u8)
+            };
+            // Marking (single image view): the button marks the image
+            // shown; hovering does not act (it would mark at once).
+            let single = !self.grid && self.grid_viewer.is_none();
+            let marking = self.delete_marking && single;
+            let marked = marking
+                && targets
+                    .first()
+                    .is_some_and(|p| self.delete_selection.contains(p));
+            let fill = if marked && s.delete_marked_recolor {
+                s.delete_marked_color
+            } else {
+                s.delete_color
+            };
+            ui.painter().circle_filled(center, radius, color(fill));
+            // The image's place above the button (single image view).
+            if s.delete_counter && single {
+                if let Some(at) = targets
+                    .first()
+                    .and_then(|p| self.visible.position_of_path(p))
+                {
+                    paint_place_above(
+                        ui.ctx(),
+                        "floating_trash_counter",
+                        center - Vec2::new(0., radius),
+                        format!("{} / {}", at + 1, self.visible.len()),
+                        s.delete_counter_size,
+                        s.delete_counter_gap,
+                        (255. * s.delete_counter_opacity) as u8,
                     );
                 }
-                let response = ui.interact(
-                    Rect::from_center_size(center, Vec2::splat(size * 0.7)),
-                    Id::new("trash_circle_button"),
-                    Sense::click(),
-                );
-                let response = if usable {
-                    response
-                } else {
-                    response.on_hover_text(if in_grid {
-                        "Select images to delete first"
-                    } else {
-                        "No image to delete"
-                    })
-                };
-                let response = if marking {
-                    response.on_hover_text(if marked {
-                        "Take the mark off (hold: stop marking)"
-                    } else {
-                        "Mark this image for the Recycle Bin (hold: stop marking)"
-                    })
-                } else if single {
-                    response.on_hover_text(
-                        "Move this image to the Recycle Bin (hold: mark images to delete together)",
-                    )
-                } else {
-                    response
-                };
-                // Held by the lock zone: hovering never acts (a click does).
-                let response = if usable && !marking && !self.float_lock.busy(0) {
-                    self.hover.watch_in(HoverArea::Trash, response, true)
-                } else {
-                    response
-                };
-                // The marking ring is the border while marking (none without).
-                if marking && s.delete_border {
-                    ui.painter().circle_stroke(
-                        center,
-                        radius,
-                        Stroke::new(
-                            if marked { 4.0_f32 } else { 2. },
-                            RED.gamma_multiply(opacity),
-                        ),
-                    );
-                }
-                let act = self.lock_zone(ui, 0, center, radius, usable);
-                let locked = self.float_lock.busy(0);
-                let (clicked, long) = if single && !locked {
-                    self.hold_click(ctx, &response, "trash_float")
-                } else {
-                    (response.clicked() && !locked, false)
-                };
-                if long {
-                    self.toggle_delete_marking();
-                }
-                let font = (size * 0.16).clamp(10., 28.);
-                // In the grid the number of selected images goes below; while
-                // marking, the number marked.
-                let lines = if in_grid {
-                    vec![
-                        ("TRASH".to_owned(), -font * 0.55),
-                        (targets.len().to_string(), font * 0.65),
-                    ]
-                } else if marking {
-                    vec![
-                        (
-                            if marked { "MARKED" } else { "MARK" }.to_owned(),
-                            -font * 0.55,
-                        ),
-                        (self.delete_selection.len().to_string(), font * 0.65),
-                    ]
-                } else {
-                    vec![("TRASH".to_owned(), 0.)]
-                };
-                for (text, dy) in lines {
-                    ui.painter().text(
-                        center + Vec2::new(0., dy),
-                        egui::Align2::CENTER_CENTER,
-                        text,
-                        egui::FontId::proportional(font),
-                        Color32::from_white_alpha((255. * opacity) as u8),
-                    );
-                }
-                if (act || clicked) && usable {
-                    if marking {
-                        if let Some(p) = targets.first() {
-                            if !self.delete_selection.remove(p) && !self.mark_blocked(true, p) {
-                                self.delete_selection.insert(p.clone());
-                            }
-                        }
-                    } else {
-                        self.request_delete(targets);
-                    }
-                }
-                // The small buttons' border goes with the button's.
-                let border = s.delete_border.then(|| {
-                    let c = s.delete_border_color;
-                    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
-                });
-                let small = s.close_size;
-                let close = small_center(center, radius, small, small, s.close_angle, 0.);
-                let lock_at = small_center(
+            }
+            if s.delete_border {
+                ui.painter().circle_stroke(
                     center,
                     radius,
-                    small,
-                    s.delete_lock_size,
-                    s.close_angle,
-                    -1.,
+                    Stroke::new(s.delete_border_width, color(s.delete_border_color)),
                 );
-                let undo_size = s.delete_undo_size;
-                let undo = small_center(center, radius, small, undo_size, s.close_angle, 1.);
-                // The small buttons show always, or near the button or
-                // themselves (option, by distance from their rounds), fading.
-                let px = s.delete_small_reveal_px;
-                let smalls = [
-                    (close, small),
-                    (lock_at, s.delete_lock_size),
-                    (undo, undo_size),
-                ];
-                let over_button = near_float_button(ctx, center, radius, &smalls, px);
-                let reveal = |name: &str, at: Pos2, size: f32| {
-                    rim_reveal(
-                        ctx,
-                        Id::new(("trash_rim", name)),
-                        &s.delete_small_show,
-                        (s.delete_small_fade_in, s.delete_small_fade_out),
-                        over_button,
-                        over_small(ctx, at, size, px),
-                    )
-                };
-                let close_opacity = s.delete_close_opacity * reveal("close", close, small);
-                let r = float_small_button(
-                    ui,
-                    close,
-                    small,
-                    Id::new("trash_close"),
-                    close_opacity,
-                    border,
-                )
-                .on_hover_text("Hide the floating trash button");
-                let r = self.hover.watch_in(HoverArea::Trash, r, false);
-                ui.painter().text(
-                    close,
-                    egui::Align2::CENTER_CENTER,
-                    "×",
-                    egui::FontId::proportional(small * 0.7),
-                    Color32::from_white_alpha((255. * close_opacity) as u8),
-                );
-                let at = lock_at;
-                lock_clicked = float_lock_button(
-                    ui,
-                    at,
-                    s.delete_lock_size,
-                    Id::new("trash_lock"),
-                    s.delete_lock_opacity * reveal("lock", at, s.delete_lock_size),
-                    border,
-                    s.delete_pos_locked,
-                    s.delete_lock_icon,
-                );
-                if r.clicked() {
-                    self.set_delete_float(false);
-                    if self.delete_marking && !self.grid {
-                        self.toggle_delete_marking();
-                    }
-                }
-                // Restore deleted beside the ×, one button further round.
-                let restorable = self.restorable();
-                let can = restorable > 0 && !self.busy && !self.view_pending;
-                let undo_opacity = s.delete_undo_opacity * reveal("undo", undo, undo_size);
-                let r = float_small_button(
-                    ui,
-                    undo,
-                    undo_size,
-                    Id::new("trash_undo"),
-                    undo_opacity,
-                    border,
-                )
-                .on_hover_text(if can {
-                    format!("Restore deleted ({restorable})")
+            }
+            let response = ui.interact(
+                Rect::from_center_size(center, Vec2::splat(size * 0.7)),
+                Id::new("trash_circle_button"),
+                Sense::click(),
+            );
+            let response = if usable {
+                response
+            } else {
+                response.on_hover_text(if in_grid {
+                    "Select images to delete first"
                 } else {
-                    "Nothing to restore".to_owned()
-                });
-                let r = self.hover.watch_in(HoverArea::Trash, r, false);
-                let fade = if can { 1. } else { 0.4 };
-                // An undo arrow (the monospace font has ↶).
-                ui.painter().text(
-                    undo,
-                    egui::Align2::CENTER_CENTER,
-                    "↶",
-                    egui::FontId::monospace(undo_size * 0.8),
-                    Color32::from_white_alpha((255. * undo_opacity * fade) as u8),
+                    "No image to delete"
+                })
+            };
+            let response = if marking {
+                response.on_hover_text(if marked {
+                    "Take the mark off (hold: stop marking)"
+                } else {
+                    "Mark this image for the Recycle Bin (hold: stop marking)"
+                })
+            } else if single {
+                response.on_hover_text(
+                    "Move this image to the Recycle Bin (hold: mark images to delete together)",
+                )
+            } else {
+                response
+            };
+            // Held by the lock zone: hovering never acts (a click does).
+            let response = if usable && !marking && !self.float_lock.busy(0) {
+                self.hover.watch_in(HoverArea::Trash, response, true)
+            } else {
+                response
+            };
+            // The marking ring is the border while marking (none without).
+            if marking && s.delete_border {
+                ui.painter().circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(
+                        if marked { 4.0_f32 } else { 2. },
+                        RED.gamma_multiply(opacity),
+                    ),
                 );
-                if r.clicked() && can {
-                    self.request_restore();
+            }
+            let act = self.lock_zone(ui, 0, center, radius, usable);
+            let locked = self.float_lock.busy(0);
+            let (clicked, long) = if single && !locked {
+                self.hold_click(ctx, &response, "trash_float")
+            } else {
+                (response.clicked() && !locked, false)
+            };
+            if long {
+                self.toggle_delete_marking();
+            }
+            let font = (size * 0.16).clamp(10., 28.);
+            // In the grid the number of selected images goes below; while
+            // marking, the number marked.
+            let lines = if in_grid {
+                vec![
+                    ("TRASH".to_owned(), -font * 0.55),
+                    (targets.len().to_string(), font * 0.65),
+                ]
+            } else if marking {
+                vec![
+                    (
+                        if marked { "MARKED" } else { "MARK" }.to_owned(),
+                        -font * 0.55,
+                    ),
+                    (self.delete_selection.len().to_string(), font * 0.65),
+                ]
+            } else {
+                vec![("TRASH".to_owned(), 0.)]
+            };
+            for (text, dy) in lines {
+                ui.painter().text(
+                    center + Vec2::new(0., dy),
+                    egui::Align2::CENTER_CENTER,
+                    text,
+                    egui::FontId::proportional(font),
+                    Color32::from_white_alpha((255. * opacity) as u8),
+                );
+            }
+            if (act || clicked) && usable {
+                if marking {
+                    if let Some(p) = targets.first() {
+                        if !self.delete_selection.remove(p) && !self.mark_blocked(true, p) {
+                            self.delete_selection.insert(p.clone());
+                        }
+                    }
+                } else {
+                    self.request_delete(targets);
                 }
+            }
+            // The small buttons' border goes with the button's.
+            let border = s.delete_border.then(|| {
+                let c = s.delete_border_color;
+                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
             });
+            let small = s.close_size;
+            let close = small_center(center, radius, small, small, s.close_angle, 0.);
+            let lock_at = small_center(
+                center,
+                radius,
+                small,
+                s.delete_lock_size,
+                s.close_angle,
+                -1.,
+            );
+            let undo_size = s.delete_undo_size;
+            let undo = small_center(center, radius, small, undo_size, s.close_angle, 1.);
+            // The small buttons show always, or near the button or
+            // themselves (option, by distance from their rounds), fading.
+            let px = s.delete_small_reveal_px;
+            let smalls = [
+                (close, small),
+                (lock_at, s.delete_lock_size),
+                (undo, undo_size),
+            ];
+            let over_button = near_float_button(ctx, center, radius, &smalls, px);
+            let reveal = |name: &str, at: Pos2, size: f32| {
+                rim_reveal(
+                    ctx,
+                    Id::new(("trash_rim", name)),
+                    &s.delete_small_show,
+                    (s.delete_small_fade_in, s.delete_small_fade_out),
+                    over_button,
+                    over_small(ctx, at, size, px),
+                )
+            };
+            let close_opacity = s.delete_close_opacity * reveal("close", close, small);
+            let r = float_small_button(
+                ui,
+                close,
+                small,
+                Id::new("trash_close"),
+                close_opacity,
+                border,
+            )
+            .on_hover_text("Hide the floating trash button");
+            let r = self.hover.watch_in(HoverArea::Trash, r, false);
+            ui.painter().text(
+                close,
+                egui::Align2::CENTER_CENTER,
+                "×",
+                egui::FontId::proportional(small * 0.7),
+                Color32::from_white_alpha((255. * close_opacity) as u8),
+            );
+            let at = lock_at;
+            lock_clicked = float_lock_button(
+                ui,
+                at,
+                s.delete_lock_size,
+                Id::new("trash_lock"),
+                s.delete_lock_opacity * reveal("lock", at, s.delete_lock_size),
+                border,
+                s.delete_pos_locked,
+                s.delete_lock_icon,
+            );
+            if r.clicked() {
+                self.set_delete_float(false);
+                if self.delete_marking && !self.grid {
+                    self.toggle_delete_marking();
+                }
+            }
+            // Restore deleted beside the ×, one button further round.
+            let restorable = self.restorable();
+            let can = restorable > 0 && !self.busy && !self.view_pending;
+            let undo_opacity = s.delete_undo_opacity * reveal("undo", undo, undo_size);
+            let r = float_small_button(
+                ui,
+                undo,
+                undo_size,
+                Id::new("trash_undo"),
+                undo_opacity,
+                border,
+            )
+            .on_hover_text(if can {
+                format!("Restore deleted ({restorable})")
+            } else {
+                "Nothing to restore".to_owned()
+            });
+            let r = self.hover.watch_in(HoverArea::Trash, r, false);
+            let fade = if can { 1. } else { 0.4 };
+            // An undo arrow (the monospace font has ↶).
+            ui.painter().text(
+                undo,
+                egui::Align2::CENTER_CENTER,
+                "↶",
+                egui::FontId::monospace(undo_size * 0.8),
+                Color32::from_white_alpha((255. * undo_opacity * fade) as u8),
+            );
+            if r.clicked() && can {
+                self.request_restore();
+            }
+        });
         if lock_clicked {
             self.lib.settings.delete_pos_locked = !self.lib.settings.delete_pos_locked;
             self.changed();
         }
-        let p = area.response.rect.min;
-        if self.lib.settings.delete_pos != Some([p.x, p.y]) {
-            self.lib.settings.delete_pos = Some([p.x, p.y]);
+        if let Some(at) = dragged_to(&area.response) {
+            self.lib.settings.delete_pos = Some(at);
             self.changed();
         }
     }
@@ -22051,6 +22065,55 @@ mod tests {
         assert_eq!(v.lib.mark(&old), None);
         v.writer.take().unwrap().shutdown();
     }
+    /// Marked by another program while its folder was not open, then moved to
+    /// the open one, which reads it before the move is told of: the image
+    /// tells its mark, not what the library had at the old place.
+    #[test]
+    fn a_mark_changed_elsewhere_before_a_move_back_stays() {
+        let (elite, favorite) = (Some(Mark::Elite), Some(Mark::Favorite));
+        for changed in [favorite, None] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::model::real_path(dir.path());
+            let (from, to) = (root.join("away/a.jpg"), root.join("open/a.jpg"));
+            for folder in [&from, &to].map(|p| p.parent().unwrap()) {
+                std::fs::create_dir(folder).unwrap();
+            }
+            let bytes = include_bytes!("../tests/fixtures/iptc-keywords.jpg");
+            std::fs::write(&from, bytes).unwrap();
+            std::fs::write(to.with_file_name("other.jpg"), bytes).unwrap();
+            metadata::write_mark(&from, elite).unwrap();
+            let ctx = egui::Context::default();
+            let mut v = viewer(&ctx);
+            v.lib.set_mark(&from, elite);
+            v.lib.ratings.set(&from, elite);
+            v.open(to.parent().unwrap().into());
+            let pump = |v: &mut Viewer, what: &str, check: &dyn Fn(&Viewer) -> bool| {
+                let end = Instant::now() + Duration::from_secs(15);
+                while !check(v) {
+                    v.poll(&ctx);
+                    v.begin_open();
+                    v.poll_folder(&ctx);
+                    v.poll_view(&ctx);
+                    assert!(Instant::now() < end, "never: {what} ({changed:?})");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            pump(&mut v, "opened", &|v| {
+                v.files.len() == 1 && v.last_index.is_some() && !v.view_pending
+            });
+            metadata::write_mark(&from, changed).unwrap();
+            std::fs::rename(&from, &to).unwrap();
+            pump(&mut v, "read", &|v| {
+                let words = v.lib.photos.get(&to).is_some_and(|m| !m.tags.is_empty());
+                words && v.lib.mark(&to) == changed
+            });
+            v.marks_follow(&[(from.clone(), to.clone())]);
+            pump(&mut v, "as the image tells", &|v| {
+                (v.lib.mark(&to), v.lib.ratings.get(&to)) == (changed, changed)
+            });
+            assert_eq!(v.lib.mark(&from), None);
+        }
+    }
     #[test]
     fn chosen_cache_folder_gets_its_own_subfolder_and_falls_back_to_the_data_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -22412,6 +22475,45 @@ mod tests {
         v.restore_selection();
         assert!(!v.move_mode && !v.tag_mode);
         assert_eq!(v.delete_selection, HashSet::from([b]));
+    }
+    #[test]
+    fn the_preview_of_a_damaged_image_says_what_is_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, b"no image").unwrap();
+        v.files = vec![path.clone()].into();
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.grid = true;
+        v.preview = Some(path.clone());
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let keep = v.image_demand(ctx);
+                v.images.poll(ctx, &v.lib.settings, &keep);
+                v.central(ctx);
+            });
+            let texts: Vec<_> = (out.shapes.iter())
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            let failure = (v.images.failure(&v.images.key(path.clone(), true))).map(str::to_owned);
+            if let Some(failure) = failure {
+                assert!(texts.contains(&failure), "{failure}: {texts:?}");
+                assert!(!texts.iter().any(|t| t == "Loading…"), "{texts:?}");
+                break;
+            }
+            assert!(Instant::now() < end, "{texts:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     #[test]
     fn preview_closes_from_enabled_strips_or_a_left_click() {
@@ -27878,6 +27980,83 @@ mod tests {
         );
         assert_eq!(v.current, Some(v.files[4].clone()));
     }
+    fn trash_button(ctx: &egui::Context, v: &Viewer) -> Rect {
+        let id = Id::new(("floating_trash", v.delete_area_revision));
+        ctx.memory(|m| m.area_rect(id)).unwrap()
+    }
+    #[test]
+    fn a_picture_is_the_right_way_up_inside_the_smallest_tile() {
+        for side in [1_f32, 5., 7.5, 12., 23., 24., 100., 400.] {
+            let tile = Rect::from_min_size(Pos2::new(30., 60.), Vec2::new(side, side / 1.5));
+            for size in [Vec2::new(300., 200.), Vec2::new(200., 300.)] {
+                let at = picture_in_tile(tile, size);
+                assert!(at.is_positive() && tile.contains_rect(at), "{tile} {at}");
+                assert!((at.width() / at.height() - size.x / size.y).abs() < 0.01);
+            }
+        }
+        let tile = Rect::from_min_size(Pos2::ZERO, Vec2::new(162., 112.));
+        let at = picture_in_tile(tile, Vec2::new(300., 200.));
+        assert_eq!(at, tile.shrink(6.));
+    }
+    /// Placed at the right edge of the whole display: a smaller window shows
+    /// it at its own edge, and the place is kept.
+    #[test]
+    fn a_floating_button_stays_where_it_was_left_over_a_smaller_window() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.files = vec!["a.jpg".into()].into();
+        v.current = Some(v.files[0].clone());
+        v.rebuild();
+        finish_view(&mut v, &ctx);
+        v.delete_float_single = true;
+        v.move_float = true;
+        let kept = (Some([1700., 900.]), Some([100., 800.]));
+        let settings = &mut v.lib.settings;
+        (settings.delete_pos, settings.move_pos) = kept;
+        let places = |v: &Viewer| (v.lib.settings.delete_pos, v.lib.settings.move_pos);
+        let frame = |v: &mut Viewer, size: Vec2, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                v.floating_delete(ctx);
+                v.floating_move(ctx);
+            });
+        };
+        let (display, window) = (Vec2::new(1920., 1080.), Vec2::new(1000., 700.));
+        for size in [display, display, window, window, display] {
+            frame(&mut v, size, vec![]);
+            assert_eq!(places(&v), kept);
+            let shown = trash_button(&ctx, &v);
+            assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(shown));
+        }
+        assert_eq!(trash_button(&ctx, &v).min, Pos2::new(1700., 900.));
+        // Dragged from its edge in the small window: that is its place now.
+        frame(&mut v, window, vec![]);
+        frame(&mut v, window, vec![]);
+        let shown = trash_button(&ctx, &v);
+        let from = shown.min + Vec2::splat(3.);
+        let to = from - Vec2::new(200., 100.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut v, window, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut v, window, vec![button(from, true)]);
+        assert_eq!(places(&v), kept);
+        for part in [0.5, 1.] {
+            let at = egui::Event::PointerMoved(from.lerp(to, part));
+            frame(&mut v, window, vec![at]);
+        }
+        frame(&mut v, window, vec![button(to, false)]);
+        let place = shown.min - Vec2::new(200., 100.);
+        assert_eq!(places(&v), (Some(place.into()), kept.1));
+        assert_eq!(trash_button(&ctx, &v).min, place);
+    }
     #[test]
     fn the_wheel_browses_over_the_floating_buttons_too() {
         use egui::{Event, Modifiers, MouseWheelUnit};
@@ -28024,10 +28203,9 @@ mod tests {
         let click = |v: &mut Viewer| {
             frame(v, vec![]);
             frame(v, vec![]);
-            let min = v.lib.settings.delete_pos.unwrap();
+            let min = trash_button(&ctx, v).min;
             let size = v.lib.settings.delete_size;
-            let at = Pos2::new(min[0], min[1])
-                + Vec2::splat(close_margin(v.lib.settings.close_size) + size / 2.);
+            let at = min + Vec2::splat(close_margin(v.lib.settings.close_size) + size / 2.);
             frame(v, vec![egui::Event::PointerMoved(at)]);
             for pressed in [true, false] {
                 frame(
@@ -28155,8 +28333,8 @@ mod tests {
         };
         frame(&mut v, vec![]);
         frame(&mut v, vec![]);
-        let min = v.lib.settings.delete_pos.unwrap();
-        let trash = Pos2::new(min[0], min[1])
+        let min = trash_button(&ctx, &v).min;
+        let trash = min
             + Vec2::splat(
                 close_margin(v.lib.settings.close_size) + v.lib.settings.delete_size / 2.,
             );
@@ -29290,6 +29468,44 @@ mod tests {
         v.dialog = None;
         frame(&mut v);
         assert!(matches!(&v.dialog, Some(Dialog::Error(e)) if e == "second"));
+        v.dialog = None;
+        frame(&mut v);
+        assert!(v.dialog.is_none());
+    }
+    /// Closing failed, or a backup was chosen, with a question open: it is
+    /// not lost.
+    #[test]
+    fn an_open_question_comes_again_after_one_about_closing_or_a_backup() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        let frame = |v: &mut Viewer| {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| v.dialogs(ctx));
+        };
+        v.dialog = Some(Dialog::Delete(vec![PathBuf::from("a.jpg")].into()));
+        v.tx.send(Event::RestoreChoice("backup.zip".into()))
+            .unwrap();
+        v.poll(&ctx);
+        assert!(matches!(v.dialog, Some(Dialog::Delete(_))));
+        for text in ["disk full", "disk still full"] {
+            v.close_failed(text.into(), false);
+            assert!(
+                matches!(&v.dialog, Some(Dialog::CloseFailed { message, .. }) if message == text)
+            );
+        }
+        v.dialog = None;
+        frame(&mut v);
+        assert!(matches!(v.dialog, Some(Dialog::Delete(_))));
+        v.dialog = None;
+        frame(&mut v);
+        assert!(matches!(v.dialog, Some(Dialog::Restore(_))));
+        // Chosen in the question about a library that cannot be read, and
+        // another one instead.
+        v.dialog = Some(Dialog::Unreadable("damaged".into()));
+        for name in ["one.zip", "two.zip"] {
+            v.tx.send(Event::RestoreChoice(name.into())).unwrap();
+            v.poll(&ctx);
+            assert!(matches!(&v.dialog, Some(Dialog::Restore(p)) if p.to_str() == Some(name)));
+        }
         v.dialog = None;
         frame(&mut v);
         assert!(v.dialog.is_none());

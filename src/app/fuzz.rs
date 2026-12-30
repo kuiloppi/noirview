@@ -9,8 +9,10 @@ use std::time::SystemTime;
 
 const SCREEN: Vec2 = Vec2::new(1280., 820.);
 /// Sizes the window is given meanwhile; the second is its smallest.
-const SCREENS: [Vec2; 4] = [
+/// The smallest: a whole small display with everything shown large.
+const SCREENS: [Vec2; 5] = [
     SCREEN,
+    Vec2::new(480., 270.),
     Vec2::new(800., 540.),
     Vec2::new(960., 1040.),
     Vec2::new(1920., 1000.),
@@ -201,6 +203,24 @@ fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(Pos2, String)>) {
         }
         _ => {}
     }
+}
+/// In a damaged image, before its number.
+const BROKEN: &[u8] = b"image cut or spoiled, number ";
+/// One in thirteen images is damaged: listed, marked and moved as any.
+fn is_broken(id: u32) -> bool {
+    id % 13 == 5
+}
+/// Cut, or spoiled in the middle.
+fn break_image(id: u32, data: &mut Vec<u8>) {
+    let half = data.len() / 2;
+    match id / 13 % 4 {
+        0 => data.truncate(half),
+        1 => data.truncate(12),
+        2 => data[half..].fill(0),
+        _ => (data[half / 2..].iter_mut().enumerate()).for_each(|(i, b)| *b ^= (i * 37) as u8),
+    }
+    data.extend_from_slice(BROKEN);
+    data.extend_from_slice(&id.to_le_bytes());
 }
 /// Whether a file made here is an image by its name.
 fn image_name(path: &Path) -> bool {
@@ -587,6 +607,10 @@ impl World {
         if plain {
             folder = None;
         }
+        if last.0.is_none() && last.1.is_none() && !other {
+            // (Closed before the first one was open.)
+            folder = folder.or(Some(self.dir.path().join("photos")));
+        }
         if self.damage {
             // (A list of folders is known by the library alone.)
             folder = folder.or(last.1.iter().flatten().next().map(|(f, _)| f.clone()));
@@ -758,6 +782,11 @@ impl World {
                 .unwrap();
         } else {
             image.save(&part).unwrap();
+        }
+        if is_broken(id) {
+            let mut data = std::fs::read(&part).unwrap();
+            break_image(id, &mut data);
+            std::fs::write(&part, data).unwrap();
         }
         if id.is_multiple_of(7) && !path.exists() {
             // From a program that keeps keywords beside the image.
@@ -1060,6 +1089,184 @@ impl World {
         self.click(*at, egui::PointerButton::Primary, false);
         true
     }
+    /// Any of the switches and choices of the settings the other way: most of
+    /// what they bring is off at first.
+    fn turn_settings_about(&mut self) {
+        // (Another program is not started, nor a service.)
+        const LEFT: [&str; 3] = ["watch_background", "usn_autostart", "backup_exit"];
+        let corners = ["top_left", "top_right", "bottom_left", "bottom_right"];
+        let shows = ["always", "button", "itself"];
+        let choices: [(&str, &[&str]); 8] = [
+            ("favorite_style", &["buttons", "text", "icon"]),
+            ("round_notice_place", &["center", "top", "bottom", "corner"]),
+            ("preview_close_move_dir", &["any", "left", "right", "up"]),
+            ("move_x_corner", &corners),
+            ("move_mark_corner", &corners),
+            (
+                "grid_position_bar_side",
+                &["left", "right", "top", "bottom"],
+            ),
+            ("delete_small_show", &shows),
+            ("move_small_show", &shows),
+        ];
+        let mut settings = serde_json::to_value(&self.v.lib.settings).unwrap();
+        for (name, value) in settings.as_object_mut().unwrap() {
+            if LEFT.contains(&name.as_str()) || !self.rng.gen_ratio(1, 3) {
+                continue;
+            }
+            if let Some(on) = value.as_bool() {
+                *value = (!on).into();
+            } else if let Some((_, all)) = choices.iter().find(|(n, _)| n == name) {
+                *value = (*all.choose(&mut self.rng).unwrap()).into();
+            } else if name == "thumbnail_count" || name == "move_grid_count" {
+                *value = [1, 2, 4, 9, 30][self.rng.gen_range(0..5)].into();
+            } else if name == "grid_position_bar_pages" {
+                *value = 2.into();
+            } else if name == "preview_close_move_px" {
+                *value = 40.into();
+            } else {
+                continue;
+            }
+            let line = format!("setting {name}: {value}");
+            self.log.push_back(line);
+        }
+        self.v.lib.settings = serde_json::from_value(settings).unwrap();
+        self.v.changed();
+        self.v.rebuild();
+    }
+    /// Whatever can be clicked or dragged on screen (of the area `only`),
+    /// also what has no text: icons, sliders, tiles, handles.
+    fn step_on_a_control(&mut self, only: Option<&str>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, self.screen);
+        let only = only.map(egui::Id::new);
+        let controls: Vec<_> = self.ctx.viewport(|v| {
+            let widgets = &v.prev_pass.widgets;
+            let layers = widgets
+                .layers()
+                .filter(|(l, _)| only.is_none_or(|id| l.id == id));
+            (layers.flat_map(|(_, all)| all))
+                .filter(|w| w.enabled && w.interact_rect.is_positive())
+                .filter(|w| w.sense.senses_click() || w.sense.senses_drag())
+                .filter(|w| screen.contains(w.interact_rect.center()))
+                .map(|w| {
+                    let label = widgets.info(w.id).and_then(|i| i.label.clone());
+                    (w.interact_rect, w.sense, label.unwrap_or_default())
+                })
+                .filter(|(.., label)| !LEFT_ALONE.iter().any(|n| label.contains(n)))
+                .collect()
+        });
+        let Some((rect, sense, label)) = controls.choose(&mut self.rng).cloned() else {
+            return;
+        };
+        let x = self.rng.gen_range(0.1..0.9);
+        let at = Pos2::new(rect.left() + rect.width() * x, rect.center().y);
+        let what = self.rng.gen_range(0..12);
+        let how = match what {
+            0..=2 if sense.senses_drag() => "drag",
+            3 => "hover",
+            4 => "hold",
+            5 => "right click",
+            _ => "click",
+        };
+        self.note(format!("control {how} {label:?} {rect:?}"));
+        match how {
+            "drag" => {
+                let to = Pos2::new(
+                    self.rng.gen_range(0. ..screen.width()),
+                    self.rng.gen_range(0. ..screen.height()),
+                );
+                self.drag(at, to);
+            }
+            "hover" => {
+                self.run(vec![egui::Event::PointerMoved(at)]);
+                for _ in 0..8 {
+                    std::thread::sleep(Duration::from_millis(60));
+                    self.run(vec![]);
+                }
+            }
+            "right click" => self.click(at, egui::PointerButton::Secondary, false),
+            _ => self.click(at, egui::PointerButton::Primary, how == "hold"),
+        }
+    }
+    /// Some of the images are write-protected, and used as any: nothing can
+    /// be written into them, but they are moved and deleted.
+    fn step_with_protected_images(&mut self) {
+        let v = &self.v;
+        if v.busy || v.view_pending || v.tag_saving.is_some() || v.dialog.is_some() {
+            return;
+        }
+        let shown: Vec<_> = v.visible.iter().map(|p| p.to_path_buf()).collect();
+        let n = self.rng.gen_range(1..5);
+        let some: Vec<_> = shown.choose_multiple(&mut self.rng, n).cloned().collect();
+        if some.is_empty() {
+            return;
+        }
+        let what = self.rng.gen_range(0..5);
+        let names: Vec<_> = some.iter().map(|p| p.file_name().unwrap()).collect();
+        self.note(format!(
+            "protected, {what} (mark, off, words, move, delete) {names:?}"
+        ));
+        for path in &some {
+            for path in [path.clone(), metadata::sidecar(path)] {
+                // (Not all of them, now and then.)
+                if self.rng.gen_ratio(5, 6) {
+                    protect(&path, true);
+                }
+            }
+        }
+        match what {
+            0 => {
+                let elite = self.rng.gen();
+                self.v.mark_paths(&some, elite, true);
+            }
+            1 => self.v.remove_marks(&some),
+            2 => {
+                let words = BTreeSet::from(["sky".to_owned()]);
+                let entries = some.iter().map(|p| (p.clone(), words.clone())).collect();
+                self.v.queue_tag_job(entries, TagChange::Add, false);
+            }
+            3 => {
+                self.v.grid = true;
+                self.v.grid_viewer = None;
+                self.v.move_mode = true;
+                self.v.tag_mode = false;
+                self.v.move_selection = some.into_iter().collect();
+                self.v.move_clicked();
+                self.run(vec![]);
+                self.click_one_of(&["Move"]);
+            }
+            _ => self.v.delete(some),
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        self.run(vec![]);
+        while (self.v.busy || self.v.tag_saving.is_some()) && Instant::now() < end {
+            self.run(vec![]);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        self.unprotect();
+    }
+    /// As one would who wants the marks in the images too.
+    fn unprotect(&mut self) {
+        for path in self.images(self.dir.path(), true) {
+            // (Of a BMP, the keyword file is what is written.)
+            for path in [metadata::sidecar(&path), path] {
+                self.cancelled |= protect(&path, false);
+            }
+        }
+    }
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        self.run(vec![egui::Event::PointerMoved(from)]);
+        self.run(vec![button(from, true)]);
+        self.run(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        self.run(vec![egui::Event::PointerMoved(to)]);
+        self.run(vec![button(to, false)]);
+    }
     /// Any control of any page of the settings.
     fn step_in_settings(&mut self) {
         if !self.v.settings || self.rng.gen_ratio(1, 12) {
@@ -1069,7 +1276,8 @@ impl World {
             self.run(vec![]);
             self.run(vec![]);
         }
-        match self.rng.gen_range(0..20) {
+        match self.rng.gen_range(0..30) {
+            20..=29 => self.step_on_a_control(Some("Settings")),
             0..=8 => {
                 // Not the window beneath: its texts are clicked elsewhere.
                 if let Some((at, text)) = self.texts.choose(&mut self.rng).cloned() {
@@ -1093,17 +1301,7 @@ impl World {
                 );
                 let to = from + Vec2::new(self.rng.gen_range(-300. ..300.), 0.);
                 self.note(format!("settings drag {from:?} {to:?}"));
-                let button = |pos, pressed| egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                };
-                self.run(vec![egui::Event::PointerMoved(from)]);
-                self.run(vec![button(from, true)]);
-                self.run(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
-                self.run(vec![egui::Event::PointerMoved(to)]);
-                self.run(vec![button(to, false)]);
+                self.drag(from, to);
             }
             16 => {
                 let texts = ["0", "12", "-5", "99999999999", "1e9", "abc", "ä;,", "*", ""];
@@ -1361,6 +1559,14 @@ impl World {
                 }
                 return;
             }
+            67..=76 => {
+                self.step_on_a_control(None);
+                return;
+            }
+            77..=78 => {
+                self.step_with_protected_images();
+                return;
+            }
             _ => {}
         }
         let what = self.rng.gen_range(0..100);
@@ -1440,6 +1646,7 @@ impl World {
                         self.note(format!("replaced {id} by {new} {}", path.display()));
                         self.made.insert(id, false);
                         self.replacing.insert(new);
+                        self.unprotect();
                         self.make_at(new, &path);
                         // Noticed before anything more is done with it: moved
                         // at once, the mark would go with the new image.
@@ -1568,6 +1775,10 @@ impl World {
     fn id(&self, path: &Path) -> Option<u32> {
         // By its content: a name taken in the Recycle Bin gets a number added.
         let data = std::fs::read(path).ok()?;
+        let told = data.windows(BROKEN.len() + 4).rev();
+        if let Some(id) = told.into_iter().find_map(|w| w.strip_prefix(BROKEN)) {
+            return Some(u32::from_le_bytes(id.try_into().unwrap()));
+        }
         let pixel = image::load_from_memory(&data).ok()?.to_rgb8();
         let pixel = pixel.get_pixel(0, 0);
         // (A JPEG's colours are nearly the ones saved.)
@@ -1648,6 +1859,7 @@ impl World {
             return Err(failed);
         }
         self.make_room();
+        self.unprotect();
         let began = Instant::now();
         let end = began + Duration::from_secs(25);
         // A notice of a change can take its time: tried until it holds.
@@ -1699,7 +1911,8 @@ impl World {
             }
             if quiet >= 20 && saves && self.restored {
                 let mut paths = self.v.lib.marks_not_in_images();
-                paths.retain(|p| self.id(p).is_some_and(|id| self.replacing.contains(&id)));
+                let taken = |id: u32| self.replacing.contains(&id) && !is_broken(id);
+                paths.retain(|p| self.id(p).is_some_and(taken));
                 if !paths.is_empty() {
                     self.v.save_marks(&paths);
                     quiet = 0;
@@ -1750,6 +1963,14 @@ impl World {
                 .filter(|(r, _)| r.intersect(place).area() > place.area() / 9.)
                 .filter_map(|(_, texture)| self.pixels.get(texture))
                 .collect();
+            if is_broken(id) {
+                // Some of it, or a word of why not.
+                let key = self.v.images.key(path.clone(), tiles);
+                if there.is_empty() && self.v.images.failure(&key).is_none() {
+                    return Err(format!("nothing is told of the damaged {path:?}"));
+                }
+                continue;
+            }
             let wanted = colour(id);
             let alike = |pixel: &[u8; 3], colour: image::Rgb<u8>| {
                 (0..3).all(|i| pixel[i].abs_diff(colour[i]) <= 6)
@@ -1824,7 +2045,9 @@ impl World {
                 *self.said.entry(text).or_default() += 1;
                 continue;
             }
-            if v.lib.mark(path) != mark && v.lib.settings.marks_in_images {
+            // (A damaged one may take no marks: they are in the library.)
+            let refused = v.lib.mark(path) != mark && self.id(path).is_some_and(is_broken);
+            if v.lib.mark(path) != mark && v.lib.settings.marks_in_images && !refused {
                 return Err(format!(
                     "mark of {path:?}: {:?}, in the file {:?} (known there {:?}, waiting {:?}, image {:?}, in another's place {:?}, restored {})",
                     v.lib.mark(path),
@@ -1993,6 +2216,19 @@ impl World {
         Ok(())
     }
 }
+/// Write-protected or not any more; false when it was so already.
+#[allow(clippy::permissions_set_readonly_false)]
+fn protect(path: &Path, on: bool) -> bool {
+    let Ok(now) = std::fs::metadata(path) else {
+        return false;
+    };
+    let mut access = now.permissions();
+    if access.readonly() == on {
+        return false;
+    }
+    access.set_readonly(on);
+    std::fs::set_permissions(path, access).is_ok()
+}
 fn marks_of(lib: &Library) -> std::collections::BTreeMap<String, bool> {
     let marks = lib.photos.iter().filter(|(_, m)| m.favorite || m.elite);
     marks
@@ -2042,6 +2278,13 @@ fn use_at_random(settings: bool, damage: bool) {
             if let Err(error) = w.is_as_kept(kept) {
                 panic!("seed {seed}, of an earlier version: {error}");
             }
+        }
+        if settings && w.rng.gen_ratio(2, 3) {
+            while w.v.startup.is_some() || w.v.pending_open.is_some() {
+                assert!(w.began.elapsed() < Duration::from_secs(60), "{seed}");
+                w.run(vec![]);
+            }
+            w.turn_settings_about();
         }
         let mut steps = 0;
         while Instant::now() < end && steps < 600 {
@@ -2246,7 +2489,9 @@ fn marks_changed_elsewhere_after_a_rename_hold() {
         let photos = w.dir.path().join("photos");
         w.v.open(photos.clone());
         let mut result = w.check();
-        let images = w.images(&photos, false);
+        // (Those that take a mark.)
+        let mut images = w.images(&photos, false);
+        images.retain(|p| !w.id(p).is_some_and(is_broken));
         for path in &images {
             w.v.set_marks(path, true, true);
         }
@@ -2450,7 +2695,11 @@ impl Windows {
         let folder = self.w.dir.path().to_path_buf();
         for path in ["photos", "other", "dest"].map(|f| folder.join(f)) {
             for path in self.w.images(&path, true) {
-                let (Some(id), Ok(now)) = (self.w.id(&path), metadata::read_all(&path)) else {
+                let id = self.w.id(&path);
+                if id.is_some_and(is_broken) {
+                    continue;
+                }
+                let (Some(id), Ok(now)) = (id, metadata::read_all(&path)) else {
                     return Err(format!("{path:?} cannot be read"));
                 };
                 let mark = now.rating.and_then(Mark::from_rating);
@@ -2481,8 +2730,10 @@ impl Windows {
         }
         let shown: Vec<PathBuf> = self.w.v.files.iter().map(|p| p.to_path_buf()).collect();
         let count = self.w.rng.gen_range(1..5);
+        // (A mark that a damaged image does not take is rightly asked about
+        // when a window without the library closes.)
         let some: Vec<PathBuf> = (shown.choose_multiple(&mut self.w.rng, count))
-            .filter(|p| p.exists())
+            .filter(|p| p.exists() && !self.w.id(p).is_some_and(is_broken))
             .cloned()
             .collect();
         let ids: Vec<u32> = some.iter().filter_map(|p| self.w.id(p)).collect();
@@ -2570,6 +2821,10 @@ impl Windows {
                         .note(format!("renamed to {:?} {:?}", to.file_name(), ids.first()));
                     if std::fs::rename(path, &to).is_ok() {
                         let _ = std::fs::rename(beside.0, beside.1);
+                        // Copied just before by a move: both are kept.
+                        if moving || self.w.v.busy {
+                            self.w.twice.extend(ids.first());
+                        }
                     }
                 }
             }

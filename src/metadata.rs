@@ -1324,7 +1324,7 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
             ensure_unchanged(path, &before, &original)
         })?;
         #[cfg(windows)]
-        keep_hidden(path, &before);
+        keep_attributes(path, &before);
     }
     // Before what the image says is looked at: that tells that it is ours.
     let file = replaced.then(|| crate::identity::capture(path)).flatten();
@@ -1367,21 +1367,24 @@ fn keep_created(new: &fs::File, old: &fs::Metadata) {
         let _ = new.set_times(fs::FileTimes::new().set_created(created));
     }
 }
-/// The file now at `path` is hidden if the one `old` is of was.
+/// The file now at `path` is hidden or write-protected if the one `old` is of
+/// was.
 #[cfg(windows)]
-pub fn keep_hidden(path: &Path, old: &fs::Metadata) {
+pub fn keep_attributes(path: &Path, old: &fs::Metadata) {
     use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
     use windows_sys::Win32::Storage::FileSystem::{
-        SetFileAttributesW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+        SetFileAttributesW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_SYSTEM,
     };
-    let kept = old.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    let kept = old.file_attributes()
+        & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY);
     if kept == 0 {
         return;
     }
     let name = crate::model::long_path(path);
     let name: Vec<u16> = name.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: a path that ends in a null, alive over the call. (A file that
-    // stays visible is as good otherwise.)
+    // stays visible or unprotected is as good otherwise.)
     unsafe { SetFileAttributesW(name.as_ptr(), kept | FILE_ATTRIBUTE_ARCHIVE) };
 }
 /// `temp` takes the place of `path`. Windows refuses that while a program has

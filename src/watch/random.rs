@@ -251,6 +251,11 @@ impl World {
     fn bytes(&mut self, path: &Path) -> Vec<u8> {
         self.made += 1;
         let n = self.made;
+        // (Two of the same size made at the same tick of Windows' clock could
+        // not be told from each other.)
+        if cfg!(windows) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let colour = image::Rgb([n % 8, n / 8 % 8, n / 64 % 8].map(|c| (c * 32 + 16) as u8));
         let (w, h) = if self.rng.gen_ratio(1, 4) {
             (700, 520)

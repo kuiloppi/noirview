@@ -281,6 +281,27 @@ const COPYING: &str = ".tmp-noirview-move-";
 fn stamp(file: &fs::Metadata) -> Option<(u64, std::time::SystemTime)> {
     Some((file.len(), file.modified().ok()?))
 }
+/// Also a write-protected file: memory cards and network drives refuse it as
+/// it is.
+fn remove(path: &Path) -> std::io::Result<()> {
+    let removed = fs::remove_file(path);
+    #[cfg(windows)]
+    if let Err(e) = &removed {
+        let kept = fs::metadata(path).map(|now| now.permissions());
+        if let Some(kept) = kept.ok().filter(|p| p.readonly()) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                let mut open = kept.clone();
+                #[allow(clippy::permissions_set_readonly_false)]
+                open.set_readonly(false);
+                fs::set_permissions(path, open)?;
+                return fs::remove_file(path).inspect_err(|_| {
+                    let _ = fs::set_permissions(path, kept);
+                });
+            }
+        }
+    }
+    removed
+}
 fn safe_copy(source: &Path, target: &Path, verify: bool) -> Result<()> {
     let before = fs::metadata(source)?;
     ensure!(before.is_file(), "Source is not a file");
@@ -292,6 +313,8 @@ fn safe_copy(source: &Path, target: &Path, verify: bool) -> Result<()> {
     let bytes = std::io::copy(&mut input, &mut tmp)?;
     ensure!(bytes == before.len(), "Source size changed during copy");
     crate::metadata::keep_dates(tmp.as_file(), &before);
+    #[cfg(unix)]
+    let _ = tmp.as_file().set_permissions(before.permissions());
     tmp.as_file().sync_all()?;
     let after = fs::metadata(source)?;
     ensure!(
@@ -308,7 +331,7 @@ fn safe_copy(source: &Path, target: &Path, verify: bool) -> Result<()> {
     tmp.persist_noclobber(crate::model::long_path(target))
         .map_err(|e| e.error)?;
     #[cfg(windows)]
-    crate::metadata::keep_hidden(target, &before);
+    crate::metadata::keep_attributes(target, &before);
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
     Ok(())
@@ -509,7 +532,7 @@ pub fn move_batch_with(
             if has_side {
                 if let Err(e) = safe_copy(&source_side, &target_side, verify) {
                     // Both are where they were: no second copy is left.
-                    let _ = fs::remove_file(&i.target);
+                    let _ = remove(&i.target);
                     return Err(e.context(format!(
                         "The keyword file (.xmp) could not be copied, so the image was not moved: {}",
                         i.source.display()
@@ -524,9 +547,9 @@ pub fn move_batch_with(
             let now = fs::metadata(&i.source).ok().and_then(|now| stamp(&now));
             if now.is_some() && now != copied_as && recopied < 3 {
                 recopied += 1;
-                fs::remove_file(&i.target)?;
+                remove(&i.target)?;
                 if has_side {
-                    fs::remove_file(&target_side)?;
+                    remove(&target_side)?;
                 }
                 continue;
             }
@@ -537,7 +560,7 @@ pub fn move_batch_with(
                 e.kind() == std::io::ErrorKind::NotFound
                     && i.source.parent().is_some_and(Path::is_dir)
             };
-            let removed = match fs::remove_file(&i.source) {
+            let removed = match remove(&i.source) {
                 Err(e) if gone(&e) => Ok(()),
                 other => other,
             };
@@ -548,9 +571,9 @@ pub fn move_batch_with(
                     if let Some(copied) = &control.copied {
                         copied(&i.target, &i.source);
                     }
-                    let _ = fs::remove_file(&i.target);
+                    let _ = remove(&i.target);
                     if has_side {
-                        let _ = fs::remove_file(&target_side);
+                        let _ = remove(&target_side);
                     }
                 }
                 return Err(anyhow::Error::new(e).context(format!(
@@ -561,7 +584,7 @@ pub fn move_batch_with(
             // Moved from here on, whatever happens to the keyword file.
             report.moved.push((i.source.clone(), i.target.clone()));
             if has_side && source_side.exists() {
-                fs::remove_file(&source_side).with_context(|| {
+                remove(&source_side).with_context(|| {
                     format!(
                         "The image was moved, but its keyword file (.xmp) could not be removed from {}",
                         source_side.display()
@@ -707,7 +730,7 @@ fn recover_journal(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<(
                 } else {
                     safe_copy(&source_side, &target_side, true)?;
                 }
-                fs::remove_file(source_side)?;
+                remove(&source_side)?;
             }
             moved.push((i.source.clone(), i.target.clone()));
             continue;
@@ -731,13 +754,13 @@ fn recover_journal(path: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<(
                 safe_copy(&source_side, &target_side, true)?;
             }
         }
-        fs::remove_file(&i.source)?;
+        remove(&i.source)?;
         moved.push((i.source.clone(), i.target.clone()));
         if source_side.exists() {
-            fs::remove_file(source_side)?;
+            remove(&source_side)?;
         }
     }
-    fs::remove_file(path)?;
+    remove(path)?;
     ensure!(
         gone.is_empty(),
         "No longer in their folder nor at the destination:\n{}",
@@ -1529,6 +1552,62 @@ mod tests {
         }];
         assert_eq!(move_batch(back, false, Conflict::Cancel).moved.len(), 1);
         assert_eq!(dates(&source), then);
+    }
+    /// The image and its keyword file.
+    fn both(path: &Path) -> [PathBuf; 2] {
+        [path.to_path_buf(), crate::metadata::sidecar(path)]
+    }
+    fn protect(path: &Path, on: bool) {
+        for path in both(path) {
+            let mut now = fs::metadata(&path).unwrap().permissions();
+            now.set_readonly(on);
+            fs::set_permissions(path, now).unwrap();
+        }
+    }
+    fn protected(path: &Path) -> [bool; 2] {
+        both(path).map(|p| fs::metadata(p).unwrap().permissions().readonly())
+    }
+    #[test]
+    fn a_write_protected_image_is_moved_and_stays_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.jpg");
+        let target = dir.path().join("to").join("b.jpg");
+        fs::create_dir(target.parent().unwrap()).unwrap();
+        for path in both(&source) {
+            fs::write(path, b"image").unwrap();
+        }
+        protect(&source, true);
+        let items = vec![MoveItem {
+            source: source.clone(),
+            target: target.clone(),
+            done: false,
+        }];
+        let report = move_batch(items, true, Conflict::Cancel);
+        assert_eq!((report.moved.len(), report.error), (1, None));
+        assert!(both(&source).iter().all(|p| !p.exists()));
+        assert_eq!(protected(&target), [true; 2]);
+        // (So that the folder of the test can be removed.)
+        protect(&target, false);
+    }
+    #[test]
+    #[ignore = "uses the Recycle Bin"]
+    fn a_write_protected_image_is_recycled_and_comes_back() {
+        let base = directories::BaseDirs::new().unwrap();
+        let dir = tempfile::tempdir_in(base.home_dir()).unwrap();
+        let image = dir.path().join("noirview-protected.jpg");
+        for path in both(&image) {
+            fs::write(path, b"image").unwrap();
+        }
+        protect(&image, true);
+        let since = chrono::Utc::now().timestamp();
+        let (done, errors) = recycle(std::slice::from_ref(&image));
+        assert_eq!((done.len(), errors), (1, vec![]));
+        assert!(both(&image).iter().all(|p| !p.exists()));
+        let (done, errors) = restore_deleted(std::slice::from_ref(&image), since);
+        assert_eq!((done.len(), errors), (1, vec![]));
+        assert_eq!(fs::read(&image).unwrap(), b"image");
+        assert_eq!(protected(&image), [true; 2]);
+        protect(&image, false);
     }
     #[cfg(windows)]
     #[test]
