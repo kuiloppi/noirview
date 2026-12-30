@@ -323,6 +323,9 @@ pub struct Engine {
     loose: HashSet<(usize, PathBuf)>,
     /// An image was gone when its turn came (deleted, or the drive is).
     vanished: bool,
+    /// Folders of images whose turn came while the watched folder was away:
+    /// listed again once it is back.
+    unseen: HashSet<(usize, PathBuf)>,
     folders: VecDeque<FolderWork>,
     /// The folders in `folders` whose images are not listed yet.
     waiting: HashSet<PathBuf>,
@@ -387,6 +390,7 @@ impl Engine {
             counters: [0; 4],
             loose: HashSet::new(),
             vanished: false,
+            unseen: HashSet::new(),
             folders: VecDeque::new(),
             waiting: HashSet::new(),
             writes: vec![vec![]; roots],
@@ -591,6 +595,7 @@ impl Engine {
                 continue;
             }
             missed.next = None;
+            self.unseen.retain(|(of, _)| *of != root);
             // Its notifications ended when it went away.
             self.source.rewatch(root);
             let check = if self.passes.contains_key(&root)
@@ -689,6 +694,21 @@ impl Engine {
             self.update(|s| s.failed += 1);
         }
     }
+    /// Whether an image is gone because its watched folder is (a drive not
+    /// there): then it is looked at when that is back.
+    fn gone_with_its_folder(&mut self, root: usize, path: &Path) -> bool {
+        let folder = &self.setup.folders[root];
+        if folder.path.exists() {
+            return false;
+        }
+        if let Some(dir) = path.parent() {
+            if self.unseen.insert((root, dir.to_path_buf())) {
+                let _ = self.state.forget_folder(folder, dir);
+                self.miss(root);
+            }
+        }
+        true
+    }
     /// Images that could not be read, now due.
     fn try_again(&mut self) {
         let now = Instant::now();
@@ -767,6 +787,9 @@ impl Engine {
                 stamp,
                 subdirs,
             } => {
+                if !self.unseen.is_empty() {
+                    self.unseen.remove(&(root, dir.clone()));
+                }
                 // Not twice in the queue (one whose images are being
                 // checked now is checked once more).
                 if self.waiting.insert(dir.clone()) {
@@ -793,6 +816,9 @@ impl Engine {
                 }
             }
             Change::Removed { root, path } => {
+                if self.gone_with_its_folder(root, &path) {
+                    return;
+                }
                 if self.failed.remove(&path).is_some() {
                     self.again.retain(|a| a.path != path);
                     self.update(|s| s.failed = s.failed.saturating_sub(1));
@@ -812,7 +838,8 @@ impl Engine {
     }
     /// Checks one image; returns whether real work (a read) was done.
     fn process(&mut self, root: usize, path: &Path) -> bool {
-        if !path.is_file() {
+        // (Asked again: the folder may have come back in between.)
+        if !path.is_file() && (self.gone_with_its_folder(root, path) || !path.is_file()) {
             self.vanished |= std::fs::symlink_metadata(path).is_err();
             self.note_result(root, path, false);
             return false;
@@ -1164,6 +1191,16 @@ impl Engine {
         }
         self.flush(true);
         self.settle_loose();
+        // Images whose turn did not come: their folders at the next start (one
+        // changed in place does not change its folder).
+        let mut left = self.source.unsettled();
+        left.extend(self.live.drain(..));
+        let left: HashSet<_> = (left.iter())
+            .filter_map(|(root, path)| Some((*root, path.parent()?)))
+            .collect();
+        for (root, dir) in left {
+            let _ = self.state.forget_folder(&self.setup.folders[root], dir);
+        }
         // Images still to be tried again: their folders at the next start.
         for again in std::mem::take(&mut self.again) {
             if let Some(dir) = again.path.parent() {
@@ -1733,6 +1770,60 @@ mod tests {
         assert!(old.describe().starts_with("2 image(s) checked, 1 thumb"));
     }
 
+    #[test]
+    fn an_image_changed_just_before_the_end_is_looked_at_by_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        std::fs::create_dir(&root).unwrap();
+        jpeg(&root.join("a.jpg"), 1);
+        let folders = folders_at(&root);
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        let start = |settle| {
+            let source = DirectorySource::with_settle(&folders, Duration::from_millis(settle));
+            let setup = setup(tmp.path(), folders.clone(), cache.clone());
+            Handle::start(setup, Box::new(source)).unwrap()
+        };
+        let handle = start(60_000);
+        wait_for(&handle.status, "first pass", |s| {
+            s.state == "watching" && s.thumbnails == 1
+        });
+        jpeg(&root.join("a.jpg"), 200);
+        // (The notice comes on another thread.)
+        std::thread::sleep(Duration::from_millis(300));
+        handle.stop();
+        let handle = start(60);
+        wait_for(&handle.status, "next start", |s| s.thumbnails == 1);
+        handle.stop();
+    }
+    /// A drive goes away between an image's change and its turn.
+    #[test]
+    fn an_image_changed_just_before_its_folder_went_away_is_looked_at_later() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("photos");
+        std::fs::create_dir(&root).unwrap();
+        jpeg(&root.join("a.jpg"), 1);
+        let folders = folders_at(&root);
+        let cache = Arc::new(ThumbnailCache::new(Some(tmp.path().join("thumbs")), 64));
+        let open = Arc::new(AtomicBool::new(true));
+        let gate = open.clone();
+        let mut s = setup(tmp.path(), folders.clone(), cache);
+        s.gate = Arc::new(move || gate.load(Ordering::Relaxed));
+        let source = DirectorySource::with_settle(&folders, Duration::from_millis(60));
+        let handle = Handle::start(s, Box::new(source)).unwrap();
+        wait_for(&handle.status, "first pass", |s| {
+            s.state == "watching" && s.thumbnails == 1
+        });
+        open.store(false, Ordering::Relaxed);
+        // In place: the folder itself does not tell of it.
+        jpeg(&root.join("a.jpg"), 200);
+        wait_for(&handle.status, "noticed", |s| s.state == "paused");
+        std::fs::rename(&root, tmp.path().join("away")).unwrap();
+        open.store(true, Ordering::Relaxed);
+        wait_for(&handle.status, "away", |s| s.state == "watching");
+        std::fs::rename(tmp.path().join("away"), &root).unwrap();
+        wait_for(&handle.status, "back", |s| s.thumbnails == 2);
+        handle.stop();
+    }
     #[test]
     fn a_closed_gate_pauses_the_work_and_stop_ends_it() {
         let tmp = tempfile::tempdir().unwrap();

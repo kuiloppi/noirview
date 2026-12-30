@@ -13,6 +13,10 @@ on:
       tests:
         description: The tests, at the same time
         default: "random_use_keeps random_use_of_the_settings damage_to_its_own_files marks_changed_elsewhere several_windows watched_folders_changed"
+      journal:
+        description: Watched folders by the change journal, its service installed for the run
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -27,6 +31,21 @@ jobs:
           cache-on-failure: true
       - name: Build
         run: cargo test --locked --no-run --bin noirview
+      - name: Change journal service
+        if: inputs.journal
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin noirview-usn
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = "target/release/noirview-usn.exe"
+          & $exe --install --user ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          for ($i = 0; $i -lt 30; $i++) {
+            & $exe --probe C:
+            if (-not $LASTEXITCODE) { "NOIRVIEW_FUZZ_JOURNAL=service" >> $env:GITHUB_ENV; exit 0 }
+            Start-Sleep -Milliseconds 500
+          }
+          throw "the service does not answer"
       - name: Random use
         shell: pwsh
         env:

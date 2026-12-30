@@ -526,6 +526,12 @@ impl ChangeSource for HybridSource {
         self.poll_live(&mut out);
         out
     }
+    fn unsettled(&mut self) -> Vec<(usize, PathBuf)> {
+        // Those live from the journal are after the position stored.
+        let mut left = self.directory.unsettled();
+        left.retain(|(root, _)| !self.live.contains_key(root));
+        left
+    }
     fn wait(&self, timeout: Duration) {
         let timeout = if self.live.is_empty() && self.live_files.is_empty() && self.lost.is_empty()
         {
@@ -545,7 +551,11 @@ impl ChangeSource for HybridSource {
             let _ = state.set_fact(&key, &format!("{}:{}", position.0, position.1));
         }
         // Follow the journal while idle, a minute behind: anything older
-        // has had time to be noticed live and checked.
+        // has had time to be noticed live and checked (not while a change
+        // still waits to settle).
+        if !self.live_files.is_empty() {
+            return;
+        }
         let every = self.lag.min(Duration::from_secs(10));
         if self.last_idle.is_some_and(|t| t.elapsed() < every) {
             return;

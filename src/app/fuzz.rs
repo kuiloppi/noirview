@@ -907,6 +907,12 @@ impl World {
             let root = self.dir.path().display().to_string();
             let text = text.replace(&root, "");
             let kind = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+            // (One that is not there is not told of as a failure.)
+            let gone = ["No such file", "cannot find the file"];
+            assert!(
+                !text.contains("in NoirView only") || !gone.iter().any(|g| text.contains(g)),
+                "{text}"
+            );
             // A mark from a backup went after its renamed image: in the
             // library only, until "Save the marks made so far".
             self.cancelled |= text.starts_with("Preserved marks for");
@@ -2658,9 +2664,17 @@ impl Windows {
                         .note(format!("window {} restores {path:?}", self.name));
                     self.w.v.restore_backup(path.clone());
                     // From here on each image has the mark it had then, or
-                    // one given since.
+                    // one given since (or on its way from another window).
                     self.w.restored = true;
                     self.marks.clear();
+                    for other in &self.others {
+                        for path in other.v.mark_pending.keys() {
+                            if let Some(id) = self.w.id(path) {
+                                let given = self.marks.entry(id).or_default();
+                                given.insert(other.name, other.v.lib.mark(path));
+                            }
+                        }
+                    }
                     while self.w.v.busy {
                         self.w.run(vec![]);
                         std::thread::sleep(Duration::from_millis(3));

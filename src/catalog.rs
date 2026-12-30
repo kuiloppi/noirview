@@ -398,9 +398,11 @@ impl Catalog {
                 "INSERT INTO folders(path) VALUES(?1) ON CONFLICT(path) DO NOTHING",
             )?;
             let mut folder_id = tx.prepare_cached("SELECT id FROM folders WHERE path=?1")?;
+            // (Another window, or the background watching, may have added one
+            // since the rows were asked for: it stays as it is.)
             let mut insert = tx.prepare_cached(
                 "INSERT INTO images(folder,name,size,modified,keywords_current,tags,created)
-                VALUES(?1,?2,?3,?4,0,'[]',?5)",
+                VALUES(?1,?2,?3,?4,0,'[]',?5) ON CONFLICT(folder,name) DO NOTHING",
             )?;
             let mut set_created = tx.prepare_cached("UPDATE images SET created=?2 WHERE id=?1")?;
             let mut replaced =
@@ -429,14 +431,13 @@ impl Catalog {
                                 id
                             }
                         };
-                        insert.execute(params![
+                        added += insert.execute(params![
                             id,
                             name,
                             as_i64(stamp.size),
                             stamp.modified_ns,
                             born
                         ])?;
-                        added += 1;
                     }
                 }
             }
@@ -1089,6 +1090,38 @@ mod tests {
     }
     fn paths(found: &[(u32, Vec<u8>)]) -> BTreeSet<PathBuf> {
         found.iter().map(|(_, p)| path_of(p.clone())).collect()
+    }
+    /// The window and the background watching, or two windows, list the same
+    /// new folder at the same moment.
+    #[test]
+    fn a_folder_listed_twice_at_once_is_catalogued_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut both = [catalog(dir.path()), catalog(dir.path())];
+        let stamp = Stamp {
+            size: 1,
+            modified_ns: Some(1),
+        };
+        for round in 0..60 {
+            let folder = dir.path().join(format!("{round}"));
+            let listed: Vec<_> = (0..40)
+                .map(|i| (folder.join(format!("{i}.jpg")), stamp, Some(1)))
+                .collect();
+            let begin = std::sync::Barrier::new(2);
+            let added: usize = std::thread::scope(|s| {
+                let threads = both.each_mut().map(|c| {
+                    let (begin, folder, listed) = (&begin, &folder, &listed);
+                    s.spawn(move || {
+                        begin.wait();
+                        c.reconcile_listing(folder, Depth::Children, listed)
+                    })
+                });
+                (threads.into_iter())
+                    .map(|t| t.join().unwrap().unwrap().0)
+                    .sum()
+            });
+            assert_eq!(added, 40);
+            assert_eq!(both[0].ids(&folder, Depth::Children).unwrap().len(), 40);
+        }
     }
     #[test]
     fn a_store_that_fails_in_the_middle_leaves_no_stale_keyword_ids() {

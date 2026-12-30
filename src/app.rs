@@ -7041,7 +7041,7 @@ impl Viewer {
                             .map_err(Some)
                         }
                         .map_err(|e: Option<anyhow::Error>| {
-                            e.map_or(
+                            let mut error = e.map_or(
                                 TagError {
                                     message: String::new(),
                                     replaced: false,
@@ -7051,7 +7051,13 @@ impl Viewer {
                                     replaced: (e.downcast_ref::<metadata::ImageReplaced>())
                                         .is_some(),
                                 },
-                            )
+                            );
+                            // Renamed or deleted by another program as its mark
+                            // was being written: as one gone before that.
+                            if change.is_mark() && !p.is_file() {
+                                error.message.clear();
+                            }
+                            error
                         });
                         drop(turn);
                         control.processed.fetch_add(1, Ordering::SeqCst);
@@ -21989,6 +21995,60 @@ mod tests {
         assert!(!v.lib.photos.contains_key(&old));
         assert!(!v.lib.photos.get(&copy).is_some_and(|m| m.favorite));
         assert_eq!(v.visible.len(), 1);
+        v.writer.take().unwrap().shutdown();
+    }
+    #[test]
+    fn a_mark_goes_into_an_image_renamed_just_as_it_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::model::real_path(dir.path()).join("images");
+        std::fs::create_dir(&root).unwrap();
+        let (old, new) = (root.join("old.jpg"), root.join("renamed.jpg"));
+        std::fs::write(&old, include_bytes!("../tests/fixtures/iptc-keywords.jpg")).unwrap();
+        let store = Store {
+            path: dir.path().join("data/library.json"),
+            exe_dir: dir.path().into(),
+        };
+        let mut lib = Library::default();
+        lib.photos.entry(old.clone()).or_default().favorite = true;
+        store.save(&lib).unwrap();
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.lib = store.load().unwrap();
+        v.store = Some(store.clone());
+        v.persist_allowed = true;
+        let tx = v.tx.clone();
+        v.writer = Some(StateWriter::new(store, move |n| {
+            let _ = tx.send(Event::State(n));
+        }));
+        v.open(root);
+        let pump = |v: &mut Viewer, what: &str, check: &dyn Fn(&Viewer) -> bool| {
+            let end = Instant::now() + Duration::from_secs(15);
+            while !check(v) {
+                v.poll(&ctx);
+                v.retire.pump();
+                v.begin_open();
+                v.poll_folder(&ctx);
+                v.queue_identity(&ctx);
+                v.poll_view(&ctx);
+                if let Some((said, _)) = &v.toast {
+                    assert!(!said.contains("in NoirView only"), "{said}");
+                }
+                assert!(Instant::now() < end, "never: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        pump(&mut v, "opened", &|v| {
+            let known = v.lib.photos.get(&old).is_some_and(|m| m.identity.is_some());
+            known && v.last_index.is_some() && !v.identity_inflight && !v.view_pending
+        });
+        *metadata::RENAMED_WHILE_MARKED.lock().unwrap() = Some((old.clone(), new.clone()));
+        v.mark_paths(std::slice::from_ref(&old), true, true);
+        pump(&mut v, "in the renamed image", &|v| {
+            let now = metadata::read_all(&new).ok().and_then(|now| now.rating);
+            now == Some(Mark::Elite.rating()) && v.lib.mark(&new) == Some(Mark::Elite)
+        });
+        assert!(!old.exists());
+        assert_eq!(v.lib.mark(&old), None);
         v.writer.take().unwrap().shutdown();
     }
     #[test]

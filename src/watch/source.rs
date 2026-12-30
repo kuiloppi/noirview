@@ -71,6 +71,11 @@ pub trait ChangeSource: Send {
     /// Live changes that have settled (a file being copied is reported once
     /// it has been quiet for a moment).
     fn take_live(&mut self) -> Vec<Change>;
+    /// At the end: images changed too late to be handed over, unless the next
+    /// start is told of them anyway.
+    fn unsettled(&mut self) -> Vec<(usize, PathBuf)> {
+        vec![]
+    }
     /// Sleep until a live change may be due, at most `timeout`.
     fn wait(&self, timeout: Duration);
     /// Whether the daily full check is needed for this folder (a continuous
@@ -574,6 +579,12 @@ impl ChangeSource for DirectorySource {
             }
         }
         out
+    }
+    fn unsettled(&mut self) -> Vec<(usize, PathBuf)> {
+        let mut inbox = self.inbox.0.lock().unwrap();
+        (inbox.files.drain())
+            .filter_map(|(path, _)| Some((root_of(&self.roots, &path)?, path)))
+            .collect()
     }
     fn wait(&self, timeout: Duration) {
         let (lock, wake) = &*self.inbox;

@@ -886,6 +886,11 @@ pub enum Wrote {
     /// the name right after.)
     Image(Option<String>),
 }
+/// For a test: an image that another program renames just as a mark is being
+/// written into it.
+#[cfg(test)]
+pub static RENAMED_WHILE_MARKED: std::sync::Mutex<Option<(PathBuf, PathBuf)>> =
+    std::sync::Mutex::new(None);
 /// Favorite/Elite as the image's rating (`xmp:Rating`; none: 0, if the image
 /// has one of those). What the image says then, and whether it was written:
 /// one that says so already is not touched.
@@ -906,7 +911,16 @@ pub fn write_mark(path: &Path, mark: Option<crate::ratings::Mark>) -> Result<(Fo
         tags: None,
         rating: Some(rating),
     };
-    let wrote = write_with_check(path, edit, || {})?;
+    let wrote = write_with_check(path, edit, || {
+        #[cfg(test)]
+        if let Some((_, to)) = RENAMED_WHILE_MARKED
+            .lock()
+            .unwrap()
+            .take_if(|(from, _)| from == path)
+        {
+            fs::rename(path, to).unwrap();
+        }
+    })?;
     let rating = Some(rating);
     Ok((Found { rating, ..now }, wrote))
 }
