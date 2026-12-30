@@ -606,13 +606,18 @@ fn write_mark(connection: &Connection, id: &str, record: Option<&MarkRecord>) ->
     }
     Ok(())
 }
-/// The Favorite/Elite that the library has for the image at `path`.
-fn saved_mark(connection: &Connection, path: &Path) -> Result<Option<Mark>> {
-    let mut query = connection.prepare_cached("SELECT favorite,elite FROM images WHERE path=?1")?;
-    let mark = query.query_row([serde_json::to_string(path)?], |r| {
-        Ok(Mark::new(r.get(0)?, r.get(1)?))
-    });
-    Ok(mark.optional()?.flatten())
+/// The Favorite/Elite that the library has for the image at `path`, and the
+/// one the image was last known to say itself.
+fn saved_marks(connection: &Connection, path: &Path) -> Result<(Option<Mark>, Option<Mark>)> {
+    if !crate::model::savable(path) {
+        return Ok((None, None));
+    }
+    let path = serde_json::to_string(path)?;
+    let mut mark = connection.prepare_cached("SELECT favorite,elite FROM images WHERE path=?1")?;
+    let mark = mark.query_row([&path], |r| Ok(Mark::new(r.get(0)?, r.get(1)?)));
+    let mut known = connection.prepare_cached("SELECT rating FROM image_ratings WHERE path=?1")?;
+    let known = known.query_row([&path], |r| Ok(Mark::from_rating(r.get(0)?)));
+    Ok((mark.optional()?.flatten(), known.optional()?.flatten()))
 }
 /// The mark the image at `path` was last known to say itself.
 fn write_rating(connection: &Connection, path: &Path, mark: Option<Mark>) -> Result<()> {
@@ -818,8 +823,8 @@ struct Patch {
     known: BTreeMap<PathBuf, Option<Mark>>,
     /// Images whose mark was taken off.
     taken_off: BTreeSet<PathBuf>,
-    /// Images written again, their marks as they were (`Photos::rewritten`).
-    rewritten: BTreeSet<PathBuf>,
+    /// Images whose marks are as they were saved (`Photos::marks_kept`).
+    marks_kept: BTreeSet<PathBuf>,
     /// Files no longer needed once this is saved (the keyword queue whose
     /// rewritten images' marks are in it).
     remove: Vec<PathBuf>,
@@ -828,7 +833,7 @@ impl Patch {
     fn capture(&mut self, library: &mut Library) {
         library.sync_marks(None);
         self.header = Some(library.header());
-        let rewritten = std::mem::take(&mut library.photos.rewritten);
+        let marks_kept = std::mem::take(&mut library.photos.marks_kept);
         let photos = library.photos.take_changes();
         let marks = library.tracked_marks.take_changes();
         let records = marks.values().flatten().map(|record| &record.path);
@@ -836,7 +841,7 @@ impl Patch {
             (self.known).insert(path.clone(), library.ratings.get(path));
         }
         self.taken_off.append(&mut library.photos.taken_off);
-        self.merge_photos(photos, &rewritten);
+        self.merge_photos(photos, &marks_kept);
         self.marks.extend(marks);
         self.ratings.extend(library.ratings.take_changes());
     }
@@ -869,18 +874,30 @@ impl Patch {
     fn is_empty(&self) -> bool {
         self.photos.is_empty() && self.marks.is_empty() && self.ratings.is_empty()
     }
-    /// An image only written again here has the mark that another window has
-    /// `saved` for it since: nothing of it is to be saved from here.
-    fn let_go_of_older(&mut self, saved: impl Fn(&Path) -> Result<Option<Mark>>) -> Result<()> {
-        let mut older = Vec::new();
-        for path in &self.rewritten {
-            let mark = self.photos.get(path).and_then(Option::as_ref);
-            if mark.and_then(Mark::of) != saved(path)? {
+    /// What waits here against what another window has `saved` since (each
+    /// image's mark, and the one it is known to have in itself). An image
+    /// whose mark was not changed here (`marks_kept`) has the mark saved:
+    /// nothing of it is to be saved from here. A mark changed here goes with
+    /// what the image was known to say then: it tells the rest when read.
+    fn let_go_of_older(
+        &mut self,
+        saved: impl Fn(&Path) -> Result<(Option<Mark>, Option<Mark>)>,
+    ) -> Result<()> {
+        let (mut older, mut known) = (Vec::new(), Vec::new());
+        for (path, meta) in &self.photos {
+            let (mark, says) = saved(path)?;
+            if self.marks_kept.contains(path) && meta.as_ref().and_then(Mark::of) != mark {
                 older.push(path.clone());
+            } else if !self.ratings.contains_key(path) {
+                let then = self.known.get(path).copied().flatten();
+                if then != says {
+                    known.push((path.clone(), then));
+                }
             }
         }
+        self.ratings.extend(known);
         for path in older {
-            self.rewritten.remove(&path);
+            self.marks_kept.remove(&path);
             self.photos.remove(&path);
             self.ratings.remove(&path);
             (self.marks).retain(|_, record| record.as_ref().is_none_or(|r| r.path != path));
@@ -906,7 +923,7 @@ impl Patch {
         if newer.header.is_some() {
             self.header = newer.header;
         }
-        self.merge_photos(newer.photos, &newer.rewritten);
+        self.merge_photos(newer.photos, &newer.marks_kept);
         self.marks.extend(newer.marks);
         self.ratings.extend(newer.ratings);
         self.known.extend(newer.known);
@@ -916,13 +933,13 @@ impl Patch {
     fn merge_photos(
         &mut self,
         photos: BTreeMap<PathBuf, Option<PhotoMeta>>,
-        rewritten: &BTreeSet<PathBuf>,
+        marks_kept: &BTreeSet<PathBuf>,
     ) {
         for (path, mut meta) in photos {
-            if !rewritten.contains(&path) {
-                self.rewritten.remove(&path);
+            if !marks_kept.contains(&path) {
+                self.marks_kept.remove(&path);
             } else if !self.photos.contains_key(&path) {
-                self.rewritten.insert(path.clone());
+                self.marks_kept.insert(path.clone());
             }
             if let Some(new) = meta.as_mut() {
                 if new.rebound_from.is_none() {
@@ -1181,7 +1198,8 @@ impl StateWriter {
                     let closing = matches!(request.action, Action::Flush);
                     if other && !closing && watched.changed(&store) {
                         if let Ok(mut library) = load(&store) {
-                            let _ = pending.let_go_of_older(|path| Ok(library.mark(path)));
+                            let _ = pending
+                                .let_go_of_older(|p| Ok((library.mark(p), library.ratings.get(p))));
                             pending.lay_on(&mut library);
                             notify(Notice::Marks(Box::new(library), serial));
                         }
@@ -1256,7 +1274,7 @@ impl StateWriter {
                                 notify(Notice::Elsewhere(there.clone()));
                             }
                         }
-                        pending.let_go_of_older(|path| saved_mark(&library, path))?;
+                        pending.let_go_of_older(|path| saved_marks(&library, path))?;
                         *connection = Some(library);
                     }
                     if let (Some(there), Some(mine)) = (&elsewhere, &mut pending.header) {
@@ -1376,6 +1394,10 @@ impl StateWriter {
                 bail!("State writer stopped; changes could not be saved")
             }
         }
+    }
+    /// The next request would be refused (`WriterBusy`).
+    pub fn is_busy(&self) -> bool {
+        self.tx.is_full()
     }
     pub fn save(&mut self, library: &mut Library) -> Result<()> {
         self.request(library, Action::Save)
@@ -2284,6 +2306,69 @@ mod tests {
             assert_eq!(marks(&store.load().unwrap()), expected, "{way}");
         }
     }
+    /// An image without a mark was deleted in a waiting window; it is back,
+    /// and another window marks it. A mark changed in the waiting window
+    /// stays, but not what is known of the image without it: the image is
+    /// read again, and says what the other window has written into it.
+    #[test]
+    fn a_deleted_image_that_is_back_has_the_mark_another_window_gives_it() {
+        let paths = ["plain.jpg", "marked.jpg", "here.jpg"].map(Path::new);
+        let [plain, marked, here] = paths;
+        let (elite, favorite) = (Some(Mark::Elite), Some(Mark::Favorite));
+        let marks = |lib: &Library| paths.map(|p| (lib.mark(p), lib.ratings.get(p)));
+        let expected = [(elite, elite), (None, None), (favorite, None)];
+        for asked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let (mut first, first_rx) = writer(&store);
+            let mut one = Library::default();
+            for (n, path) in paths.into_iter().enumerate() {
+                one.photos.entry(path.into()).or_default().identity = Some(format!("{n}"));
+            }
+            one.set_mark(marked, favorite);
+            one.ratings.set(marked, favorite);
+            first.save(&mut one).unwrap();
+            saved(&first_rx, false).unwrap();
+            let (mut second, second_rx) = writer(&store);
+            let mut two = store.load().unwrap();
+            for path in [plain, marked] {
+                two.photos.remove(path);
+                two.ratings.set(path, None);
+            }
+            two.set_mark(here, favorite);
+            if asked {
+                second.save(&mut two).unwrap();
+                while !matches!(
+                    second_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                    Notice::OtherWindow { .. }
+                ) {}
+            }
+            for path in paths {
+                one.set_mark(path, elite);
+                one.ratings.set(path, elite);
+            }
+            first.save(&mut one).unwrap();
+            saved(&first_rx, false).unwrap();
+            if !asked {
+                let (_, again) = two.follow_marks(store.load().unwrap());
+                assert_eq!(marks(&two), expected);
+                assert!(again.contains(&here.to_path_buf()), "{again:?}");
+            }
+            first.shutdown();
+            second.flush(&mut two).unwrap();
+            while !matches!(
+                second_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                Notice::Saved(Ok(()), true)
+            ) {}
+            second.shutdown();
+            let mut after = store.load().unwrap();
+            assert_eq!(marks(&after), expected, "{asked}");
+            for path in [marked, here] {
+                assert!(after.rating_read(path, Some(5)));
+                assert_eq!(after.mark(path), elite);
+            }
+        }
+    }
     #[test]
     fn keyword_copies_go_after_a_backup_and_the_marks_stay_byte_for_byte() {
         let dir = tempfile::tempdir().unwrap();
@@ -2597,6 +2682,7 @@ mod tests {
         lib.settings.music = vec![bad.clone(), "/x/a.mp3".into()];
         lib.last_deletion = Some(crate::model::Deletion {
             at: 1,
+            known: vec![(bad.clone(), Mark::Favorite)],
             items: vec![(bad, None)],
         });
         writer.flush(&mut lib).unwrap();

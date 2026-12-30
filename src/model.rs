@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod scale_bench;
 pub(crate) mod view_build;
+use crate::ratings::Mark;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -262,10 +263,10 @@ pub struct Photos {
     records: BTreeMap<PathBuf, PhotoMeta>,
     #[serde(skip)]
     changed: BTreeSet<PathBuf>,
-    /// Those of them whose file only was written again: their marks are as
-    /// they were saved.
+    /// Those of them whose marks are as they were saved: the file was written
+    /// again, or an image without a mark was deleted.
     #[serde(skip)]
-    pub(crate) rewritten: BTreeSet<PathBuf>,
+    pub(crate) marks_kept: BTreeSet<PathBuf>,
     #[serde(skip)]
     pub(crate) marks_dirty: BTreeSet<PathBuf>,
     /// Images that had a mark, and have it no more (since the last save).
@@ -282,7 +283,7 @@ impl Deref for Photos {
 }
 impl Photos {
     pub fn entry(&mut self, path: PathBuf) -> Entry<'_, PathBuf, PhotoMeta> {
-        self.rewritten.remove(&path);
+        self.marks_kept.remove(&path);
         self.changed.insert(path.clone());
         self.marks_dirty.insert(path.clone());
         self.records.entry(path)
@@ -290,20 +291,25 @@ impl Photos {
     /// The record of an image whose file changes, and not its marks.
     pub fn file_of(&mut self, path: PathBuf) -> &mut PhotoMeta {
         if self.changed.insert(path.clone()) {
-            self.rewritten.insert(path.clone());
+            self.marks_kept.insert(path.clone());
         }
         self.marks_dirty.insert(path.clone());
         self.records.entry(path).or_default()
     }
     pub fn insert(&mut self, path: PathBuf, meta: PhotoMeta) -> Option<PhotoMeta> {
-        self.rewritten.remove(&path);
+        self.marks_kept.remove(&path);
         self.changed.insert(path.clone());
         self.marks_dirty.insert(path.clone());
         self.records.insert(path, meta)
     }
     pub fn remove(&mut self, path: &Path) -> Option<PhotoMeta> {
-        self.rewritten.remove(path);
-        self.changed.insert(path.into());
+        let marked = self.records.get(path).and_then(Mark::of).is_some();
+        if marked {
+            self.marks_kept.remove(path);
+            self.changed.insert(path.into());
+        } else if self.changed.insert(path.into()) {
+            self.marks_kept.insert(path.into());
+        }
         if let Some(id) = self.records.get(path).and_then(|m| m.identity.clone()) {
             self.removed_marks.push((path.into(), id));
         }
@@ -354,8 +360,8 @@ impl Photos {
         }
     }
     /// As they are `saved` (another window saves them), but for those changed
-    /// here since. Returns whether any mark differs, and the images written
-    /// again here whose marks the other has changed.
+    /// here since. Returns whether any mark differs, and the images of those
+    /// (`marks_kept`) whose marks the other has changed.
     pub fn follow(&mut self, mut saved: Self) -> (bool, Vec<PathBuf>) {
         let none = PhotoMeta::default();
         let other = differences(&self.records, &saved.records, |a, b| {
@@ -366,12 +372,12 @@ impl Photos {
         for path in other {
             let saved = saved.records.remove(&path).unwrap_or_default();
             if self.changed.contains(&path) {
-                let mark = self.records.get(&path).and_then(crate::ratings::Mark::of);
-                if !self.rewritten.contains(&path) || mark == crate::ratings::Mark::of(&saved) {
+                let mark = self.records.get(&path).and_then(Mark::of);
+                if !self.marks_kept.contains(&path) || mark == Mark::of(&saved) {
                     continue;
                 }
                 self.changed.remove(&path);
-                self.rewritten.remove(&path);
+                self.marks_kept.remove(&path);
                 newer.push(path.clone());
             }
             let mut mine = self.records.remove(&path).unwrap_or_default();
@@ -395,6 +401,10 @@ impl Photos {
         });
         before - self.records.len()
     }
+    /// The images changed here since the last save.
+    pub fn changed(&self) -> impl Iterator<Item = &PathBuf> {
+        self.changed.iter()
+    }
     /// What is known of `path` here is saved again (the library has something
     /// else).
     pub fn save_again(&mut self, path: &Path) {
@@ -402,7 +412,7 @@ impl Photos {
     }
     pub fn clear_changes(&mut self) {
         self.changed.clear();
-        self.rewritten.clear();
+        self.marks_kept.clear();
         self.marks_dirty.clear();
         self.removed_marks.clear();
         self.taken_off.clear();
@@ -2263,6 +2273,8 @@ pub struct Deletion {
     pub at: i64,
     /// The images, with what NoirView knew of them (keywords, marks).
     pub items: Vec<(PathBuf, Option<PhotoMeta>)>,
+    /// The mark that they were known to have in themselves.
+    pub known: Vec<(PathBuf, crate::ratings::Mark)>,
 }
 /// Whether NoirView can write the path down (text in the library): a name
 /// that is not valid Unicode, as some unpacking tools make, cannot be.
@@ -2288,6 +2300,7 @@ impl Library {
         self.last_library.retain(|p| savable(p));
         if let Some(deletion) = &mut self.last_deletion {
             deletion.items.retain(|(p, _)| savable(p));
+            deletion.known.retain(|(p, _)| savable(p));
         }
         self.last_round = self.last_round.take().filter(|r| savable(&r.folder));
         if let Some(round) = &mut self.last_round {

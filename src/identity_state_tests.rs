@@ -579,3 +579,27 @@ fn keywords_written_in_an_image_just_put_in_place_do_not_bring_it_the_mark() {
         assert_eq!(db.marks_aside([&a].into_iter()).len(), usize::from(another));
     }
 }
+/// An image moved away in one window, marked anew there and moved back in
+/// another: the file's record there has the mark from before.
+#[test]
+fn a_mark_given_since_is_newer_than_the_files_record_at_the_same_place() {
+    let (_dir, store, a, mut lib, mut w, rx) = setup();
+    let id = lib.photos[&a].identity.clone().unwrap();
+    assert!(lib.photos[&a].elite);
+    let meta = lib.photos.entry(a.clone()).or_default();
+    (meta.elite, meta.identity) = (false, None);
+    lib.sync_marks(None);
+    assert!(lib.tracked_marks.get(&id).unwrap().elite, "as it was");
+    let plan = identity::plan(&lib, snapshot(&[&a]));
+    plan.apply(&mut lib).unwrap();
+    let right = |lib: &Library| {
+        assert_eq!(lib.mark(&a), Some(crate::ratings::Mark::Favorite));
+        assert_eq!(lib.photos[&a].identity.as_ref(), Some(&id));
+        let record = lib.tracked_marks.get(&id).unwrap();
+        assert!(record.favorite && !record.elite);
+    };
+    right(&lib);
+    flush(&mut w, &mut lib, &rx);
+    w.shutdown();
+    right(&store.load().unwrap());
+}

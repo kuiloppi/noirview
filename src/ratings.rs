@@ -133,7 +133,18 @@ impl Library {
         for path in newer {
             self.ratings.changed.remove(&path);
         }
-        (differs, self.ratings.follow(saved.ratings))
+        // A mark changed here goes with what the image was known to say then:
+        // it may say what the other window has made of it, and tells when read.
+        let mut again = Vec::new();
+        for path in self.photos.changed() {
+            if self.ratings.get(path) != saved.ratings.get(path)
+                && self.ratings.changed.insert(path.clone())
+            {
+                again.push(path.clone());
+            }
+        }
+        again.extend(self.ratings.follow(saved.ratings));
+        (differs, again)
     }
     /// `path` was read, with this rating of its own (none: it has none).
     /// Returns whether its Favorite/Elite changed.

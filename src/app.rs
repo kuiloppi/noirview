@@ -743,6 +743,8 @@ impl TagControl {
         self.paused.load(Ordering::SeqCst) && !self.writing.load(Ordering::SeqCst)
     }
 }
+/// How long closing waits for the library's writer without a question.
+const CLOSE_WAIT: Duration = Duration::from_secs(15);
 /// The queued keyword saves, kept on disk while they are written so that
 /// saves paused, cut off or left when NoirView closed go on at the next start.
 /// Favorite/Elite saved to at least so many images is told.
@@ -3598,6 +3600,8 @@ pub struct Viewer {
     tag_jobs: Option<std::sync::mpsc::Sender<TagJob>>,
     /// Closing waits for the queued saves.
     close_when_saved: bool,
+    /// Closing waits for the library's writer (a slow disk) since then.
+    close_waits: Option<Instant>,
     /// When Windows told that it is ending the session.
     session_end: Option<Instant>,
     /// The closing notice was put away (closing still waits).
@@ -3995,6 +3999,8 @@ pub struct Viewer {
     delete_area_revision: u64,
     move_area_revision: u64,
     next_backup_attempt: Instant,
+    /// The backup being made comes from *Back up now*.
+    backup_asked: bool,
     closing: bool,
     close_allowed: bool,
     initial_cli: Option<PathBuf>,
@@ -4129,6 +4135,7 @@ impl Viewer {
             tag_pending: HashMap::new(),
             tag_jobs: None,
             close_when_saved: false,
+            close_waits: None,
             session_end: None,
             close_notice_hidden: false,
             save_note_preview: false,
@@ -4347,6 +4354,7 @@ impl Viewer {
             delete_area_revision: 0,
             move_area_revision: 0,
             next_backup_attempt: Instant::now(),
+            backup_asked: false,
             closing: false,
             close_allowed: false,
             initial_cli,
@@ -6339,6 +6347,9 @@ impl Viewer {
                                 .iter()
                                 .map(|p| (p.clone(), self.lib.photos.get(p).cloned()))
                                 .collect(),
+                            known: (done.iter())
+                                .filter_map(|p| Some((p.clone(), self.lib.ratings.get(p)?)))
+                                .collect(),
                         });
                     }
                     for p in &done {
@@ -6465,11 +6476,7 @@ impl Viewer {
                 }
                 Event::State(Notice::Saved(result, flushing)) => match result {
                     Ok(()) => {
-                        self.other_window = false;
-                        if std::mem::replace(&mut self.library_held, false) {
-                            // The marks of images renamed meanwhile.
-                            self.identity_pending = true;
-                        }
+                        self.library_is_here();
                         if flushing && self.closing {
                             self.finish_close(ctx);
                         }
@@ -6516,6 +6523,7 @@ impl Viewer {
                     self.backup_busy = false;
                     match result {
                         Ok(written) => {
+                            self.library_is_here();
                             // The backup exists: a scheduled one is done even
                             // if its copy elsewhere could not be written.
                             if let Some(slot) = slot {
@@ -6536,6 +6544,18 @@ impl Viewer {
                                 Some(problem) => {
                                     self.tell(Dialog::Error(format!("{saved}\n\n{problem}")))
                                 }
+                            }
+                        }
+                        // The window that has the library makes the backups.
+                        Err(e) if e == crate::state::OTHER_WINDOW => {
+                            self.library_held = true;
+                            self.dirty = true;
+                            if self.closing {
+                                self.flush_before_close(ctx);
+                            } else if self.backup_asked {
+                                self.tell(Dialog::Error(format!(
+                                    "{e}. Make the backup in that window, or close it first."
+                                )));
                             }
                         }
                         Err(e) => {
@@ -6734,6 +6754,13 @@ impl Viewer {
                                 meta.tags = there.tags.clone();
                             }
                         }
+                        // What was there before (this one itself, moved away
+                        // in another window and back here?) tells its mark
+                        // itself, wherever it is found.
+                        let before = self.lib.mark(&b);
+                        if before.is_some() && self.lib.ratings.get(&b) == before {
+                            self.lib.photos.remove(&b);
+                        }
                         self.lib.photos.insert(b.clone(), meta);
                         self.lib.ratings.set(&b, known);
                     }
@@ -6831,10 +6858,15 @@ impl Viewer {
     fn handle_close(&mut self, ctx: &egui::Context) {
         self.keep_tag_progress(false);
         let working = self.session_ends() && (self.busy || self.backup_busy);
+        // For a while only: then the user is told, and chooses.
+        let saving = self.writer.as_ref().is_some_and(|w| w.is_busy());
+        self.close_waits = self.close_waits.filter(|_| saving);
+        let saving = saving && self.close_waits.is_none_or(|t| t.elapsed() < CLOSE_WAIT);
         // Saved, or paused between two files (the rest goes on at the next
         // start): the close asked for goes ahead.
         if self.close_when_saved
             && !working
+            && !saving
             && (self.tag_saving.is_none() || self.tag_control.idle())
         {
             self.close_when_saved = false;
@@ -6861,6 +6893,13 @@ impl Viewer {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.close_when_saved = true;
                 self.close_notice_hidden = false;
+            } else if saving {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_when_saved = true;
+                if self.close_waits.is_none() {
+                    self.close_waits = Some(Instant::now());
+                    self.notify("NoirView closes when its library is saved");
+                }
             } else if self.lib.settings.backup_exit
                 && self.persist_allowed
                 && self.writer.is_some()
@@ -7773,17 +7812,19 @@ impl Viewer {
                     self.lib.photos.insert(path.clone(), meta.clone());
                 }
             }
+            for (path, mark) in &deletion.known {
+                if back.contains(path) {
+                    self.lib.ratings.set(path, Some(*mark));
+                }
+            }
             // What could not be restored can be tried again.
             deletion.items.retain(|(p, _)| !back.contains(p));
+            deletion.known.retain(|(p, _)| !back.contains(p));
             if deletion.items.is_empty() {
                 self.lib.last_deletion = None;
             }
             // One marked just before it was deleted may not say so yet.
-            let marked: Vec<PathBuf> = (done.iter())
-                .filter(|p| self.lib.mark(p).is_some())
-                .cloned()
-                .collect();
-            self.save_marks(&marked);
+            self.save_marks(&done);
         }
         let mut added = vec![];
         for p in &done {
@@ -7806,6 +7847,8 @@ impl Viewer {
             self.sort_files();
         }
         self.folders.joined(added);
+        // Another window may have marked them last: the images themselves tell.
+        self.folders.look_again(done.clone());
         self.rebuild();
         self.changed();
         if !done.is_empty() {
@@ -8426,6 +8469,14 @@ impl Viewer {
             }
         }
     }
+    /// Something was saved: no other window has the library.
+    fn library_is_here(&mut self) {
+        self.other_window = false;
+        if std::mem::replace(&mut self.library_held, false) {
+            // The marks of images renamed meanwhile.
+            self.identity_pending = true;
+        }
+    }
     fn backup(&mut self, slot: Option<String>) {
         if self.backup_busy {
             return;
@@ -8434,6 +8485,7 @@ impl Viewer {
             self.notify("Restore a valid backup before saving this library");
             return;
         }
+        self.backup_asked = slot.is_none() && !self.closing;
         let slot = slot.or_else(|| storage::due_slot(&self.lib, chrono::Local::now()));
         let Some(writer) = &mut self.writer else {
             return;
@@ -21495,6 +21547,7 @@ impl eframe::App for Viewer {
             && !self.busy
             && !self.view_pending
             && Instant::now() >= self.next_backup_attempt
+            && !self.library_held
         {
             if let Some(slot) = storage::due_slot(&self.lib, chrono::Local::now()) {
                 if self.dialog.is_none() {
@@ -22834,6 +22887,45 @@ mod tests {
         v.restored(vec![b.clone()], vec![]);
         assert!(v.lib.last_deletion.is_none());
     }
+    /// A restored image is not written with the mark this window knew of,
+    /// unless that mark had not been written yet: what the image says itself
+    /// (another window may have marked it last) is newer.
+    #[test]
+    fn a_restored_image_keeps_the_mark_that_is_in_it() {
+        use crate::ratings::Mark;
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.lib.settings.marks_in_images = true;
+        let (elite, favorite) = (Some(Mark::Elite), Some(Mark::Favorite));
+        let paths = ["in it", "not yet", "taken off, not yet", "none"]
+            .map(|name| PathBuf::from(format!("/photos/{name}.jpg")));
+        let [there, new, off, none] = &paths;
+        v.folder = Some("/photos".into());
+        v.files = paths.iter().cloned().collect();
+        for (path, mark, known) in [
+            (there, favorite, favorite),
+            (new, elite, favorite),
+            (off, None, elite),
+        ] {
+            v.lib.set_mark(path, elite);
+            v.lib.set_mark(path, mark);
+            v.lib.ratings.set(path, known);
+        }
+        v.tx.send(Event::Deleted(paths.to_vec(), vec![])).unwrap();
+        v.poll(&ctx);
+        assert!(paths.iter().all(|p| v.lib.ratings.get(p).is_none()));
+        // (Over a restart too.)
+        let kept = serde_json::to_string(&v.lib.last_deletion).unwrap();
+        v.lib.last_deletion = serde_json::from_str(&kept).unwrap();
+        v.restored(paths.to_vec(), vec![]);
+        let marks = |v: &Viewer| [there, new, off, none].map(|p| v.lib.mark(p));
+        assert_eq!(marks(&v), [favorite, elite, None, None]);
+        let written: BTreeSet<_> = v.mark_pending.keys().collect();
+        let differ = BTreeSet::from([new, off]);
+        assert_eq!(written, differ, "the others say what is known");
+        assert!(v.lib.rating_read(there, Some(5)) && v.lib.rating_read(none, Some(4)));
+        assert_eq!(marks(&v), [elite, elite, None, favorite]);
+    }
     #[test]
     fn grid_controls_follow_the_arrangement_with_the_group_behind_more() {
         use crate::bar_layout::{placed, Place};
@@ -22950,6 +23042,7 @@ mod tests {
         v.lib.last_deletion = Some(crate::model::Deletion {
             at: 1,
             items: vec![("/x/a.jpg".into(), None)],
+            known: vec![],
         });
         v.request_restore();
         assert!(matches!(&v.dialog, Some(Dialog::RestoreDeleted(p)) if p.len() == 1));
@@ -23586,6 +23679,61 @@ mod tests {
         settle(&mut b);
         assert!(b.close_allowed && b.dialog.is_none());
         stopped(a);
+    }
+    /// The window that has the library makes the backups: another says
+    /// nothing of them, but for *Back up now*.
+    #[test]
+    fn a_window_without_the_library_leaves_the_backups_to_the_other() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let store = data_store(dir.path());
+        let mut a = started(&ctx, &store);
+        a.lib.settings.backup_exit = true;
+        a.writer.as_mut().unwrap().flush(&mut a.lib).unwrap();
+        let wait = |v: &mut Viewer, until: &dyn Fn(&Viewer) -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !until(v) {
+                v.poll(&ctx);
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut a, &|_| crate::state::database_path(&store).exists());
+        let mut b = started(&ctx, &store);
+        assert!(b.lib.settings.backup_exit);
+        // At its time by the settings.
+        b.backup(Some("2026-11-07T20:00".into()));
+        wait(&mut b, &|b| !b.backup_busy);
+        assert!(b.dialog.is_none() && b.library_held);
+        // Asked for.
+        b.backup(None);
+        wait(&mut b, &|b| !b.backup_busy);
+        assert!(matches!(&b.dialog, Some(Dialog::Error(e)) if e.contains("in that window")));
+        b.dialog = None;
+        // As it closes.
+        let mut input = egui::RawInput::default();
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.events.push(egui::ViewportEvent::Close);
+        ctx.begin_pass(input);
+        b.handle_close(&ctx);
+        let _ = ctx.end_pass();
+        assert!(b.backup_busy);
+        wait(&mut b, &|b| b.close_allowed || b.dialog.is_some());
+        assert!(b.dialog.is_none());
+        stopped(b);
+        let mut c = started(&ctx, &store);
+        c.backup(Some("2026-11-07T20:00".into()));
+        wait(&mut c, &|c| !c.backup_busy);
+        a.backup(None);
+        wait(&mut a, &|a| !a.backup_busy);
+        assert!(a.dialog.is_none() && !a.library_held);
+        stopped(a);
+        // It has the library from now on.
+        assert!(c.library_held);
+        c.backup(None);
+        wait(&mut c, &|c| !c.backup_busy);
+        assert!(c.dialog.is_none() && !c.library_held);
+        stopped(c);
     }
     #[test]
     fn what_another_window_changed_stays_when_this_one_gets_the_library() {
@@ -24732,8 +24880,9 @@ mod tests {
         let sorted: Vec<PathBuf> = [b, c, a].into_iter().cloned().collect();
         v.tx.send(Event::Sorted(request, sorted.into())).unwrap();
         v.poll(&ctx);
-        assert_eq!(order(&v), "bcd");
-        assert!(v.sorting && v.sort_request != request);
+        // (That can have ended already.)
+        assert!(v.sort_request != request);
+        assert_eq!(order(&v), if v.sorting { "bcd" } else { "bdc" });
         let end = Instant::now() + Duration::from_secs(10);
         while v.sorting {
             assert!(Instant::now() < end, "never sorted");
@@ -24782,6 +24931,79 @@ mod tests {
         v.handle_close(&ctx);
         let _ = ctx.end_pass();
         assert!(!v.close_when_saved);
+    }
+    /// Closed while the library's writer is busy (a slow disk): closing waits
+    /// for it, and asks only when that takes long.
+    #[test]
+    fn closing_waits_for_a_busy_library_writer() {
+        let ctx = egui::Context::default();
+        let mut v = browsing_viewer(&ctx, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store {
+            path: dir.path().join("library.json"),
+            exe_dir: dir.path().into(),
+        };
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        v.writer = Some(crate::state::StateWriter::new(store, move |_| {
+            let _ = wait.recv();
+        }));
+        v.persist_allowed = true;
+        v.lib.settings.backup_exit = false;
+        let ask = |v: &mut Viewer, close: bool| {
+            let mut input = egui::RawInput::default();
+            if close {
+                let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                root.events.push(egui::ViewportEvent::Close);
+            }
+            ctx.begin_pass(input);
+            v.handle_close(&ctx);
+            let output = ctx.end_pass();
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            commands.contains(&egui::ViewportCommand::Close)
+        };
+        let fill = |v: &mut Viewer| {
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut full = 0;
+            // (The thread takes one of them; then two wait.)
+            while full < 20 {
+                assert!(Instant::now() < end);
+                let writer = v.writer.as_mut().unwrap();
+                full = if writer.save(&mut v.lib).is_err() {
+                    full + 1
+                } else {
+                    0
+                };
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        fill(&mut v);
+        assert!(!ask(&mut v, true));
+        assert!(v.dialog.is_none() && !v.closing && v.close_when_saved);
+        assert!(!ask(&mut v, false), "still busy");
+        assert!(v.dialog.is_none() && v.close_when_saved);
+        // There is room again: it closes by itself.
+        for _ in 0..3 {
+            go.send(()).unwrap();
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ask(&mut v, false) {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ask(&mut v, true);
+        assert!(v.closing && v.dialog.is_none());
+        // It takes too long: the user chooses.
+        v.closing = false;
+        fill(&mut v);
+        ask(&mut v, true);
+        assert!(v.dialog.is_none());
+        let long = v.close_waits.unwrap().checked_sub(CLOSE_WAIT);
+        v.close_waits = Some(long.unwrap());
+        assert!(ask(&mut v, false));
+        ask(&mut v, true);
+        assert!(matches!(v.dialog, Some(Dialog::CloseFailed { .. })));
+        drop(go);
+        v.writer.take().unwrap().shutdown();
     }
     #[test]
     fn a_new_image_under_a_freed_name_is_not_counted_as_seen() {
@@ -25985,8 +26207,13 @@ mod tests {
         v.marks_follow(&moved);
         assert_eq!((v.lib.mark(&to), v.lib.ratings.get(&to)), (None, None));
         assert_eq!(v.lib.photos.get(&to).unwrap().tags, words);
-        // Its own go along.
+        // Its own go along. (The file's record of a mark that is in the image
+        // that was there goes: it tells the mark itself.)
+        v.lib.photos.entry(to.clone()).or_default().identity = Some("before".into());
+        v.lib.ratings.set(&to, Some(Mark::Favorite));
         v.lib.set_mark(&to, Some(Mark::Favorite));
+        v.lib.sync_marks(None);
+        assert!(v.lib.tracked_marks.get("before").is_some());
         v.lib.set_mark(&from, Some(Mark::Elite));
         v.lib.ratings.set(&from, Some(Mark::Elite));
         v.marks_follow(&moved);
@@ -25994,6 +26221,8 @@ mod tests {
         assert_eq!((v.lib.mark(&to), v.lib.ratings.get(&to)), (elite, elite));
         assert_eq!(v.lib.photos.get(&to).unwrap().tags, words);
         assert_eq!((v.lib.mark(&from), v.lib.ratings.get(&from)), (None, None));
+        v.lib.sync_marks(None);
+        assert_eq!(v.lib.tracked_marks.get("before"), None);
     }
     #[test]
     fn a_key_given_to_two_actions_is_told_of() {

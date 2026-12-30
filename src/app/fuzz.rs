@@ -2179,6 +2179,8 @@ struct Windows {
     /// were last looked at.
     marks: BTreeMap<u32, BTreeMap<usize, Option<Mark>>>,
     words: BTreeMap<u32, BTreeSet<String>>,
+    /// Those taken off.
+    gone: BTreeMap<u32, BTreeSet<String>>,
 }
 impl Windows {
     fn turn_to(&mut self, which: usize) {
@@ -2326,6 +2328,13 @@ impl Windows {
                 if !words.is_subset(&now.tags) {
                     return Err(format!("{path:?} has {:?}, was given {words:?}", now.tags));
                 }
+                let gone = self.gone.entry(id).or_default();
+                if !gone.is_disjoint(&now.tags) {
+                    return Err(format!(
+                        "{path:?} has {:?}, {gone:?} were taken off",
+                        now.tags
+                    ));
+                }
             }
         }
         Ok(())
@@ -2380,10 +2389,15 @@ impl Windows {
             }
         };
         let mark = [None, Some(Mark::Favorite), Some(Mark::Elite)][self.w.rng.gen_range(0..3)];
-        match self.w.rng.gen_range(0..19) {
+        match self.w.rng.gen_range(0..22) {
             0..=4 if ready && !deleting => marked(&mut self.w, mark),
             5 if ready && !moving => {
                 let word = format!("w{}", self.w.rng.gen_range(0..4));
+                // (One that another window may be taking off just now.)
+                let gone = |id| self.gone.get(id).is_some_and(|gone| gone.contains(&word));
+                if saving && ids.iter().any(gone) {
+                    return Ok(());
+                }
                 self.w.note(format!(
                     "window {} adds {word}: {names:?} {ids:?}",
                     self.name
@@ -2393,6 +2407,7 @@ impl Windows {
                 self.w.v.queue_tag_job(entries, TagChange::Add, false);
                 for id in ids {
                     self.words.entry(id).or_default().insert(word.clone());
+                    self.gone.entry(id).or_default().remove(&word);
                 }
             }
             6 if ready && !saving => {
@@ -2460,6 +2475,54 @@ impl Windows {
                     }
                 }
             }
+            // Another program: stars, or a keyword more or fewer.
+            15 | 16 if !some.is_empty() => {
+                let all = std::iter::once(&self.w.v).chain(others());
+                let free = |v: &Viewer, p: &PathBuf| {
+                    !v.busy && !v.mark_pending.contains_key(p) && !v.tag_pending.contains_key(p)
+                };
+                let path = &some[0];
+                let (id, now) = (ids.first(), metadata::read_all(path));
+                if let (Some(id), Ok(now)) = (id, now) {
+                    if all.into_iter().all(|v| free(v, path)) {
+                        let mut words = now.tags;
+                        let _turn = metadata::turn(path);
+                        if self.w.rng.gen() {
+                            self.w
+                                .note(format!("another program: {mark:?} {path:?} [{id}]"));
+                            let _ = metadata::write_mark(path, mark);
+                            self.marks.insert(*id, BTreeMap::from([(0, mark)]));
+                        } else {
+                            let word = format!("w{}", self.w.rng.gen_range(0..4));
+                            let gone = self.gone.entry(*id).or_default();
+                            if words.remove(&word) {
+                                gone.insert(word);
+                            } else {
+                                gone.remove(&word);
+                                words.insert(word);
+                            }
+                            self.w
+                                .note(format!("another program: {words:?} {path:?} [{id}]"));
+                            let _ = metadata::write(path, &words);
+                            self.words.insert(*id, words);
+                        }
+                    }
+                }
+            }
+            17 if ready && !moving && !saving => {
+                let word = format!("w{}", self.w.rng.gen_range(0..4));
+                self.w.note(format!(
+                    "window {} removes {word}: {names:?} {ids:?}",
+                    self.name
+                ));
+                let words = BTreeSet::from([word.clone()]);
+                let entries = some.iter().map(|p| (p.clone(), words.clone())).collect();
+                self.w.v.queue_tag_job(entries, TagChange::Remove, false);
+                for id in ids {
+                    self.words.entry(id).or_default().remove(&word);
+                    self.gone.entry(id).or_default().insert(word.clone());
+                }
+            }
             _ => {
                 for _ in 0..self.w.rng.gen_range(0..80) {
                     self.all_run();
@@ -2513,6 +2576,7 @@ fn several_windows_used_at_once() {
             others: vec![],
             marks: Default::default(),
             words: Default::default(),
+            gone: Default::default(),
         };
         if let Err(error) = windows.used() {
             for line in &windows.w.log {

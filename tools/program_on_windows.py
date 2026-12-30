@@ -263,6 +263,9 @@ def ended():
     code = programs[-1].poll()
     if code is not None:
         say(f"      it ended with {code} ({code & 0xFFFFFFFF:#010x})")
+        for line in open(starts[-1], errors="replace").read().splitlines()[-12:]:
+            print("      told:", line)
+    return code
 
 
 def shows(n, what, seconds=15.0, window=None):
@@ -369,6 +372,12 @@ def first_start():
     start(image(3))
     if not shows(3, "started with an image", 60):
         picture("first-start")
+        # (Ended by the graphics: the next start takes others.)
+        start(image(3))
+        shows(3, "started again", 60)
+        say(f"      graphics: {graphics()}; {notes()}")
+        picture("started-again")
+        close()
         return False
     time.sleep(1.5)
     found = windows()

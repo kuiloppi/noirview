@@ -520,6 +520,9 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         // Marked at its new place too (its own rating was read there, or
         // it was marked by hand): that is the newer mark.
         let marked = there.map(|m| (m.favorite, m.elite));
+        // The same place, marked since without the file's record (moved away
+        // in one window and back in another).
+        let since = marked.filter(|_| there.is_some_and(|m| m.identity.is_none()));
         // The file itself is found: from now on the marks are the file's.
         let by_path = std::mem::take(&mut record.by_path);
         for (path, now) in others {
@@ -550,6 +553,9 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
                 None => relocated += 1,
             }
             record.path = target.clone();
+            next.tracked_marks.set(id.clone(), Some(record.clone()));
+        } else if let Some((favorite, elite)) = since {
+            (record.favorite, record.elite) = (favorite, elite);
             next.tracked_marks.set(id.clone(), Some(record.clone()));
         } else if by_path {
             next.tracked_marks.set(id.clone(), Some(record.clone()));
