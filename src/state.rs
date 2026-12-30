@@ -854,8 +854,7 @@ impl Patch {
         };
         let mark = |path: &Path| self.photos.get(path)?.as_ref().and_then(Mark::of);
         let photos = self.photos.keys().map(|path| (path, mark(path)));
-        let records =
-            (self.marks.values().flatten()).map(|r| (&r.path, Mark::new(r.favorite, r.elite)));
+        let records = (self.marks.values().flatten()).map(|r| (&r.path, r.mark()));
         let marked = (photos.chain(records))
             .filter(|(path, mark)| mark.is_some() && known(path) != Some(mark));
         // (Not in the image, and not told by it: it was in the library only.)
@@ -867,6 +866,14 @@ impl Patch {
             if std::env::var_os("NOIRVIEW_FRAME_TRACE").is_some() {
                 let (changed, known) = (self.ratings.get(*path), self.known.get(*path));
                 eprintln!("noirview only here: {mark:?} of {path:?} ({changed:?}, {known:?})");
+                let files: Vec<_> = (self.marks.iter())
+                    .filter(|(_, r)| r.as_ref().is_some_and(|r| r.path == **path))
+                    .collect();
+                let photo = self.photos.get(*path);
+                eprintln!(
+                    "noirview of it: {photo:?}, files {files:?}, kept {}",
+                    self.marks_kept.contains(*path)
+                );
             }
         }
         lost.is_some()
@@ -896,6 +903,23 @@ impl Patch {
             }
         }
         self.ratings.extend(known);
+        // A mark noted here for the image's file, the mark itself not changed
+        // here (`Library::keep_marks_by_path`).
+        let mut noted = Vec::new();
+        for (id, record) in &self.marks {
+            let Some(record) = record
+                .as_ref()
+                .filter(|r| !self.photos.contains_key(&r.path))
+            else {
+                continue;
+            };
+            if saved(&record.path)?.0 != record.mark() {
+                noted.push(id.clone());
+            }
+        }
+        for id in noted {
+            self.marks.remove(&id);
+        }
         for path in older {
             self.marks_kept.remove(&path);
             self.photos.remove(&path);
@@ -2304,6 +2328,85 @@ mod tests {
             ) {}
             second.shutdown();
             assert_eq!(marks(&store.load().unwrap()), expected, "{way}");
+        }
+    }
+    /// A waiting window notes as it starts which marks stay with their paths
+    /// (`keep_marks_by_path`). What another window makes of one after that is
+    /// newer: it is not asked about on closing, nor saved from here.
+    #[test]
+    fn a_mark_noted_for_its_file_is_older_than_one_changed_in_another_window() {
+        let paths = ["changed.jpg", "off.jpg", "same.jpg"].map(Path::new);
+        let (elite, favorite) = (Some(Mark::Elite), Some(Mark::Favorite));
+        let noted = |lib: &Library| {
+            let records: BTreeMap<_, _> = (lib.tracked_marks.iter())
+                .map(|(_, r)| (r.path.clone(), (r.mark(), r.by_path)))
+                .collect();
+            paths.map(|path| records.get(path).copied())
+        };
+        for way in ["asked", "not yet", "never"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            let (mut first, first_rx) = writer(&store);
+            let mut one = Library::default();
+            for (n, path) in paths.into_iter().enumerate() {
+                one.photos.entry(path.into()).or_default().identity = Some(format!("{n}"));
+                one.set_mark(path, elite);
+                one.ratings.set(path, elite);
+            }
+            first.save(&mut one).unwrap();
+            saved(&first_rx, false).unwrap();
+            let (mut second, second_rx) = writer(&store);
+            let mut two = store.load().unwrap();
+            for path in paths {
+                two.keep_marks_by_path(path);
+            }
+            assert_eq!(noted(&two), [Some((elite, true)); 3]);
+            if way == "asked" {
+                second.save(&mut two).unwrap();
+            }
+            for (path, mark) in [(paths[0], favorite), (paths[1], None)] {
+                one.set_mark(path, mark);
+                one.ratings.set(path, mark);
+            }
+            first.save(&mut one).unwrap();
+            saved(&first_rx, false).unwrap();
+            let expected = [Some((favorite, false)), None, Some((elite, true))];
+            if way == "asked" {
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                while noted(&two) != expected {
+                    assert!(std::time::Instant::now() < end, "{:?}", noted(&two));
+                    match second_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Notice::Marks(saved, serial) if second.marks_are_new(serial) => {
+                            two.follow_marks(*saved);
+                        }
+                        Notice::Marks(..) => second.save(&mut two).unwrap(),
+                        _ => {}
+                    }
+                }
+            } else if way == "not yet" {
+                two.follow_marks(store.load().unwrap());
+                assert_eq!(noted(&two), expected);
+            }
+            if way != "never" {
+                second.flush(&mut two).unwrap();
+                loop {
+                    let notice = second_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    if let Notice::OtherWindow { flush: true, marks } = notice {
+                        assert!(!marks, "{way}");
+                        break;
+                    }
+                }
+            }
+            first.shutdown();
+            second.flush(&mut two).unwrap();
+            while !matches!(
+                second_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                Notice::Saved(Ok(()), true)
+            ) {}
+            second.shutdown();
+            let after = store.load().unwrap();
+            assert_eq!(noted(&after), expected, "{way}");
+            assert_eq!(paths.map(|p| after.mark(p)), [favorite, None, elite]);
         }
     }
     /// An image without a mark was deleted in a waiting window; it is back,

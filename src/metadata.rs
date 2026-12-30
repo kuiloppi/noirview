@@ -876,13 +876,15 @@ pub fn write(path: &Path, tags: &BTreeSet<String>) -> Result<Wrote> {
     write_with_check(path, Edit::tags(tags), || {})
 }
 /// What a save wrote.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wrote {
     Nothing,
     /// The `.xmp` beside the image only: the image is the file it was.
     Beside,
-    /// The image itself (a new file in its place).
-    Image,
+    /// The image itself: a new file in its place, as `identity::capture`
+    /// knows it. (Asked at once: another program can put its own image under
+    /// the name right after.)
+    Image(Option<String>),
 }
 /// Favorite/Elite as the image's rating (`xmp:Rating`; none: 0, if the image
 /// has one of those). What the image says then, and whether it was written:
@@ -1310,6 +1312,8 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
         #[cfg(windows)]
         keep_hidden(path, &before);
     }
+    // Before what the image says is looked at: that tells that it is ours.
+    let file = replaced.then(|| crate::identity::capture(path)).flatten();
     let finished = (|| -> Result<()> {
         if let Some(temp) = side_temp {
             // (No keyword file for an image that has gone.)
@@ -1325,7 +1329,7 @@ fn write_checked(path: &Path, edit: Edit, before_commit: impl FnOnce()) -> Resul
     })();
     if replaced {
         finished.context(ImageReplaced)?;
-        return Ok(Wrote::Image);
+        return Ok(Wrote::Image(file));
     }
     finished?;
     Ok(Wrote::Beside)
@@ -2061,7 +2065,7 @@ mod tests {
             let (now, wrote) = write_mark(&path, mark).unwrap();
             assert_eq!(now.rating, Some(stars as i8));
             // (Without a mark there is nothing to say.)
-            assert_eq!(wrote == Wrote::Image, mark.is_some());
+            assert_eq!(matches!(wrote, Wrote::Image(_)), mark.is_some());
             fs::write(&path, &image).unwrap();
         }
         // And in a PNG and a WebP, where the EXIF has no signature before it.
@@ -2642,11 +2646,10 @@ public static class Store {
                 ] {
                     let (now, written) = write_mark(&path, mark).unwrap();
                     let beside = matches!(ext, "bmp" | "gif" | "tiff");
-                    assert_eq!(
-                        written,
-                        if beside { Wrote::Beside } else { Wrote::Image },
-                        "{ext}"
-                    );
+                    let file = crate::identity::capture(&path);
+                    let whole = Wrote::Image(file.filter(|_| !beside));
+                    let right = if beside { Wrote::Beside } else { whole };
+                    assert_eq!(written, right, "{ext}");
                     assert_eq!(now.rating, Some(rating), "{ext}");
                     assert_eq!(read_all(&path).unwrap(), now, "{ext}");
                     assert_eq!(now.tags, expected, "{ext}");
@@ -2709,7 +2712,7 @@ public static class Store {
             drop(open);
         });
         let (_, wrote) = write_mark(&path, Some(crate::ratings::Mark::Elite)).unwrap();
-        assert_eq!(wrote, Wrote::Image);
+        assert!(matches!(wrote, Wrote::Image(_)));
         assert_eq!(read_all(&path).unwrap().rating, Some(5));
         reader.join().unwrap();
     }
@@ -2811,10 +2814,10 @@ public static class Store {
             (parts.len(), other)
         };
         let before = parts(&path);
-        assert_eq!(
+        assert!(matches!(
             write_mark(&path, Some(Mark::Elite)).unwrap().1,
-            Wrote::Image
-        );
+            Wrote::Image(Some(_))
+        ));
         assert_eq!(parts(&path), before);
         // With an `.xmp` beside it, both say so, and the `.xmp` counts.
         fs::write(

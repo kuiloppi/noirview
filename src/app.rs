@@ -760,9 +760,7 @@ const TAG_QUEUE_WRITTEN: &str = "keyword-queue-written-";
 struct Written {
     found: metadata::Found,
     wrote: Wrote,
-    /// The image file written, as `identity::capture` knows it.
-    file: Option<String>,
-    /// And what was there before keywords were written (a mark is of
+    /// What was there before keywords were written (a mark is of
     /// whatever has the name).
     was: Option<String>,
 }
@@ -771,7 +769,6 @@ impl Written {
         Self {
             found: found.into(),
             wrote,
-            file: None,
             was: None,
         }
     }
@@ -6273,17 +6270,12 @@ impl Viewer {
                     for (p, r) in results {
                         self.release_tag_path(&p, change);
                         match r {
-                            Ok(Written {
-                                found,
-                                wrote,
-                                file,
-                                was,
-                            }) => {
+                            Ok(Written { found, wrote, was }) => {
                                 self.lib.learn_tags(&found.tags);
                                 match wrote {
                                     Wrote::Nothing => self.tag_report.untouched += 1,
                                     Wrote::Beside => self.tag_report.written += 1,
-                                    Wrote::Image => {
+                                    Wrote::Image(file) => {
                                         if !self.lib.another_file(&p, was.as_ref()) {
                                             self.lib.rebind_file(&p, file);
                                         }
@@ -6653,7 +6645,14 @@ impl Viewer {
                         Err(e) => {
                             self.dirty = self.persist_allowed;
                             self.relist();
-                            self.tell(Dialog::Error(e));
+                            let other = e == crate::state::OTHER_WINDOW;
+                            self.library_held |= other;
+                            let what = if other {
+                                ". Restore the backup in that window, or close it first."
+                            } else {
+                                ""
+                            };
+                            self.tell(Dialog::Error(e + what));
                         }
                     }
                 }
@@ -6909,7 +6908,8 @@ impl Viewer {
                 self.closing = true;
                 self.backup(None);
                 if !self.backup_busy {
-                    self.closing = false;
+                    let what = "The backup could not be started: the library is still being saved";
+                    self.close_failed(what.into(), true);
                 }
             } else {
                 self.flush_before_close(ctx);
@@ -6972,7 +6972,7 @@ impl Viewer {
                             // first views made of it stay. (Written beside
                             // the image: they are current, or the image is
                             // another program's new one.)
-                            if written == Wrote::Image {
+                            if matches!(written, Wrote::Image(_)) {
                                 if let Some((was, is)) = was.zip(crate::imaging::file_stamp(&p)) {
                                     control.rewrites().add(&p, was, is);
                                 }
@@ -7036,14 +7036,6 @@ impl Viewer {
                                         .is_some(),
                                 },
                             )
-                        });
-                        // The file is known at once: another program can put
-                        // its own image under the name before it is looked at.
-                        let r = r.map(|mut written| {
-                            if written.wrote == Wrote::Image {
-                                written.file = crate::identity::capture(&p);
-                            }
-                            written
                         });
                         drop(turn);
                         control.processed.fetch_add(1, Ordering::SeqCst);
@@ -7806,22 +7798,33 @@ impl Viewer {
     /// After a restore: marks back, the images in the view, the first one shown.
     fn restored(&mut self, done: Vec<PathBuf>, errors: Vec<String>) {
         let back: HashSet<&PathBuf> = done.iter().collect();
-        if let Some(deletion) = &mut self.lib.last_deletion {
+        if let Some(mut deletion) = self.lib.last_deletion.take() {
+            let known: HashMap<&PathBuf, Mark> =
+                deletion.known.iter().map(|(p, m)| (p, *m)).collect();
             for (path, meta) in &deletion.items {
-                if let (true, Some(meta)) = (back.contains(path), meta) {
+                if !back.contains(path) {
+                    continue;
+                }
+                let since = self.lib.mark(path);
+                let known = known.get(path).copied();
+                // Given in another window just before the image was deleted
+                // here: this one heard of it since. (A mark that was still on
+                // its way to the image is newer.)
+                let heard = since.is_some() && meta.as_ref().and_then(Mark::of) == known;
+                if let Some(meta) = meta {
                     self.lib.photos.insert(path.clone(), meta.clone());
                 }
-            }
-            for (path, mark) in &deletion.known {
-                if back.contains(path) {
-                    self.lib.ratings.set(path, Some(*mark));
+                if heard {
+                    self.lib.set_mark(path, since);
+                } else {
+                    self.lib.ratings.set(path, known);
                 }
             }
             // What could not be restored can be tried again.
             deletion.items.retain(|(p, _)| !back.contains(p));
             deletion.known.retain(|(p, _)| !back.contains(p));
-            if deletion.items.is_empty() {
-                self.lib.last_deletion = None;
+            if !deletion.items.is_empty() {
+                self.lib.last_deletion = Some(deletion);
             }
             // One marked just before it was deleted may not say so yet.
             self.save_marks(&done);
@@ -22777,7 +22780,7 @@ mod tests {
                 .map(|i| {
                     (
                         PathBuf::from(format!("{i}.jpg")),
-                        Ok(Written::new(BTreeSet::new(), Wrote::Image)),
+                        Ok(Written::new(BTreeSet::new(), Wrote::Image(None))),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -22925,6 +22928,39 @@ mod tests {
         assert_eq!(written, differ, "the others say what is known");
         assert!(v.lib.rating_read(there, Some(5)) && v.lib.rating_read(none, Some(4)));
         assert_eq!(marks(&v), [elite, elite, None, favorite]);
+    }
+    /// Marked in another window, deleted here before this one heard of the
+    /// mark, and restored: the mark stays.
+    #[test]
+    fn a_mark_heard_of_after_the_deletion_stays_as_the_image_is_restored() {
+        let ctx = egui::Context::default();
+        let mut v = viewer(&ctx);
+        v.lib.settings.marks_in_images = true;
+        let (elite, favorite) = (Some(Mark::Elite), Some(Mark::Favorite));
+        let paths = ["words", "nothing", "marked", "not yet"]
+            .map(|name| PathBuf::from(format!("/photos/{name}.jpg")));
+        let [words, nothing, marked, new] = &paths;
+        v.folder = Some("/photos".into());
+        v.files = paths.iter().cloned().collect();
+        let meta = v.lib.photos.entry(words.clone()).or_default();
+        meta.tags.insert("sky");
+        v.lib.set_mark(marked, favorite);
+        v.lib.ratings.set(marked, favorite);
+        v.lib.set_mark(new, favorite);
+        v.tx.send(Event::Deleted(paths.to_vec(), vec![])).unwrap();
+        v.poll(&ctx);
+        // As `Library::follow_marks` brings them.
+        for path in &paths {
+            v.lib.set_mark(path, elite);
+            v.lib.ratings.set(path, elite);
+        }
+        v.restored(paths.to_vec(), vec![]);
+        let marks: Vec<_> = paths.iter().map(|p| v.lib.mark(p)).collect();
+        assert_eq!(marks, [elite, elite, elite, favorite]);
+        assert!(v.lib.photos[words].tags.contains("sky"));
+        let written: Vec<_> = v.mark_pending.keys().collect();
+        assert_eq!(written, [new], "the others say so already");
+        assert!(v.lib.ratings.get(nothing) == elite);
     }
     #[test]
     fn grid_controls_follow_the_arrangement_with_the_group_behind_more() {
@@ -23263,7 +23299,7 @@ mod tests {
         v.tx.send(Event::Tagged(
             vec![(
                 shown.clone(),
-                Ok(Written::new(BTreeSet::new(), Wrote::Image)),
+                Ok(Written::new(BTreeSet::new(), Wrote::Image(None))),
             )],
             TagChange::Add,
             Some(false),
@@ -23313,7 +23349,7 @@ mod tests {
         finish_view(&mut v, &ctx);
         assert_eq!(v.visible.len(), 3);
         let mark = TagChange::Mark(Some(Mark::Favorite));
-        let written = Written::new(BTreeSet::new(), Wrote::Image);
+        let written = Written::new(BTreeSet::new(), Wrote::Image(None));
         v.tx.send(Event::Tagged(
             vec![(images[1].clone(), Ok(written))],
             mark,
@@ -23698,9 +23734,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        wait(&mut a, &|_| crate::state::database_path(&store).exists());
+        // (The file is there before what is in it.)
+        wait(&mut a, &|_| {
+            store.load().is_ok_and(|lib| lib.settings.backup_exit)
+        });
         let mut b = started(&ctx, &store);
-        assert!(b.lib.settings.backup_exit);
         // At its time by the settings.
         b.backup(Some("2026-11-07T20:00".into()));
         wait(&mut b, &|b| !b.backup_busy);
@@ -23708,6 +23746,11 @@ mod tests {
         // Asked for.
         b.backup(None);
         wait(&mut b, &|b| !b.backup_busy);
+        assert!(matches!(&b.dialog, Some(Dialog::Error(e)) if e.contains("in that window")));
+        b.dialog = None;
+        // Nor is one restored in it.
+        b.restore_backup(dir.path().join("backups/any.json"));
+        wait(&mut b, &|b| !b.busy);
         assert!(matches!(&b.dialog, Some(Dialog::Error(e)) if e.contains("in that window")));
         b.dialog = None;
         // As it closes.
@@ -25569,7 +25612,10 @@ mod tests {
         let path = PathBuf::from("edited.jpg");
         let tags = BTreeSet::from(["own".into(), "from image".into()]);
         v.tx.send(Event::Tagged(
-            vec![(path.clone(), Ok(Written::new(tags.clone(), Wrote::Image)))],
+            vec![(
+                path.clone(),
+                Ok(Written::new(tags.clone(), Wrote::Image(None))),
+            )],
             TagChange::Add,
             Some(false),
         ))

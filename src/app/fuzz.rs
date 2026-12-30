@@ -212,6 +212,11 @@ fn image_name(path: &Path) -> bool {
 }
 impl World {
     fn new(seed: u64, settings: bool) -> Self {
+        Self::begun(seed, settings, None)
+    }
+    /// `older`: with what an earlier version left (`kept`), opened as at any
+    /// start. Its folder is where it was: the library has whole paths.
+    fn begun(seed: u64, settings: bool, older: Option<&serde_json::Value>) -> Self {
         // Every fourth seed: paths longer than the 260 letters that Windows
         // takes as they are.
         let long_names = seed % 4 == 1;
@@ -222,9 +227,24 @@ impl World {
         };
         // (By its full name, as NoirView names it: "RUNNER~1" elsewhere.)
         let temp = crate::model::real_path(&std::env::temp_dir());
-        let dir = (tempfile::Builder::new().prefix(&prefix))
-            .tempdir_in(temp)
-            .unwrap();
+        let dir = match older {
+            None => (tempfile::Builder::new().prefix(&prefix)).tempdir_in(temp),
+            Some(kept) => {
+                let there = PathBuf::from(kept["dir"].as_str().unwrap());
+                let (folder, name) = (there.parent().unwrap(), there.file_name().unwrap());
+                let aside = folder.join("aside");
+                std::fs::rename(&there, &aside).unwrap();
+                let dir = (tempfile::Builder::new().prefix(name))
+                    .rand_bytes(0)
+                    .tempdir_in(folder);
+                for entry in std::fs::read_dir(&aside).unwrap().flatten() {
+                    std::fs::rename(entry.path(), there.join(entry.file_name())).unwrap();
+                }
+                std::fs::remove_dir(aside).unwrap();
+                dir
+            }
+        }
+        .unwrap();
         for folder in ["photos/sub", "other", "dest", "data"] {
             std::fs::create_dir_all(dir.path().join(folder)).unwrap();
         }
@@ -257,8 +277,19 @@ impl World {
         let orders = [Sequential, Random, Shuffle];
         let order = orders[rng.gen_range(0..3)];
         let pages = [Sequential, Sequential, Random, Shuffle][rng.gen_range(0..4)];
+        let from_older = older.is_some();
         let startup = Startup::with_reader(
             move || {
+                if from_older {
+                    let store = crate::storage::Store {
+                        path: data.join("library.json"),
+                        exe_dir: exe,
+                    };
+                    return Loaded {
+                        library: store.load().map_err(|e| format!("{e:#}")),
+                        store: Some(store),
+                    };
+                }
                 let mut library = Library::default();
                 library.settings.recursive = recursive;
                 library.settings.order = order;
@@ -290,7 +321,8 @@ impl World {
         crate::model::view_build::TEST_FILTER_STEP.set(if slow { 4 } else { 256 });
         crate::model::view_build::TEST_FRAME_STEPS.set(slow.then_some(5));
         let photos = dir.path().join("photos");
-        let mut v = Viewer::bootstrap(ctx.clone(), "test GPU".into(), Some(photos), startup);
+        let given = older.is_none().then_some(photos);
+        let mut v = Viewer::bootstrap(ctx.clone(), "test GPU".into(), given, startup);
         // One seed of five: the images are read slowly, as over a network.
         if seed.is_multiple_of(5) {
             let ctx = ctx.clone();
@@ -345,6 +377,15 @@ impl World {
             settings,
             shared: false,
         };
+        if let Some(kept) = older {
+            let part = |name: &str| kept[name].clone();
+            w.made = serde_json::from_value(part("made")).unwrap();
+            w.replacing = serde_json::from_value(part("replacing")).unwrap();
+            w.either = serde_json::from_value(part("either")).unwrap();
+            w.restored = part("restored") == true;
+            w.cancelled = part("cancelled") == true;
+            return w;
+        }
         for i in 0..40 {
             w.make(if i < 28 { "photos" } else { "other" });
         }
@@ -355,6 +396,54 @@ impl World {
             std::fs::write(path, small.get_ref()).unwrap();
         }
         w
+    }
+    /// Closed, and left as it is for a later version (`begun`).
+    fn kept(mut self, seed: u64, to: &Path) {
+        self.restart().and_then(|()| self.check()).unwrap();
+        let v = &self.v;
+        let kept = serde_json::json!({
+            "dir": self.dir.path(), "seed": seed, "marks": marks_of(&v.lib),
+            "settings": v.lib.settings, "folder": v.folder, "library": v.library,
+            "tags": v.lib.tags, "made": self.made,
+            "replacing": self.replacing, "either": self.either,
+            "restored": self.restored, "cancelled": self.cancelled,
+        });
+        let to = to.join(format!("{seed}.json"));
+        std::fs::write(to, serde_json::to_vec(&kept).unwrap()).unwrap();
+        std::mem::forget(self);
+    }
+    /// All that the earlier version left is there.
+    fn is_as_kept(&mut self, kept: &serde_json::Value) -> Result<(), String> {
+        let end = Instant::now() + Duration::from_secs(30);
+        while self.v.startup.is_some()
+            || self.v.pending_open.is_some()
+            || self.v.view_pending
+            || self.v.loading
+        {
+            self.run(vec![]);
+            std::thread::sleep(Duration::from_millis(3));
+            if Instant::now() > end {
+                return Err("never started with what is there".into());
+            }
+        }
+        let v = &self.v;
+        let now = serde_json::json!({
+            "marks": marks_of(&v.lib), "folder": v.folder, "library": v.library,
+            "tags": v.lib.tags,
+        });
+        for (name, now) in now.as_object().unwrap() {
+            if *now != kept[name] {
+                return Err(format!("{name} was {}, now {now}", kept[name]));
+            }
+        }
+        let now = serde_json::to_value(&v.lib.settings).unwrap();
+        for (name, was) in kept["settings"].as_object().unwrap() {
+            let is = now.get(name);
+            if name != "cache_mb" && !is.is_some_and(|is| crate::model::same_value(is, was)) {
+                return Err(format!("{name} was {was}, now {is:?}"));
+            }
+        }
+        self.check()
     }
     /// One of the files NoirView keeps for itself, broken while it is closed.
     fn damage_own_files(&mut self) {
@@ -1369,10 +1458,16 @@ impl World {
                 if let Some(path) = self.some_image() {
                     if let Some(id) = self.id(&path) {
                         self.note(format!("deleted from outside {}", path.display()));
+                        // (One deleted between the last look at it and its new
+                        // file being put in place comes back: a moment that is
+                        // longer on Windows.)
+                        let written = cfg!(windows)
+                            && (self.v.mark_pending.contains_key(&path)
+                                || self.v.tag_pending.contains_key(&path));
                         if std::fs::remove_file(&path).is_ok() {
                             let _ = std::fs::remove_file(metadata::sidecar(&path));
                             self.made.insert(id, false);
-                            if self.v.move_control.is_some() {
+                            if self.v.move_control.is_some() || written {
                                 self.either.insert(id);
                             }
                         }
@@ -1892,6 +1987,12 @@ impl World {
         Ok(())
     }
 }
+fn marks_of(lib: &Library) -> std::collections::BTreeMap<String, bool> {
+    let marks = lib.photos.iter().filter(|(_, m)| m.favorite || m.elite);
+    marks
+        .map(|(p, m)| (p.display().to_string(), m.elite))
+        .collect()
+}
 /// `NOIRVIEW_FUZZ_MANY`: so many small images more in the folder, to see with
 /// `NOIRVIEW_FUZZ_FRAME` what takes long in a large one.
 fn many() -> Option<usize> {
@@ -1905,14 +2006,37 @@ fn use_at_random(settings: bool, damage: bool) {
     let mut set = std::collections::BTreeMap::<String, BTreeSet<String>>::new();
     let mut errors = std::collections::BTreeMap::<String, usize>::new();
     let mut said = std::collections::BTreeMap::<String, usize>::new();
+    // `NOIRVIEW_FUZZ_OLDER`: a folder of what an earlier version left with
+    // `NOIRVIEW_FUZZ_KEEP`; each is opened and used.
+    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let (older, keep) = (folder("NOIRVIEW_FUZZ_OLDER"), folder("NOIRVIEW_FUZZ_KEEP"));
+    let mut older = older.map(|folder| std::fs::read_dir(folder).unwrap());
     while Instant::now() < end {
-        let seed = first.wrapping_add(round);
+        let kept: Option<serde_json::Value> = match &mut older {
+            None => None,
+            Some(files) => match files.next() {
+                Some(file) => {
+                    let file = std::fs::read(file.unwrap().path()).unwrap();
+                    Some(serde_json::from_slice(&file).unwrap())
+                }
+                None => break,
+            },
+        };
+        let seed = match &kept {
+            Some(kept) => kept["seed"].as_u64().unwrap(),
+            None => first.wrapping_add(round),
+        };
         round += 1;
         // Files are told of at once, or (every second seed) in a later frame.
         let quick = Duration::from_millis(if seed % 2 == 0 { 30 } else { 0 });
         crate::later::QUICK.set(quick);
-        let mut w = World::new(seed, settings);
+        let mut w = World::begun(seed, settings, kept.as_ref());
         w.damage = damage;
+        if let Some(kept) = &kept {
+            if let Err(error) = w.is_as_kept(kept) {
+                panic!("seed {seed}, of an earlier version: {error}");
+            }
+        }
         let mut steps = 0;
         while Instant::now() < end && steps < 600 {
             if w.ballast.is_some() && w.rng.gen_bool(0.5) {
@@ -1979,6 +2103,9 @@ fn use_at_random(settings: bool, damage: bool) {
             *said.entry(text).or_default() += n;
         }
         println!("seed {seed}: {steps} steps ok");
+        if let Some(keep) = &keep {
+            w.kept(seed, keep);
+        }
     }
     if settings {
         println!(
@@ -2181,6 +2308,8 @@ struct Windows {
     words: BTreeMap<u32, BTreeSet<String>>,
     /// Those taken off.
     gone: BTreeMap<u32, BTreeSet<String>>,
+    /// Backups are restored too, every fourth time.
+    restores: bool,
 }
 impl Windows {
     fn turn_to(&mut self, which: usize) {
@@ -2389,7 +2518,7 @@ impl Windows {
             }
         };
         let mark = [None, Some(Mark::Favorite), Some(Mark::Elite)][self.w.rng.gen_range(0..3)];
-        match self.w.rng.gen_range(0..22) {
+        match self.w.rng.gen_range(0..24) {
             0..=4 if ready && !deleting => marked(&mut self.w, mark),
             5 if ready && !moving => {
                 let word = format!("w{}", self.w.rng.gen_range(0..4));
@@ -2410,7 +2539,7 @@ impl Windows {
                     self.gone.entry(id).or_default().remove(&word);
                 }
             }
-            6 if ready && !saving => {
+            6 if ready && !saving && !deleting => {
                 marked(&mut self.w, mark.or(Some(Mark::Favorite)));
                 let v = &mut self.w.v;
                 (v.grid, v.grid_viewer, v.move_mode, v.tag_mode) = (true, None, true, false);
@@ -2509,6 +2638,35 @@ impl Windows {
                     }
                 }
             }
+            // At its time by the settings: in the window with the library.
+            18 if !self.w.v.busy => {
+                self.w.note(format!(
+                    "window {} backs up (waits for the library: {})",
+                    self.name, self.w.v.library_held
+                ));
+                self.w.v.backup(Some("2026-11-07T20:00".into()));
+            }
+            19 if self.restores && !self.w.v.busy && !moving && !saving && !marking => {
+                let kept = std::fs::read_dir(self.w.dir.path().join("backups"));
+                let mut backups: Vec<_> = (kept.into_iter().flatten())
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                backups.sort();
+                let still = self.w.v.tag_saving.is_none() && !self.w.v.library_held;
+                if let Some(path) = backups.choose(&mut self.w.rng).filter(|_| still) {
+                    self.w
+                        .note(format!("window {} restores {path:?}", self.name));
+                    self.w.v.restore_backup(path.clone());
+                    // From here on each image has the mark it had then, or
+                    // one given since.
+                    self.w.restored = true;
+                    self.marks.clear();
+                    while self.w.v.busy {
+                        self.w.run(vec![]);
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                }
+            }
             17 if ready && !moving && !saving => {
                 let word = format!("w{}", self.w.rng.gen_range(0..4));
                 self.w.note(format!(
@@ -2536,6 +2694,8 @@ impl Windows {
     }
     fn used(&mut self) -> Result<(), String> {
         // (The library on the disk, for the others to read.)
+        // (A setting changed in one that cannot save it asks as it closes.)
+        self.w.v.lib.settings.restore_keeps_marks = self.w.rng.gen();
         self.w.v.open(self.w.dir.path().join("photos"));
         self.w.check()?;
         self.w.restart()?;
@@ -2577,6 +2737,7 @@ fn several_windows_used_at_once() {
             marks: Default::default(),
             words: Default::default(),
             gone: Default::default(),
+            restores: seed.is_multiple_of(4),
         };
         if let Err(error) = windows.used() {
             for line in &windows.w.log {
@@ -2586,6 +2747,11 @@ fn several_windows_used_at_once() {
         }
         for (text, n) in std::mem::take(&mut windows.w.said) {
             *said.entry(text).or_default() += n;
+        }
+        for (text, n) in std::mem::take(&mut windows.w.errors) {
+            *said
+                .entry(format!("ERROR (seed {seed}) {text}"))
+                .or_default() += n;
         }
     }
     for (text, n) in said {

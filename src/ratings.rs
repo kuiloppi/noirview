@@ -128,8 +128,14 @@ impl Library {
     /// to read again: what the library says of them is not what was read here
     /// (it may be older).
     pub fn follow_marks(&mut self, saved: Library) -> (bool, Vec<PathBuf>) {
-        self.tracked_marks.follow(saved.tracked_marks);
         let (differs, newer) = self.photos.follow(saved.photos);
+        // A mark noted here for the image's file (`keep_marks_by_path`), and
+        // changed by the other window since.
+        let photos = &self.photos;
+        self.tracked_marks.follow(saved.tracked_marks, |record| {
+            !photos.is_changed(&record.path)
+                && photos.get(&record.path).and_then(Mark::of) != record.mark()
+        });
         for path in newer {
             self.ratings.changed.remove(&path);
         }

@@ -579,6 +579,34 @@ fn keywords_written_in_an_image_just_put_in_place_do_not_bring_it_the_mark() {
         assert_eq!(db.marks_aside([&a].into_iter()).len(), usize::from(another));
     }
 }
+/// And puts it there right after a mark was written in the one before, before
+/// NoirView has looked at anything.
+#[test]
+fn an_image_put_in_place_right_after_a_mark_was_written_does_not_get_it() {
+    use crate::metadata::{write_mark, Wrote};
+    use crate::ratings::Mark;
+    let (dir, store, a, mut lib, mut w, rx) = setup();
+    lib.set_mark(&a, Some(Mark::Favorite));
+    let (now, wrote) = write_mark(&a, Some(Mark::Favorite)).unwrap();
+    let Wrote::Image(file) = wrote else {
+        panic!("{wrote:?}")
+    };
+    assert_eq!(file, identity::capture(&a));
+    let new = dir.path().join("new.jpg");
+    fs::write(&new, include_bytes!("../tests/fixtures/iptc-keywords.jpg")).unwrap();
+    fs::rename(&new, &a).unwrap();
+    lib.rebind_file(&a, file);
+    lib.ratings.set(&a, now.rating.and_then(Mark::from_rating));
+    flush(&mut w, &mut lib, &rx);
+    w.shutdown();
+    let mut db = store.load().unwrap();
+    let plan = identity::plan(&db, snapshot(&[&a]));
+    assert_eq!(plan.replaced, 1);
+    plan.apply(&mut db).unwrap();
+    assert_eq!(db.mark(&a), None);
+    let aside = db.marks_aside([&a].into_iter());
+    assert!(aside.len() == 1 && aside[0].favorite && !aside[0].elite);
+}
 /// An image moved away in one window, marked anew there and moved back in
 /// another: the file's record there has the mark from before.
 #[test]

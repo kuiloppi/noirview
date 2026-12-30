@@ -240,7 +240,12 @@ pub fn plan_names(
         let target = if keep_names {
             let name = source.file_name().context("Missing file name")?;
             let mut target = dest.join(name);
-            while !used.insert(target.file_name().unwrap_or_default().to_ascii_lowercase()) {
+            // (Windows and macOS take `Ä.jpg` and `ä.jpg` for one name.)
+            let taken = |target: &Path| {
+                let name = target.file_name().unwrap_or_default();
+                name.to_string_lossy().to_lowercase()
+            };
+            while !used.insert(taken(&target)) {
                 target = suffixed(&target, 2)?;
             }
             target
@@ -835,7 +840,8 @@ fn bin_reason(error: &trash::Error, path: &Path) -> String {
 /// Moves `paths` (and their sidecars) back from the Recycle Bin: for each,
 /// the newest trashed item with that original path deleted at `since`
 /// (Unix seconds, a few seconds' slack) or later. Returns the restored
-/// images and an error line per image that could not be restored.
+/// images (those that are back already too) and an error line per image that
+/// could not be restored.
 pub fn restore_deleted(paths: &[PathBuf], since: i64) -> (Vec<PathBuf>, Vec<String>) {
     // On Windows first straight from the drive's Recycle Bin folder: listing
     // the whole Recycle Bin through the shell (below) can take minutes.
@@ -1009,7 +1015,12 @@ fn restore_through_trash(paths: &[PathBuf], since: i64) -> (Vec<PathBuf>, Vec<St
             }
             let picked = items.newest(&wanted);
             if !picked.iter().any(|i| same_path(&i.original_path(), p)) {
-                errors.push(format!("{}: not in the Recycle Bin", p.display()));
+                // Back already, by another window or Windows Explorer.
+                if p.exists() {
+                    done.push(p.clone());
+                } else {
+                    errors.push(format!("{}: not in the Recycle Bin", p.display()));
+                }
                 continue;
             }
             if p.exists() {
@@ -1233,7 +1244,10 @@ mod tests {
         let (done, errors) = restore_deleted(std::slice::from_ref(&p), since);
         assert_eq!(done, std::slice::from_ref(&p), "{errors:?}");
         assert_eq!(fs::read(&p).unwrap(), b"jpeg");
-        // Already back: nothing left in the trash for it.
+        // Already back (restored in another window, or Windows Explorer).
+        let (done, errors) = restore_deleted(std::slice::from_ref(&p), since);
+        assert_eq!(done, std::slice::from_ref(&p), "{errors:?}");
+        fs::remove_file(&p).unwrap();
         let (done, errors) = restore_deleted(std::slice::from_ref(&p), since);
         assert!(done.is_empty() && errors.len() == 1);
     }
@@ -1985,6 +1999,29 @@ mod tests {
         let report = worker.join().unwrap();
         assert_eq!(report.moved.len(), 3);
         assert_eq!(control.done.load(Ordering::SeqCst), 3);
+    }
+    /// Images of two folders whose names are one on Windows: both are moved,
+    /// without a question in the middle.
+    #[test]
+    fn names_that_differ_by_letter_case_only_get_a_number() {
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        let files: Vec<_> = [("a", "Été.jpg"), ("b", "été.JPG"), ("c", "ÉTÉ.jpg")]
+            .map(|(folder, name)| d.path().join(folder).join(name))
+            .into();
+        for file in &files {
+            fs::create_dir(file.parent().unwrap()).unwrap();
+            fs::write(file, file.to_string_lossy().as_bytes()).unwrap();
+        }
+        let items = plan_with(&files, &dest, true, 3).unwrap();
+        let report = move_batch(items, true, Conflict::Cancel);
+        assert_eq!((report.moved.len(), report.error), (3, None));
+        let names: std::collections::BTreeSet<_> = fs::read_dir(&dest)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_lowercase())
+            .collect();
+        assert_eq!(names.len(), 3, "{names:?}");
     }
     #[test]
     fn a_move_tells_of_each_image_while_both_files_are_there() {

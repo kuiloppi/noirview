@@ -401,6 +401,9 @@ impl Photos {
         });
         before - self.records.len()
     }
+    pub fn is_changed(&self, path: &Path) -> bool {
+        self.changed.contains(path)
+    }
     /// The images changed here since the last save.
     pub fn changed(&self) -> impl Iterator<Item = &PathBuf> {
         self.changed.iter()

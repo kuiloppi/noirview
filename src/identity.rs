@@ -114,6 +114,11 @@ pub struct MarkRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_path: bool,
 }
+impl MarkRecord {
+    pub fn mark(&self) -> Option<crate::ratings::Mark> {
+        crate::ratings::Mark::new(self.favorite, self.elite)
+    }
+}
 /// Marks whose file was replaced by another one at the same path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Aside {
@@ -148,8 +153,10 @@ impl TrackedMarks {
     pub fn save_again(&mut self, id: &str) {
         self.changed.insert(id.into());
     }
-    /// As they are `saved`, but for those changed here since.
-    pub fn follow(&mut self, mut saved: Self) {
+    /// As they are `saved`, but for those changed here since; not the ones
+    /// `older` than what is saved.
+    pub fn follow(&mut self, mut saved: Self, older: impl Fn(&MarkRecord) -> bool) {
+        (self.changed).retain(|id| !self.records.get(id).is_some_and(&older));
         for id in &self.changed {
             match self.records.remove(id) {
                 Some(record) => saved.records.insert(id.clone(), record),
