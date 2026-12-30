@@ -262,6 +262,10 @@ pub struct Photos {
     records: BTreeMap<PathBuf, PhotoMeta>,
     #[serde(skip)]
     changed: BTreeSet<PathBuf>,
+    /// Those of them whose file only was written again: their marks are as
+    /// they were saved.
+    #[serde(skip)]
+    pub(crate) rewritten: BTreeSet<PathBuf>,
     #[serde(skip)]
     pub(crate) marks_dirty: BTreeSet<PathBuf>,
     /// Images that had a mark, and have it no more (since the last save).
@@ -278,16 +282,27 @@ impl Deref for Photos {
 }
 impl Photos {
     pub fn entry(&mut self, path: PathBuf) -> Entry<'_, PathBuf, PhotoMeta> {
+        self.rewritten.remove(&path);
         self.changed.insert(path.clone());
         self.marks_dirty.insert(path.clone());
         self.records.entry(path)
     }
+    /// The record of an image whose file changes, and not its marks.
+    pub fn file_of(&mut self, path: PathBuf) -> &mut PhotoMeta {
+        if self.changed.insert(path.clone()) {
+            self.rewritten.insert(path.clone());
+        }
+        self.marks_dirty.insert(path.clone());
+        self.records.entry(path).or_default()
+    }
     pub fn insert(&mut self, path: PathBuf, meta: PhotoMeta) -> Option<PhotoMeta> {
+        self.rewritten.remove(&path);
         self.changed.insert(path.clone());
         self.marks_dirty.insert(path.clone());
         self.records.insert(path, meta)
     }
     pub fn remove(&mut self, path: &Path) -> Option<PhotoMeta> {
+        self.rewritten.remove(path);
         self.changed.insert(path.into());
         if let Some(id) = self.records.get(path).and_then(|m| m.identity.clone()) {
             self.removed_marks.push((path.into(), id));
@@ -339,19 +354,26 @@ impl Photos {
         }
     }
     /// As they are `saved` (another window saves them), but for those changed
-    /// here since. Returns whether any mark differs.
-    pub fn follow(&mut self, mut saved: Self) -> bool {
+    /// here since. Returns whether any mark differs, and the images written
+    /// again here whose marks the other has changed.
+    pub fn follow(&mut self, mut saved: Self) -> (bool, Vec<PathBuf>) {
         let none = PhotoMeta::default();
         let other = differences(&self.records, &saved.records, |a, b| {
             let [a, b] = [a, b].map(|meta| meta.unwrap_or(&none));
             (a.favorite, a.elite, &a.identity) == (b.favorite, b.elite, &b.identity)
         });
-        let mut differs = false;
+        let (mut differs, mut newer) = (false, Vec::new());
         for path in other {
-            if self.changed.contains(&path) {
-                continue;
-            }
             let saved = saved.records.remove(&path).unwrap_or_default();
+            if self.changed.contains(&path) {
+                let mark = self.records.get(&path).and_then(crate::ratings::Mark::of);
+                if !self.rewritten.contains(&path) || mark == crate::ratings::Mark::of(&saved) {
+                    continue;
+                }
+                self.changed.remove(&path);
+                self.rewritten.remove(&path);
+                newer.push(path.clone());
+            }
             let mut mine = self.records.remove(&path).unwrap_or_default();
             differs |= (mine.favorite, mine.elite) != (saved.favorite, saved.elite);
             let tags = std::mem::take(&mut mine.tags);
@@ -360,7 +382,7 @@ impl Photos {
                 self.records.insert(path, mine);
             }
         }
-        differs
+        (differs, newer)
     }
     /// Another list opens: the keywords read for the previous one go, and
     /// the records that held nothing else. Nothing to save (none of it is in
@@ -380,6 +402,7 @@ impl Photos {
     }
     pub fn clear_changes(&mut self) {
         self.changed.clear();
+        self.rewritten.clear();
         self.marks_dirty.clear();
         self.removed_marks.clear();
         self.taken_off.clear();
@@ -3644,7 +3667,7 @@ mod tests {
             ("f", meta(2, None, None)),
             ("g", meta(2, None, None)),
         ]);
-        assert!(mine.follow(saved.clone()));
+        assert_eq!(mine.follow(saved.clone()), (true, vec![]));
         let after = photos(&[
             ("a", meta(1, None, Some("sea"))),
             ("b", meta(0, None, Some("sky"))),
@@ -3655,7 +3678,7 @@ mod tests {
             ("g", meta(2, None, None)),
         ]);
         assert_eq!(*mine, *after);
-        assert!(!mine.follow(saved));
+        assert_eq!(mine.follow(saved), (false, vec![]));
         assert_eq!(*mine, *after);
     }
     #[test]

@@ -129,8 +129,11 @@ impl Library {
     /// (it may be older).
     pub fn follow_marks(&mut self, saved: Library) -> (bool, Vec<PathBuf>) {
         self.tracked_marks.follow(saved.tracked_marks);
-        let again = self.ratings.follow(saved.ratings);
-        (self.photos.follow(saved.photos), again)
+        let (differs, newer) = self.photos.follow(saved.photos);
+        for path in newer {
+            self.ratings.changed.remove(&path);
+        }
+        (differs, self.ratings.follow(saved.ratings))
     }
     /// `path` was read, with this rating of its own (none: it has none).
     /// Returns whether its Favorite/Elite changed.

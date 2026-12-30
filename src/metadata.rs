@@ -829,13 +829,17 @@ pub fn turn(path: &Path) -> Option<fs::File> {
     let path = crate::model::plain_path(path);
     let letters = path.as_os_str().as_encoded_bytes();
     let sum = (letters.iter()).fold(7u32, |sum, b| sum.wrapping_mul(31) + u32::from(*b));
+    turn_of(&format!("{}", sum % 32))
+}
+/// The turn to change what `name` stands for, as `turn` is for an image.
+pub fn turn_of(name: &str) -> Option<fs::File> {
     let folder = std::env::temp_dir().join("noirview-turns");
     fs::create_dir_all(&folder).ok()?;
     let lock = (fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true))
-    .open(folder.join(format!("{}.lock", sum % 32)))
+    .open(folder.join(format!("{name}.lock")))
     .ok()?;
     let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while let Err(e) = fs2::FileExt::try_lock_exclusive(&lock) {

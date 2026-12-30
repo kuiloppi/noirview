@@ -349,7 +349,7 @@ impl Library {
             .get(path)
             .is_some_and(|m| m.favorite || m.elite || m.identity.is_some())
         {
-            let meta = self.photos.entry(path.into()).or_default();
+            let meta = self.photos.file_of(path.into());
             // (Saved again before the library was: the first one is kept.)
             let before = meta.rebound_from.take().or(meta.identity.take());
             meta.rebound_from = Some(before.unwrap_or_default());
@@ -374,7 +374,7 @@ impl Library {
                     .and_then(|s| s.paths.get(&path))
                     .and_then(|o| o.identity.clone())
                 {
-                    self.photos.entry(path.clone()).or_default().identity = Some(id);
+                    self.photos.file_of(path.clone()).identity = Some(id);
                     self.photos.marks_dirty.remove(&path);
                 }
             }
@@ -559,8 +559,9 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         meta.favorite = record.favorite;
         meta.elite = record.elite;
     }
-    // Saved again by another program, with the same mark in it: the same
-    // image, no other file in its place.
+    // Saved again (by another program, or in another window): the same image,
+    // no other file in its place, when the same mark is in it, or another in
+    // the place of the one it had. (Which one is read from it as always.)
     let says = |path: &Path, record: &MarkRecord| {
         let mark = if record.elite {
             Mark::Elite
@@ -569,8 +570,10 @@ pub fn plan(original: &Library, snapshot: Arc<Snapshot>) -> Plan {
         };
         original.settings.marks_in_images
             && (record.elite || record.favorite)
-            && crate::metadata::read_all(path)
-                .is_ok_and(|now| now.rating.and_then(Mark::from_rating) == Some(mark))
+            && crate::metadata::read_all(path).is_ok_and(|now| {
+                now.rating.and_then(Mark::from_rating) == Some(mark)
+                    || now.rating.is_some() && original.ratings.get(path).is_some()
+            })
     };
     // A reused path must not display the previous object's marks. Its identity
     // record stays archived even when the original object is outside this scan.

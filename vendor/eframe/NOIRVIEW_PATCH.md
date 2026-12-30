@@ -20,6 +20,7 @@ eframe 0.31.1 from crates.io (MIT OR Apache-2.0, see `LICENSE-MIT` and `LICENSE-
 
 - `SavedWindow` / `NormalWindow`: what is stored under `window` has the ordinary window's size and place also when it is closed in fullscreen, maximized or minimized (`WindowSettings::from_window` stored the fullscreen's, the maximized one's or 0 × 0). A size seen for less than 0.3 s before the new state is a step on the way to it and does not count. Unit test in the same file: `cargo test --manifest-path vendor/eframe/Cargo.toml normal_window` (makes a `Cargo.lock` there; remove it).
 - Closed in fullscreen: set again in `EpiIntegration::new`, after the size and place.
+- `first_window` / `room_for_a_window` (Windows): a window with no stored size and place is made to fit the main display without its taskbar, and put in the middle, unless there is plenty of room. Unit test beside the others: `the_first_window_fits_the_display`.
 - `persist_window` off: the window stored before is not used (`glow_integration.rs`, `wgpu_integration.rs`).
 
 ## Window diagnostics (`src/noirview_diag.rs`)

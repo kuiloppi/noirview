@@ -67,6 +67,16 @@ pub fn viewport_builder(
                 viewport_builder = viewport_builder.with_inner_size(initial_window_size);
             }
         }
+        // NoirView patch: all of it is to be seen on a small display.
+        #[cfg(windows)]
+        if let Some((size, room)) =
+            (viewport_builder.inner_size).zip(room_for_a_window(egui_zoom_factor, event_loop))
+        {
+            let least = viewport_builder.min_inner_size.unwrap_or_default();
+            let (size, place) = first_window(size, least, room);
+            viewport_builder.inner_size = Some(size);
+            viewport_builder.position = viewport_builder.position.or(place);
+        }
 
         viewport_builder.inner_size
     };
@@ -104,6 +114,46 @@ pub fn apply_window_settings(
     if let Some(window_settings) = window_settings {
         window_settings.initialize_window(window);
     }
+}
+
+/// NoirView patch: the main display without the taskbar, in points.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn room_for_a_window(egui_zoom_factor: f32, event_loop: &ActiveEventLoop) -> Option<egui::Rect> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+    let scale = egui_zoom_factor * event_loop.primary_monitor()?.scale_factor() as f32;
+    let mut area = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: fills the rectangle given.
+    let told = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    let at = |x: i32, y: i32| egui::pos2(x as f32, y as f32) / scale;
+    let room = egui::Rect::from_min_max(at(area.left, area.top), at(area.right, area.bottom));
+    (told != 0 && room.is_positive()).then_some(room)
+}
+/// NoirView patch: the size (at least `least`) and the place of the first
+/// window. Windows puts a new window up to some 200 points from the corner,
+/// whatever its size: where it would not fit there, it is made to fit and put
+/// in the middle.
+#[cfg(any(windows, test))]
+fn first_window(
+    size: egui::Vec2,
+    least: egui::Vec2,
+    room: egui::Rect,
+) -> (egui::Vec2, Option<egui::Pos2>) {
+    /// The title bar and the borders.
+    const FRAME: egui::Vec2 = egui::vec2(16.0, 39.0);
+    let spare = room.size() - size - FRAME;
+    if spare.min_elem() >= 200.0 {
+        return (size, None);
+    }
+    let size = size.min(room.size() - FRAME).max(least);
+    let place = room.center() - (size + FRAME) / 2.0;
+    (size, Some(place.max(room.min)))
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -471,6 +521,37 @@ impl NormalWindow {
 #[cfg(all(test, feature = "persistence"))]
 mod normal_window_tests {
     use super::*;
+
+    #[test]
+    fn the_first_window_fits_the_display() {
+        use egui::{pos2, vec2, Rect};
+        let (usual, least) = (vec2(1280.0, 820.0), vec2(800.0, 540.0));
+        let display = |w: f32, h: f32| Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h - 48.0));
+        // Room enough: where Windows puts it.
+        assert_eq!(
+            first_window(usual, least, display(2560.0, 1440.0)),
+            (usual, None)
+        );
+        for (w, h) in [
+            (1920.0, 1080.0),
+            (1366.0, 768.0),
+            (1280.0, 720.0),
+            (1024.0, 768.0),
+        ] {
+            let room = display(w, h);
+            let (size, place) = first_window(usual, least, room);
+            let whole = Rect::from_min_size(place.unwrap(), size + vec2(16.0, 39.0));
+            assert!(room.contains_rect(whole), "{whole:?} in {room:?}");
+            assert!(size.x >= least.x && size.y >= least.y, "{size:?}");
+            assert!(size.x <= usual.x && size.y <= usual.y, "{size:?}");
+        }
+        // Smaller than the least size: its title bar is in sight.
+        let (size, place) = first_window(usual, least, display(700.0, 500.0));
+        assert_eq!((size, place), (least, Some(pos2(0.0, 0.0))));
+        // A taskbar on the left.
+        let room = Rect::from_min_max(pos2(80.0, 0.0), pos2(1366.0, 768.0));
+        assert!(first_window(usual, least, room).1.unwrap().x >= 80.0);
+    }
 
     #[test]
     fn a_step_on_the_way_to_fullscreen_is_not_the_ordinary_window() {

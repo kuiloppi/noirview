@@ -30,6 +30,9 @@ kernel32.QueryFullProcessImageNameW.argtypes = [
     wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
 kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+user32.GetGuiResources.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 for name in ("GetWindowRect", "GetClientRect", "ClientToScreen"):
     getattr(user32, name).argtypes = [wintypes.HWND, ctypes.c_void_p]
 for name in ("IsWindowVisible", "IsIconic", "IsZoomed", "SetForegroundWindow", "BringWindowToTop"):
@@ -63,7 +66,7 @@ EXE = os.path.join(APP, "NoirView.exe")
 DATA = os.path.join(APP, "data")
 IMAGES = os.path.join(WORK, "images")
 KEYS = {"left": 0x25, "right": 0x27, "escape": 0x1B, "delete": 0x2E, "enter": 0x0D, "f11": 0x7A,
-        "tab": 0x09, "space": 0x20, "o": 0x4F, "g": 0x47, "s": 0x53, "i": 0x49, "t": 0x54, "z": 0x5A}
+        "tab": 0x09, "space": 0x20, "o": 0x4F, "g": 0x47, "s": 0x53, "i": 0x49, "c": 0x43, "t": 0x54, "z": 0x5A}
 problems = []
 started = time.time()
 # (What cannot be told in the letters of the log is told as numbers.)
@@ -239,7 +242,7 @@ def make(path, n):
     made.save(path)
 
 
-starts = []
+starts, programs = [], []
 
 
 def traces(since=0):
@@ -251,13 +254,23 @@ def start(*args):
     # (Each its own: programs that write into one file write over each other.)
     log = open(os.path.join(WORK, f"trace-{len(starts):03}.txt"), "wb")
     starts.append(log.name)
-    return subprocess.Popen([EXE, *args], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
+    programs.append(subprocess.Popen([EXE, *args], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env))
+    return programs[-1]
+
+
+def ended():
+    """How the program that was started last ended, if it did."""
+    code = programs[-1].poll()
+    if code is not None:
+        say(f"      it ended with {code} ({code & 0xFFFFFFFF:#010x})")
 
 
 def shows(n, what, seconds=15.0, window=None):
     right, took = until(lambda: any(shown(w) == n for w, _, _ in windows() if window in (None, w)), seconds)
     check(right, f"{what}: image {n} is shown ({took:.1f} s)" if right else
           f"{what}: image {n} is not shown, but {[(t, shown(w)) for w, _, t in windows()]}")
+    if not right:
+        ended()
     return right
 
 
@@ -302,12 +315,57 @@ def cpu_time(pid):
     return sum(t.dwHighDateTime << 32 | t.dwLowDateTime for t in times[2:]) / 1e7
 
 
+class Memory(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+        (name, ctypes.c_size_t) for name in (
+            "peak", "now", "peak_paged", "paged", "peak_nonpaged", "nonpaged", "pagefile", "peak_pagefile", "own")]
+
+
+def held(pid):
+    """What the program holds: megabytes of memory of its own, handles, and
+    Windows' drawing (GDI) and window objects."""
+    process = kernel32.OpenProcess(0x400, False, pid)
+    memory, handles = Memory(ctypes.sizeof(Memory)), wintypes.DWORD()
+    kernel32.K32GetProcessMemoryInfo(process, ctypes.byref(memory), memory.size)
+    kernel32.GetProcessHandleCount(process, ctypes.byref(handles))
+    drawing = [user32.GetGuiResources(process, kind) for kind in (0, 1)]
+    kernel32.CloseHandle(process)
+    # (Wine tells of the memory in use only.)
+    return (memory.own or memory.now) >> 20, handles.value, *drawing
+
+
 def fresh():
     shutil.rmtree(DATA, ignore_errors=True)
 
 
+class DisplayMode(ctypes.Structure):
+    _fields_ = [("name", wintypes.WCHAR * 32), ("versions", wintypes.WORD * 2), ("size", wintypes.WORD),
+                ("extra", wintypes.WORD), ("fields", wintypes.DWORD), ("place", ctypes.c_byte * 16),
+                ("print", ctypes.c_short * 5), ("form", wintypes.WCHAR * 32), ("dots", wintypes.WORD),
+                ("bits", wintypes.DWORD), ("width", wintypes.DWORD), ("height", wintypes.DWORD),
+                ("more", wintypes.DWORD * 10)]
+
+
+def larger_screen():
+    """The parts after the first start click places of a window of 1270 x 800."""
+    for width, height in ((1920, 1080), (1600, 1200), (1280, 1024)):
+        if user32.GetSystemMetrics(0) >= 1280 and user32.GetSystemMetrics(1) >= 820:
+            break
+        mode = DisplayMode(size=ctypes.sizeof(DisplayMode))
+        user32.EnumDisplaySettingsW(None, -1, ctypes.byref(mode))
+        mode.width, mode.height, mode.fields = width, height, 0x180000
+        say(f"      screen {width} x {height}: {user32.ChangeDisplaySettingsW(ctypes.byref(mode), 0)}")
+        time.sleep(2)
+    say(f"screen {user32.GetSystemMetrics(0)} x {user32.GetSystemMetrics(1)}")
+
+
 def first_start():
     say("== the first start, with an image")
+    # (Without the place a window was left at: only where nobody else uses it.)
+    stored = os.path.join(os.environ.get("APPDATA", ""), "NoirView", "data", "app.ron")
+    first = (WINE or os.environ.get("GITHUB_ACTIONS")) and not ONLY
+    if first and os.path.exists(stored):
+        os.remove(stored)
     start(image(3))
     if not shows(3, "started with an image", 60):
         picture("first-start")
@@ -318,6 +376,12 @@ def first_start():
     window, pid, _ = found[0]
     say(f"      graphics: {graphics()}; {notes()}")
     picture("first-start", window)
+    if first:
+        room = wintypes.RECT()
+        user32.SystemParametersInfoW(0x30, 0, ctypes.byref(room), 0)
+        room, at = (room.left, room.top, room.right, room.bottom), rect(window)
+        check(at[0] >= room[0] and at[1] >= room[1] and at[2] <= room[2] and at[3] <= room[3],
+              f"all of the first window is on the screen: {at} in {room}")
     key(window, "right")
     shows(4, "the next image", 5)
     key(window, "left", 2)
@@ -497,7 +561,11 @@ def opened_by_the_dialog():
         time.sleep(0.5)
         picture(f"written-{times}")
         key(dialog[0][0], "enter")
-        gone, took = until(lambda: len(windows()) == 1, 10)
+        gone, took = until(lambda: len(windows()) == 1, 4)
+        if not gone:  # (Windows can go to the folder first, and take it then.)
+            picture(f"entered-{times}")
+            key(dialog[0][0], "enter")
+            gone, took = until(lambda: len(windows()) == 1, 10)
         check(gone, f"{times}: the dialog closed ({took:.1f} s)")
         shows(2 if times == "once" else 0, f"{times}: the folder's first image", 10)
         key(window, "right")
@@ -704,6 +772,40 @@ def many_at_once(count=4):
     check(sum(shares) < 0.1, "at rest they use "
           f"{' + '.join(f'{share * 100:.1f}' for share in shares)} % of a processor core")
     check(notes() == before, f"graphics as before: {notes() or 'OpenGL'}, before {before or 'OpenGL'}")
+    close()
+
+
+def long_use(rounds=12):
+    """The same things over and over: nothing the program holds grows."""
+    say("== used for long")
+    start(image(0))
+    if not shows(0, "started", 60):
+        return
+    window, pid, _ = windows()[0]
+    before = []
+    for n in range(rounds):
+        key(window, "right", 60)
+        key(window, "left", 12)
+        for name in ("g", "g", "s", "escape", "f11", "f11", "i", "i"):
+            key(window, name)
+            time.sleep(0.4)
+        for size in ((900, 600), (1100, 700)):
+            user32.SetWindowPos(window, None, 0, 0, *size, 4)
+            time.sleep(0.3)
+        user32.ShowWindow(window, 6)
+        time.sleep(0.3)
+        user32.ShowWindow(window, 9)
+        time.sleep(0.5)
+        with_ctrl(window, "c")
+        time.sleep(1)
+        before.append(held(pid))
+        say("      {} MB, {} handles, {} drawing and {} window objects".format(*before[-1]))
+        if not check(windows(), "it is still there"):
+            return ended()
+    # (Caches fill during the first rounds.)
+    (memory, *things), (memory_then, *things_then) = before[-1], before[rounds // 2]
+    check(memory < memory_then + 60 and all(a < b + 25 for a, b in zip(things, things_then)),
+          f"nothing grows: {before[rounds // 2]} after {rounds // 2 + 1} rounds, {before[-1]} after {rounds}")
     close()
 
 
@@ -996,6 +1098,7 @@ def main():
     say(f"screen {user32.GetSystemMetrics(0)} x {user32.GetSystemMetrics(1)}")
     try:
         if ONLY:
+            larger_screen()
             start(image(6))
             shows(6, "started", 60)
             time.sleep(2)
@@ -1003,9 +1106,10 @@ def main():
             parts = [(name, int(times or 1)) for name, _, times in (part.partition("*") for part in ONLY.split(","))]
         else:
             parts = [(part.__name__, 1) for part in (
-                second_start, with_the_mouse, opened_by_the_dialog, moving, deleting, copying, dropped, place,
+                second_start, with_the_mouse, opened_by_the_dialog, moving, deleting, copying, dropped, place, long_use,
                 closed_while_starting, many_at_once, many_at_the_very_first, killed, other_graphics)]
             parts = parts if first_start() else []
+            larger_screen()
         for name, times in parts:
             for _ in range(times):
                 globals()[name]()

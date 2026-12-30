@@ -377,6 +377,11 @@ fn read_identity_library(
     let mut moved = Vec::new();
     for (path, o) in &snapshot.paths {
         let id = o.identity.as_ref();
+        // (And those whose file is another one than it was.)
+        let known = library.photos.get(path).and_then(|m| m.identity.as_ref());
+        if known.is_some() && id.is_some() && known != id {
+            moved.push(path.clone());
+        }
         if let Some(record) = id.and_then(|id| library.tracked_marks.get(id)) {
             paths.insert(path.clone());
             if &record.path != path {
@@ -384,7 +389,8 @@ fn read_identity_library(
             }
         }
     }
-    // What the images found elsewhere were last known to say of their marks.
+    // What the images found elsewhere, or as a new file, were last known to
+    // say of their marks.
     if !moved.is_empty() && exists("image_ratings")? {
         let mut query = tx.prepare("SELECT rating FROM image_ratings WHERE path=?1")?;
         for path in moved {
@@ -600,6 +606,14 @@ fn write_mark(connection: &Connection, id: &str, record: Option<&MarkRecord>) ->
     }
     Ok(())
 }
+/// The Favorite/Elite that the library has for the image at `path`.
+fn saved_mark(connection: &Connection, path: &Path) -> Result<Option<Mark>> {
+    let mut query = connection.prepare_cached("SELECT favorite,elite FROM images WHERE path=?1")?;
+    let mark = query.query_row([serde_json::to_string(path)?], |r| {
+        Ok(Mark::new(r.get(0)?, r.get(1)?))
+    });
+    Ok(mark.optional()?.flatten())
+}
 /// The mark the image at `path` was last known to say itself.
 fn write_rating(connection: &Connection, path: &Path, mark: Option<Mark>) -> Result<()> {
     if !crate::model::savable(path) {
@@ -804,6 +818,8 @@ struct Patch {
     known: BTreeMap<PathBuf, Option<Mark>>,
     /// Images whose mark was taken off.
     taken_off: BTreeSet<PathBuf>,
+    /// Images written again, their marks as they were (`Photos::rewritten`).
+    rewritten: BTreeSet<PathBuf>,
     /// Files no longer needed once this is saved (the keyword queue whose
     /// rewritten images' marks are in it).
     remove: Vec<PathBuf>,
@@ -812,6 +828,7 @@ impl Patch {
     fn capture(&mut self, library: &mut Library) {
         library.sync_marks(None);
         self.header = Some(library.header());
+        let rewritten = std::mem::take(&mut library.photos.rewritten);
         let photos = library.photos.take_changes();
         let marks = library.tracked_marks.take_changes();
         let records = marks.values().flatten().map(|record| &record.path);
@@ -819,7 +836,7 @@ impl Patch {
             (self.known).insert(path.clone(), library.ratings.get(path));
         }
         self.taken_off.append(&mut library.photos.taken_off);
-        self.merge_photos(photos);
+        self.merge_photos(photos, &rewritten);
         self.marks.extend(marks);
         self.ratings.extend(library.ratings.take_changes());
     }
@@ -852,6 +869,24 @@ impl Patch {
     fn is_empty(&self) -> bool {
         self.photos.is_empty() && self.marks.is_empty() && self.ratings.is_empty()
     }
+    /// An image only written again here has the mark that another window has
+    /// `saved` for it since: nothing of it is to be saved from here.
+    fn let_go_of_older(&mut self, saved: impl Fn(&Path) -> Result<Option<Mark>>) -> Result<()> {
+        let mut older = Vec::new();
+        for path in &self.rewritten {
+            let mark = self.photos.get(path).and_then(Option::as_ref);
+            if mark.and_then(Mark::of) != saved(path)? {
+                older.push(path.clone());
+            }
+        }
+        for path in older {
+            self.rewritten.remove(&path);
+            self.photos.remove(&path);
+            self.ratings.remove(&path);
+            (self.marks).retain(|_, record| record.as_ref().is_none_or(|r| r.path != path));
+        }
+        Ok(())
+    }
     /// `library` with these changes in it.
     fn lay_on(&self, library: &mut Library) {
         for (path, meta) in &self.photos {
@@ -871,15 +906,24 @@ impl Patch {
         if newer.header.is_some() {
             self.header = newer.header;
         }
-        self.merge_photos(newer.photos);
+        self.merge_photos(newer.photos, &newer.rewritten);
         self.marks.extend(newer.marks);
         self.ratings.extend(newer.ratings);
         self.known.extend(newer.known);
         self.taken_off.extend(newer.taken_off);
         self.remove.extend(newer.remove);
     }
-    fn merge_photos(&mut self, photos: BTreeMap<PathBuf, Option<PhotoMeta>>) {
+    fn merge_photos(
+        &mut self,
+        photos: BTreeMap<PathBuf, Option<PhotoMeta>>,
+        rewritten: &BTreeSet<PathBuf>,
+    ) {
         for (path, mut meta) in photos {
+            if !rewritten.contains(&path) {
+                self.rewritten.remove(&path);
+            } else if !self.photos.contains_key(&path) {
+                self.rewritten.insert(path.clone());
+            }
             if let Some(new) = meta.as_mut() {
                 if new.rebound_from.is_none() {
                     if let Some(older) = (self.photos.get(&path))
@@ -1137,6 +1181,7 @@ impl StateWriter {
                     let closing = matches!(request.action, Action::Flush);
                     if other && !closing && watched.changed(&store) {
                         if let Ok(mut library) = load(&store) {
+                            let _ = pending.let_go_of_older(|path| Ok(library.mark(path)));
                             pending.lay_on(&mut library);
                             notify(Notice::Marks(Box::new(library), serial));
                         }
@@ -1211,6 +1256,7 @@ impl StateWriter {
                                 notify(Notice::Elsewhere(there.clone()));
                             }
                         }
+                        pending.let_go_of_older(|path| saved_mark(&library, path))?;
                         *connection = Some(library);
                     }
                     if let (Some(there), Some(mine)) = (&elsewhere, &mut pending.header) {
@@ -2170,6 +2216,73 @@ mod tests {
         ) {}
         second.shutdown();
         assert_eq!(marks(&store.load().unwrap()), marks(&two));
+    }
+    /// A waiting window that has only written keywords into an image does not
+    /// keep the mark that another window takes off (or gives) after that, nor
+    /// save it once it can.
+    #[test]
+    fn a_mark_changed_in_another_window_is_newer_than_an_image_written_again_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let paths = ["off.jpg", "on.jpg", "own.jpg"].map(Path::new);
+        let [off, on, own] = paths;
+        let marks = |lib: &Library| paths.map(|path| (lib.mark(path), lib.ratings.get(path)));
+        let (elite, favorite) = (Some(Mark::Elite), Some(Mark::Favorite));
+        // The mark is in the image too.
+        let mark = |lib: &mut Library, path: &Path, mark| {
+            lib.set_mark(path, mark);
+            lib.ratings.set(path, mark);
+        };
+        // It has asked to save its own before, not yet, or never heard of
+        // the other's.
+        for way in ["asked", "not yet", "never"] {
+            let (mut first, first_rx) = writer(&store);
+            let mut one = store.load().unwrap();
+            for (path, n) in [(off, 1), (on, 2), (own, 3)] {
+                mark(&mut one, path, favorite.filter(|_| path != on));
+                one.photos.entry(path.into()).or_default().identity = Some(format!("{n} {way}"));
+            }
+            first.save(&mut one).unwrap();
+            saved(&first_rx, false).unwrap();
+            let (mut second, second_rx) = writer(&store);
+            let mut two = store.load().unwrap();
+            for path in paths {
+                two.rebind_file(path, Some(format!("again {path:?} {way}")));
+            }
+            mark(&mut two, own, elite);
+            if way == "asked" {
+                second.save(&mut two).unwrap();
+            }
+            mark(&mut one, off, None);
+            mark(&mut one, on, favorite);
+            first.save(&mut one).unwrap();
+            saved(&first_rx, false).unwrap();
+            let expected = [(None, None), (favorite, favorite), (elite, elite)];
+            if way == "asked" {
+                let end = std::time::Instant::now() + Duration::from_secs(10);
+                while marks(&two) != expected {
+                    assert!(std::time::Instant::now() < end, "{:?}", marks(&two));
+                    match second_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                        Notice::Marks(saved, serial) if second.marks_are_new(serial) => {
+                            two.follow_marks(*saved);
+                        }
+                        Notice::Marks(..) => second.save(&mut two).unwrap(),
+                        _ => {}
+                    }
+                }
+            } else if way == "not yet" {
+                two.follow_marks(store.load().unwrap());
+                assert_eq!(marks(&two), expected);
+            }
+            first.shutdown();
+            second.flush(&mut two).unwrap();
+            while !matches!(
+                second_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+                Notice::Saved(Ok(()), true)
+            ) {}
+            second.shutdown();
+            assert_eq!(marks(&store.load().unwrap()), expected, "{way}");
+        }
     }
     #[test]
     fn keyword_copies_go_after_a_backup_and_the_marks_stay_byte_for_byte() {

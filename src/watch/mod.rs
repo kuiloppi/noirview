@@ -1380,10 +1380,14 @@ mod tests {
         let s = wait_for(&handle.status, "first pass", |s| {
             s.state == "watching" && s.thumbnails == 4
         });
-        assert_eq!((s.keywords, s.failed, s.checked), (4, 0, 4));
-        let batch = s.last_batch.unwrap();
-        assert_eq!((batch.images, batch.thumbnails, batch.keywords), (4, 4, 4));
-        assert_eq!(batch.folders, 1);
+        assert_eq!((s.keywords, s.failed), (4, 0));
+        // (Windows can tell of images just made once more: looked at again.)
+        assert!(s.checked >= 4, "{s:?}");
+        if s.checked == 4 {
+            let batch = s.last_batch.unwrap();
+            assert_eq!((batch.images, batch.thumbnails, batch.keywords), (4, 4, 4));
+            assert_eq!(batch.folders, 1);
+        }
         assert!(s.batch.is_none());
         assert_eq!(s.last_check.unwrap().changed, 2);
         // Keyword rows are under the watched folder, as the viewer opens it.

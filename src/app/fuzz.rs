@@ -1211,6 +1211,8 @@ impl World {
                     if !self.v.busy {
                         self.keeps = None;
                     }
+                    // (Also if the program is closed before it tells so.)
+                    self.restored |= self.v.busy;
                     if !known {
                         *(self
                             .said
@@ -2193,6 +2195,19 @@ impl Windows {
         w.sorted.0 = u64::MAX;
         w.log.push_back(format!("  window {}", self.name));
     }
+    /// `NOIRVIEW_FUZZ_STOP`: a notice to stop at, to see what led to it.
+    fn stopped(&self) -> Result<(), String> {
+        let Ok(text) = std::env::var("NOIRVIEW_FUZZ_STOP") else {
+            return Ok(());
+        };
+        let views = std::iter::once((self.name, &self.w.v));
+        for (name, v) in views.chain(self.others.iter().map(|o| (o.name, &o.v))) {
+            if let Some((said, _)) = v.toast.as_ref().filter(|(said, _)| said.contains(&text)) {
+                return Err(format!("window {name} says: {said}"));
+            }
+        }
+        Ok(())
+    }
     /// A frame of each.
     fn all_run(&mut self) {
         self.w.run(vec![]);
@@ -2334,6 +2349,9 @@ impl Windows {
         let others = || self.others.iter().map(|o| &o.v);
         let moving = others().any(|v| v.busy);
         let saving = others().any(|v| some.iter().any(|p| v.tag_pending.contains_key(p)));
+        let marking = others().any(|v| some.iter().any(|p| v.mark_pending.contains_key(p)));
+        // (As one deleted while another marks it.)
+        let deleting = others().any(|v| v.busy && v.busy_what.contains("Recycle"));
         let mut marked = |w: &mut World, mark: Option<Mark>| {
             w.note(format!(
                 "window {} marks {mark:?}: {names:?} {ids:?}",
@@ -2362,8 +2380,8 @@ impl Windows {
             }
         };
         let mark = [None, Some(Mark::Favorite), Some(Mark::Elite)][self.w.rng.gen_range(0..3)];
-        match self.w.rng.gen_range(0..14) {
-            0..=4 if ready => marked(&mut self.w, mark),
+        match self.w.rng.gen_range(0..19) {
+            0..=4 if ready && !deleting => marked(&mut self.w, mark),
             5 if ready && !moving => {
                 let word = format!("w{}", self.w.rng.gen_range(0..4));
                 self.w.note(format!(
@@ -2418,6 +2436,30 @@ impl Windows {
                     self.w.v.open(folder);
                 }
             }
+            11 if ready && !moving && !saving && !marking => {
+                self.w
+                    .note(format!("window {} deletes: {names:?} {ids:?}", self.name));
+                self.w.v.delete(some);
+            }
+            12 | 13 if self.w.v.restorable() > 0 => {
+                self.w.note(format!("window {} restores", self.name));
+                self.w.v.restore_deleted();
+            }
+            14 if !moving => {
+                let records = crate::move_history::read(&self.w.dir.path().join("data"));
+                if let Some(last) = records.into_iter().max_by_key(|r| r.at) {
+                    let busy = |v: &Viewer| {
+                        let mut both = last.items.iter().map(|(_, to)| to);
+                        both.any(|p| {
+                            v.tag_pending.contains_key(p) || v.mark_pending.contains_key(p)
+                        })
+                    };
+                    if !self.others.iter().any(|o| busy(&o.v)) {
+                        self.w.note(format!("window {} undoes {last:?}", self.name));
+                        self.w.v.undo_moves(last.at, last.items);
+                    }
+                }
+            }
             _ => {
                 for _ in 0..self.w.rng.gen_range(0..80) {
                     self.all_run();
@@ -2427,7 +2469,7 @@ impl Windows {
         for _ in 0..self.w.rng.gen_range(0..6) {
             self.all_run();
         }
-        Ok(())
+        self.stopped()
     }
     fn used(&mut self) -> Result<(), String> {
         // (The library on the disk, for the others to read.)
@@ -2460,6 +2502,7 @@ fn several_windows_used_at_once() {
     let end = Instant::now() + crate::fuzz::seconds();
     let first = crate::fuzz::seed();
     let mut round = 0;
+    let mut said = std::collections::BTreeMap::<String, usize>::new();
     while Instant::now() < end {
         let seed = first.wrapping_add(round);
         round += 1;
@@ -2477,6 +2520,12 @@ fn several_windows_used_at_once() {
             }
             panic!("seed {seed}: {error}");
         }
+        for (text, n) in std::mem::take(&mut windows.w.said) {
+            *said.entry(text).or_default() += n;
+        }
+    }
+    for (text, n) in said {
+        println!("{n:5} {text}");
     }
     println!("{round} rounds");
 }

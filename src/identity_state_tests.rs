@@ -256,6 +256,7 @@ fn plans_match(store: &Store, snapshot: Arc<Snapshot>) -> usize {
     assert_eq!(full.photos, part.photos);
     assert_eq!(full.marks, part.marks);
     assert_eq!(full.relocated, part.relocated);
+    assert_eq!(full.replaced, part.replaced);
     // The restricted library is smaller than the whole one.
     assert!(
         read_identity_library(&c, &part.snapshot)
@@ -310,6 +311,35 @@ fn an_image_saved_again_with_its_mark_in_it_is_the_same_image() {
         plan.apply(&mut lib).unwrap();
         assert_eq!(lib.mark(&a), stays.then_some(Mark::Elite));
         assert_eq!(lib.marks_aside([&a].into_iter()).is_empty(), stays);
+    }
+}
+/// Its mark was changed or taken off in another window (or by another
+/// program): the image is the same, and says itself what it is now.
+#[test]
+fn an_image_whose_mark_was_changed_elsewhere_is_no_other_file() {
+    use crate::ratings::Mark;
+    for now in [Some(Mark::Favorite), None] {
+        let (dir, store, a, mut lib, w, _rx) = setup();
+        w.shutdown();
+        lib.settings.marks_in_images = true;
+        crate::metadata::write_mark(&a, Some(Mark::Elite)).unwrap();
+        lib.rebind_file(&a, identity::capture(&a));
+        let meta = lib.photos.entry(a.clone()).or_default();
+        (meta.favorite, meta.elite, meta.rebound_from) = (true, true, None);
+        lib.sync_marks(None);
+        lib.ratings.set(&a, Some(Mark::Elite));
+        store.save(&lib).unwrap();
+        // As the other window writes it: a new file in its place.
+        let new = dir.path().join("new.jpg");
+        fs::copy(&a, &new).unwrap();
+        crate::metadata::write_mark(&new, now).unwrap();
+        fs::rename(&new, &a).unwrap();
+        plans_match(&store, snapshot(&[&a]));
+        let plan = identity::plan(&lib, snapshot(&[&a]));
+        assert_eq!(plan.replaced, 0, "{now:?}");
+        plan.apply(&mut lib).unwrap();
+        assert_eq!(lib.photos[&a].identity, identity::capture(&a));
+        assert!(lib.marks_aside([&a].into_iter()).is_empty());
     }
 }
 /// What the images say of themselves is kept with the library, by path.

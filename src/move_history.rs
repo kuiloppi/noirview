@@ -78,8 +78,12 @@ impl Line {
     }
 }
 
-/// One writer at a time (moves end on worker threads).
-static WRITING: Mutex<()> = Mutex::new(());
+/// One writer at a time: moves end on worker threads, and in other windows.
+fn writing() -> impl Sized {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let here = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    (crate::metadata::turn_of("moves"), here)
+}
 
 /// Another program (a virus scanner) can have the file open for a moment.
 fn patiently<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
@@ -115,7 +119,7 @@ fn kept(dir: &Path) -> Result<Vec<Record>> {
 /// Adds a move, keeping the newest moves of at most `keep` images in all
 /// (the newest move whole, however large). `keep` 0: nothing is kept.
 pub fn add(dir: &Path, record: Record, keep: usize) -> Result<()> {
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing();
     let path = dir.join(FILE);
     if keep == 0 {
         if path.exists() {
@@ -132,7 +136,7 @@ pub fn add(dir: &Path, record: Record, keep: usize) -> Result<()> {
 /// The images of the move made at `at` that went back (by where they had
 /// gone) leave it; a move with none left goes.
 pub fn forget(dir: &Path, at: i64, back: &[PathBuf]) -> Result<()> {
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing();
     let mut records = kept(dir)?;
     // (A set: a move can have tens of thousands of images.)
     let back: std::collections::HashSet<&PathBuf> = back.iter().collect();
@@ -156,7 +160,7 @@ fn not_ended(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 /// A move to `folder` starts (`on`), or has ended with no journal left.
 pub fn set_under_way(dir: &Path, folder: &Path, on: bool) -> Result<()> {
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing();
     let mut folders = not_ended(dir)?;
     let known = folders.iter().any(|f| f == folder);
     if known == on {
@@ -198,7 +202,7 @@ fn write(dir: &Path, records: &[Record]) -> Result<()> {
 
 /// Forgets every move kept.
 pub fn clear(dir: &Path) -> Result<()> {
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _writing = writing();
     let path = dir.join(FILE);
     if path.exists() {
         std::fs::remove_file(&path)?;
